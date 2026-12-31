@@ -46,8 +46,8 @@ struct Sprite {
         if out.color.a < 0.01 { out.at = vec4f(0., 0., -1., 1.); }
     }
     // The sun as this sprite sees it.
-    let sun = vec2f(dot(SUN, right), dot(SUN, up));
-    out.light = vec4f(sun.x * c + sun.y * z, sun.y * c - sun.x * z, -dot(SUN, d), cloud_shadow(dot_.at));
+    let sun = vec2f(dot(s.sun.xyz, right), dot(s.sun.xyz, up));
+    out.light = vec4f(sun.x * c + sun.y * z, sun.y * c - sun.x * z, -dot(s.sun.xyz, d), cloud_shadow(dot_.at));
     out.lamp = lamplight(near, -d);
     return out;
 }
@@ -71,8 +71,8 @@ struct Sprite {
         let a = in.color.a * body * close * clamp(room_behind(in.at) / (0.25 + in.size * 0.55), 0., 1.);
         let d = in.near / far;
         // Steam and thin smoke shine when the sun is behind them.
-        let ahead = pow(max(dot(d, SUN), 0.), 6.) * (1. - body * 0.7) * 0.9;
-        let c = in.color.rgb * (SUNLIGHT * (sun * 0.62 + ahead * in.light.w) + vec3f(0.30, 0.36, 0.46) + in.lamp);
+        let ahead = pow(max(dot(d, s.sun.xyz), 0.), 6.) * (1. - body * 0.7) * 0.9;
+        let c = in.color.rgb * (s.sunlight.rgb * (sun * 0.62 + ahead * in.light.w) + vec3f(0.30, 0.36, 0.46) * s.dim.rgb + BOLT * s.core.w + in.lamp);
         return vec4f(mix(sky(vec3f(d.x, max(d.y, 0.03), d.z)), c, thin) * a, a);
     }
     if kind == 1 {
@@ -84,7 +84,7 @@ struct Sprite {
         let heat = clamp(body * 1.5 - age * 1.75 + (b - 0.4) * 0.8, 0., 1.);
         let fire = mix(vec3f(2.2, 0.32, 0.03), vec3f(15., 7.6, 2.6), heat * heat) * smoothstep(0., 0.25, heat);
         let alpha = body * (1. - smoothstep(0.55, 1., age)) * close * clamp(room_behind(in.at) / (0.25 + in.size * 0.4), 0., 1.);
-        let soot = vec3f(0.085, 0.078, 0.072) * (SUNLIGHT * 0.45 * in.light.w + 0.5);
+        let soot = vec3f(0.085, 0.078, 0.072) * (s.sunlight.rgb * 0.45 * in.light.w + 0.5 * s.dim.rgb);
         return vec4f((mix(soot, fire, smoothstep(0., 0.18, heat)) * thin + 0.25 * (1. - thin)) * alpha * in.color.a, alpha * in.color.a);
     }
     if kind == 2 {
@@ -159,7 +159,7 @@ struct Streak {
         let wisps = puff(at / 31.) * 0.6 + puff(at / 9.) * 0.4;
         let soft = pow(1. - across, 1.3) * smoothstep(0.22, 0.62, wisps + (1. - across) * 0.16);
         let a = in.color.a * soft * smoothstep(3., 16., far);
-        return vec4f(in.color.rgb * a * thin + sky(in.near / far) * a * (1. - thin), a);
+        return vec4f(weathered(in.color.rgb) * a * thin + sky(in.near / far) * a * (1. - thin), a);
     }
     let soft = pow(1. - across, 1.5);
     return vec4f(in.color.rgb * soft * thin, 0.);

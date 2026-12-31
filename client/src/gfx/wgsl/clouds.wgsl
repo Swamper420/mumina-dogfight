@@ -30,7 +30,7 @@ fn beam_phase(c: f32) -> f32 {
     // Short strides at first, evenly longer ones later: all pixels stay in step.
     let long = end - start;
     let steps = clamp(long / 130., 10., s.quality.x);
-    let phase = beam_phase(dot(d, SUN));
+    let phase = beam_phase(dot(d, s.sun.xyz));
     var light = vec3f(0.);
     var through = 1.;
     var mean = 0.;
@@ -46,13 +46,13 @@ fn beam_phase(c: f32) -> f32 {
             // Towards the sun.
             var shade = 0.;
             for (var k = 1; k <= 3; k++) {
-                let q = p + SUN * f32(k * k) * 52.;
+                let q = p + s.sun.xyz * f32(k * k) * 52.;
                 shade += cloud(q, cover, false) * f32(k) * 1.7;
             }
             let h = (p.y - CLOUD_LOW) / (CLOUD_HIGH - CLOUD_LOW);
             let lit = exp(-shade * 1.15) * 0.85 + exp(-shade * 0.28) * 0.22;
             let powder = 1. - exp(-dense * 5. - 0.35);
-            let c = SUNLIGHT * lit * phase * powder * 0.78 + mix(vec3f(0.22, 0.26, 0.34), vec3f(0.46, 0.55, 0.70), h) * 0.72;
+            let c = s.sunlight.rgb * lit * phase * powder * 0.78 + mix(vec3f(0.22, 0.26, 0.34), vec3f(0.46, 0.55, 0.70), h) * 0.72 * s.dim.rgb + BOLT * s.core.w * (0.5 + h);
             let kept = exp(-dense * step_ * 0.0125);
             let took = through * (1. - kept);
             light += c * took;

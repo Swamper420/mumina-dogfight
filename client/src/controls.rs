@@ -22,11 +22,13 @@ pub enum Pad {
     Brake,
     Look,
     Menu,
+    /// Along with a missile.
+    Ride,
 }
 
 /// Buttons for thumbs: where from the right and bottom (or the left and top, when negative), and
 /// their size, in points.
-pub const PADS: [(Pad, Vec2, f32, &str); 7] = [
+pub const PADS: [(Pad, Vec2, f32, &str); 8] = [
     (Pad::Gun, vec2(104., 118.), 56., "GUN"),
     (Pad::Missile, vec2(226., 78.), 43., "MISSILE"),
     (Pad::Flare, vec2(222., 184.), 35., "FLARE"),
@@ -34,6 +36,7 @@ pub const PADS: [(Pad, Vec2, f32, &str); 7] = [
     (Pad::Brake, vec2(322., 66.), 33., "BRAKE"),
     (Pad::Look, vec2(-128., -36.), 22., "VIEW"),
     (Pad::Menu, vec2(-52., -36.), 26., "MENU"),
+    (Pad::Ride, vec2(-196., -36.), 22., "CHASE"),
 ];
 
 pub fn pad_at(place: Vec2, size: Vec2) -> Vec2 {

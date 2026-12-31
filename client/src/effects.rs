@@ -16,9 +16,9 @@ use vapour::Burst;
 const SMOKE: f32 = 0.;
 const FIRE: f32 = 1.;
 const RING: f32 = 2.;
-const GLOW: f32 = 3.;
+pub const GLOW: f32 = 3.;
 
-const LINE: f32 = 0.;
+pub const LINE: f32 = 0.;
 const FLAME: f32 = 1.;
 const VAPOUR: f32 = 2.;
 
@@ -39,6 +39,15 @@ struct Particle {
     seed: f32,
     turn: f32,
     spin: f32,
+}
+
+/// An empty case from the gun.
+struct Casing {
+    at: Vec3,
+    velocity: Vec3,
+    turn: Quat,
+    spin: Vec3,
+    left: f32,
 }
 
 struct Shard {
@@ -78,6 +87,13 @@ struct Blaze {
     left: f32,
 }
 
+/// Burnt ground.
+struct Scorch {
+    at: Vec3,
+    radius: f32,
+    age: f32,
+}
+
 /// Goes off later.
 struct Fuse {
     wait: f32,
@@ -108,10 +124,13 @@ pub struct Effects {
     lights: Vec<Light>,
     waves: Vec<Wave>,
     blazes: Vec<Blaze>,
+    scorches: Vec<Scorch>,
+    casings: Vec<Casing>,
     fuses: Vec<Fuse>,
     fogs: Vec<Fog>,
     bursts: Vec<Burst>,
     puff_clock: f32,
+    clock: f32,
     /// What went off by itself since the last look, and how large it was.
     pub bangs: Vec<(Vec3, f32)>,
 }
@@ -127,10 +146,13 @@ impl Effects {
             lights: Vec::new(),
             waves: Vec::new(),
             blazes: Vec::new(),
+            scorches: Vec::new(),
+            casings: Vec::new(),
             fuses: Vec::new(),
             fogs: Vec::new(),
             bursts: Vec::new(),
             puff_clock: 0.,
+            clock: 0.,
             bangs: Vec::new(),
         }
     }
@@ -198,13 +220,58 @@ impl Effects {
 
     /// Something on the ground burns for so many seconds.
     pub fn blaze(&mut self, at: Vec3, size: f32, seconds: f32) {
-        if self.blazes.len() < 14 {
+        if self.blazes.len() < 18 {
             self.blazes.push(Blaze { at, size, left: seconds });
         }
     }
 
-    pub fn burns_at(&self, at: Vec3) -> bool {
-        self.blazes.iter().any(|blaze| blaze.at == at)
+    /// The ground stays black for the rest of the round.
+    pub fn scorch(&mut self, at: Vec3, radius: f32) {
+        if self.scorches.iter().any(|mark| mark.at.distance(at) < radius * 0.5) {
+            return;
+        }
+        if self.scorches.len() >= 40 {
+            self.scorches.remove(0);
+        }
+        self.scorches.push(Scorch { at, radius, age: 0. });
+    }
+
+    pub fn scorches(&self) -> Vec<Vec4> {
+        let mark = |m: &Scorch| {
+            let grown = m.radius * smooth(-0.6, 1.2, m.age);
+            Vec4::new(m.at.x, m.at.z, grown, smooth(75., 4., m.age))
+        };
+        self.scorches.iter().map(mark).collect()
+    }
+
+    /// An empty case falls out of the gun.
+    pub fn casing(&mut self, at: Vec3, turn: Quat, velocity: Vec3) {
+        if self.casings.len() < 160 {
+            let push = turn * vec3(4. + self.dice.roll() * 3., -7. - self.dice.roll() * 4., 0.);
+            let velocity = velocity * 0.965 + push + self.dice.ball() * 1.5;
+            let spin = self.dice.ball() * 26.;
+            self.casings.push(Casing { at, velocity, turn, spin, left: 1.6 });
+        }
+    }
+
+    /// The same, for as long as somebody asks for it.
+    pub fn keep_burning(&mut self, at: Vec3, size: f32) {
+        match self.blazes.iter_mut().find(|blaze| blaze.at == at) {
+            Some(blaze) => blaze.left = blaze.left.max(40.),
+            None => self.blaze(at, size, 40.),
+        }
+    }
+
+    /// Another round, and nothing has happened yet.
+    pub fn clean(&mut self) {
+        self.scorches.clear();
+        self.blazes.clear();
+    }
+
+    /// Everything that moves is gone. What the battle did to the ground stays.
+    pub fn cut(&mut self) {
+        let old = std::mem::replace(self, Self::new());
+        (self.dice, self.scorches, self.blazes) = (old.dice, old.scorches, old.blazes);
     }
 
     /// A shell bursts in the air.
@@ -361,6 +428,15 @@ impl Effects {
             wave.at += wave.velocity * seconds;
             wave.age < 1.1
         });
+        self.casings.retain_mut(|case| {
+            case.left -= seconds;
+            case.velocity *= 0.55_f32.powf(seconds);
+            case.velocity.y -= 9.8 * seconds;
+            case.at += case.velocity * seconds;
+            case.turn = (case.turn * Quat::from_scaled_axis(case.spin * seconds)).normalize();
+            case.left > 0.
+        });
+        self.scorches.iter_mut().for_each(|mark| mark.age += seconds);
         self.step_fires(land, seconds);
         self.step_bursts(seconds);
         let mut shards = std::mem::take(&mut self.shards);
@@ -382,7 +458,8 @@ impl Effects {
                     if water {
                         self.splash(at, 2.4);
                     } else {
-                        self.blaze(at, 1., 38.);
+                        self.blaze(at, 1., 80.);
+                        self.scorch(at, 26.);
                     }
                 } else if water {
                     self.splash(shard.at.with_y(0.), 0.5);
@@ -444,6 +521,7 @@ impl Effects {
             blaze.left > 0.
         });
         self.puff_clock += seconds;
+        self.clock = (self.clock + seconds) % 600.;
         if self.puff_clock < 0.22 {
             return;
         }
@@ -452,10 +530,14 @@ impl Effects {
             let Blaze { at, size, left } = self.blazes[i];
             let near = self.dice.ball().with_y(0.) * 5. * size;
             let (big, life) = ((3. + self.dice.roll() * 2.5) * size, 0.9 + self.dice.roll() * 0.7);
-            self.fire(at + near, Vec3::Y * 5., big, life);
+            // In the end it only smoulders.
+            let burns = smooth(12., 34., left);
+            if self.dice.roll() < burns {
+                self.fire(at + near, Vec3::Y * 5., big * (0.5 + 0.5 * burns), life);
+            }
             if self.dice.roll() < 0.42 {
                 let up = vec3(0., 13. + self.dice.roll() * 5., 0.) * size.sqrt();
-                let life = (11. + self.dice.roll() * 5.) * smooth(0., 8., left).max(0.3);
+                let life = (12. + self.dice.roll() * 6.) * smooth(0., 14., left).max(0.3);
                 let color = Vec4::new(0.05, 0.05, 0.052, 0.60);
                 let mut p = self.particle(SMOKE, at + near + Vec3::Y * 6. * size, up, 5. * size, life, color);
                 p.drag = 0.88;
@@ -473,8 +555,8 @@ impl Effects {
             lamps.push(Lamp { color: light.lamp.color * fade, ..light.lamp });
         }
         for blaze in &self.blazes {
-            let flicker = 0.8 + 0.2 * (blaze.left * 23.).sin() * (blaze.left * 7.3).sin();
-            let color = vec3(3.4, 1.35, 0.4) * flicker;
+            let flicker = 0.8 + 0.2 * (self.clock * 23.).sin() * (self.clock * 7.3).sin();
+            let color = vec3(3.4, 1.35, 0.4) * flicker * smooth(8., 34., blaze.left);
             lamps.push(Lamp { at: blaze.at + Vec3::Y * 6., reach: 130. * blaze.size, color });
         }
     }
@@ -503,6 +585,11 @@ impl Effects {
         for shard in &self.shards {
             let mut thing = Thing::new(shard.at, shard.turn, Vec3::splat(shard.size), Vec3::splat(0.12));
             thing.state[1] = 0.7;
+            things.push((SHARD, thing));
+        }
+        for case in &self.casings {
+            let mut thing = Thing::new(case.at, case.turn, vec3(0.12, 0.12, 0.30), vec3(0.72, 0.46, 0.16));
+            thing.state[3] = case.spin.x;
             things.push((SHARD, thing));
         }
         for b in &self.bullets {

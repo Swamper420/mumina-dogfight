@@ -34,6 +34,8 @@ pub struct Dogfight {
     settings: Settings,
     host: Slot,
     stage: Stage,
+    /// How many were played, for the weather.
+    round: usize,
     now: u32,
     /// Of the clock when the last player left.
     skipped: u64,
@@ -53,6 +55,7 @@ impl ServerGame for Dogfight {
             settings: Settings::default(),
             host: 0,
             stage: Stage::Fight { until_ms: 0 },
+            round: 0,
             now: 0,
             skipped: 0,
             ticks: 0,
@@ -208,8 +211,13 @@ impl Dogfight {
             assists: s.assists,
             score: s.score,
         });
-        let roster =
-            ToClient::Roster { pilots: pilots.collect(), settings: self.settings, host: self.host, stage: self.stage };
+        let roster = ToClient::Roster {
+            pilots: pilots.collect(),
+            settings: self.settings,
+            host: self.host,
+            stage: self.stage,
+            sky: self.settings.sky.in_round(self.round),
+        };
         send(To::Everyone, &roster);
     }
 
@@ -446,7 +454,10 @@ impl Dogfight {
                 self.news = true;
                 send(To::Everyone, &ToClient::Aces(aces::best()));
             }
-            Stage::Over { until_ms, .. } if self.now >= until_ms => self.restart(),
+            Stage::Over { until_ms, .. } if self.now >= until_ms => {
+                self.round += 1;
+                self.restart();
+            }
             _ => {}
         }
     }

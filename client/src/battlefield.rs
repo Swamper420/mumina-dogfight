@@ -10,7 +10,7 @@ use dogfight_rules::{BASES, EDGE, Random, gun, lead, smooth};
 use glam::{Vec3, vec3};
 
 use crate::desk::Near;
-use crate::game::{Doing, Game};
+use crate::game::Game;
 use crate::scenery;
 use crate::sound::{Cue, Say};
 use crate::sync::Seen;
@@ -100,7 +100,7 @@ impl Game {
     }
 
     pub fn happen(&mut self, seconds: f32) {
-        let flying = self.doing == Doing::Fly;
+        let flying = self.aboard();
         for (at, size) in std::mem::take(&mut self.effects.bangs) {
             self.sounds.play_at(Cue::Crack, 1.7 * size, at, &self.camera.view);
             self.felt(at, size * 0.7);
@@ -126,8 +126,8 @@ impl Game {
     fn burn(&mut self) {
         let eye = self.camera.view.eye;
         for at in &self.battle.fires {
-            if at.distance(eye) < 9000. && !self.effects.burns_at(*at) {
-                self.effects.blaze(*at, 2.4, 30.);
+            if at.distance(eye) < 9000. {
+                self.effects.keep_burning(*at, 2.4);
             }
         }
     }
@@ -178,7 +178,7 @@ impl Game {
     /// Others that come close can be heard, most of all when they rush past.
     fn pass(&mut self, seconds: f32) {
         let view = self.camera.view;
-        let own = if self.doing == Doing::Fly { self.flight.velocity } else { Vec3::ZERO };
+        let own = if self.aboard() { self.flight.velocity } else { Vec3::ZERO };
         let missiles = self.sync.missiles(self.now);
         let planes = self.planes.iter().filter(|p| p.slot != self.me);
         let planes = planes.map(|p| (u32::from(p.slot), p.at, p.velocity, p.doing & doing::BOOST != 0));
@@ -216,7 +216,7 @@ impl Game {
 
         // Rounds that miss by little.
         self.battle.whiz -= seconds;
-        if self.doing == Doing::Fly && self.battle.whiz <= 0. {
+        if self.aboard() && self.battle.whiz <= 0. {
             let at = self.flight.at;
             let close = self.effects.bullets.iter().filter(|b| !b.mine && b.age > 0.05);
             let close = close.map(|b| b.at - at).find(|apart| apart.length() < 24.);

@@ -12,10 +12,13 @@ mod hud;
 mod menu;
 mod news;
 mod prefs;
+mod replay;
+mod ride;
 mod scenery;
 mod shake;
 mod sound;
 mod surfaces;
 mod sync;
+mod weather;
 
 mumina_arcade_sdk::client_game!(game::Game);

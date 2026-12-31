@@ -1,6 +1,6 @@
 //! Before take-off: pick a plane, and for the host, a battle.
 
-use dogfight_rules::message::{Mode, Settings};
+use dogfight_rules::message::{Mode, Settings, Sky};
 use dogfight_rules::planes::PLANES;
 use glam::{Vec2, vec2};
 use mumina_arcade_sdk::client;
@@ -12,6 +12,8 @@ use crate::gfx::ui::{Color, Page};
 use crate::sound::Cue;
 
 const SKILLS: [&str; 3] = ["Rookies", "Veterans", "Aces"];
+/// For `Sky::ALL`.
+const SKIES: [&str; 5] = ["Varied", "Day", "Sunset", "Night", "Storm"];
 const QUALITIES: [&str; 4] = ["Low", "Medium", "High", "Ultra"];
 
 impl Game {
@@ -216,7 +218,7 @@ impl Game {
         let at = vec2(size.x - wide - 26., 24.);
         let host = self.me == self.host;
         let before = (self.settings, self.prefs);
-        let high = if self.touch { 398. } else { 466. };
+        let high = if self.touch { 432. } else { 500. };
         page.panel(at, vec2(wide, high), Color(0.008, 0.02, 0.032, 0.74));
         let x = at.x + 18.;
         let inner = wide - 36.;
@@ -241,6 +243,10 @@ impl Game {
         y += 34.;
         let step = self.choice(page, vec2(x, y), inner, "Minutes", &new.minutes.to_string(), host);
         new.minutes = (i32::from(new.minutes) + step).clamp(3, 20) as u8;
+        y += 34.;
+        let now = Sky::ALL.iter().position(|sky| *sky == new.sky).unwrap_or(0);
+        let step = self.choice(page, vec2(x, y), inner, "Sky", SKIES[now], host);
+        new.sky = Sky::ALL[(now as i32 + step).rem_euclid(SKIES.len() as i32) as usize];
         if new != self.settings {
             self.set(Settings { ..new });
         }
@@ -321,6 +327,7 @@ impl Game {
             ("Space", "gun"),
             ("Enter  F", "missile, once it is locked"),
             ("X  C", "flares against missiles"),
+            ("Z", "hold to follow your missile"),
             ("V  T  Tab", "view, target, scores"),
             ("-  +", "volume"),
         ];

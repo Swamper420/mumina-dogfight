@@ -67,6 +67,10 @@ fn swing(corner: Corner, controls: vec4f) -> vec4f {
     return s.shade * vec4f(turned(thing.turn, own) + thing.near, 1.);
 }
 
+@vertex fn shade_wide(corner: Corner, thing: Thing) -> @builtin(position) vec4f {
+    return s.wide * vec4f(turned(thing.turn, corner.at.xyz * thing.stretch) + thing.near, 1.);
+}
+
 fn shadow(near: vec3f, n: vec3f) -> f32 {
     let q = s.shade * vec4f(near + n * 0.09, 1.);
     let uv = q.xy * vec2f(0.5, -0.5) + 0.5;
@@ -148,9 +152,9 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
     if rough < 0.4 && m.y > 0.02 {
         let over = world.xz + m.xz / max(m.y, 0.08) * 2000.;
         let there = cloud_cover(over) * smoothstep(0.03, 0.25, m.y) * step(world.y, CLOUD_LOW);
-        up = mix(up, vec3f(1.05, 0.98, 0.92), there * 0.6 * (1. - rough * 2.5));
+        up = mix(up, weathered(vec3f(1.05, 0.98, 0.92)), there * 0.6 * (1. - rough * 2.5));
     }
-    let below = mix(vec3f(0.035, 0.085, 0.125), sky(vec3f(high.x, 0.03, high.z)) * 0.5, smoothstep(-0.5, 0., m.y));
+    let below = mix(vec3f(0.035, 0.085, 0.125) * s.dim.rgb, sky(vec3f(high.x, 0.03, high.z)) * 0.5, smoothstep(-0.5, 0., m.y));
     let soft = 0.03 + rough * 0.8;
     return mix(mix(below, up, smoothstep(-soft, soft, m.y)), sky_ambient(m), rough * rough * 0.8);
 }
@@ -255,8 +259,8 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
             let hangs = (hash2(floor(wall / vec2f(3.4, 3.3)) * 1.7 + in.state.w) - 0.5) * 0.05 * window;
             let lean = (edge * 0.55 * step(side.y, 0.5) * step(0.16, pane.x) * step(pane.x, 0.84) * step(0.24, pane.y) * step(pane.y, 0.86) + hangs) * soft;
             tilt = select(vec3f(lean.x, lean.y, 0.), vec3f(0., lean.y, lean.x), side.x > side.z);
-            let on = step(0.80, hash2(floor(wall / vec2f(3.4, 3.3)) + in.state.w).x);
-            glow = vec3f(1.6, 0.95, 0.42) * window * on * soft * 0.8;
+            let on = step(0.80 - 0.38 * s.sunlight.w, hash2(floor(wall / vec2f(3.4, 3.3)) + in.state.w).x);
+            glow = vec3f(1.6, 0.95, 0.42) * window * on * mix(0.35, 1., soft) * 0.8;
         }
         case 12: { color = in.paint.rgb * max(1. + plate.tone * 1.5, 0.1); rough = 0.5 + plate.rough * 0.4; metal = smoothstep(0.3, 0.42, plate.tone); }
         default: { color = in.paint.rgb; rough = 0.9; glow = in.paint.rgb * in.state.x; }
@@ -284,6 +288,8 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
 
     let world = in.near + s.eye.xyz;
     var sun = shadow(in.near, n) * cloud_shadow(world);
+    // Ships and houses stand in each other's shadow, and in their own.
+    if in.material >= 5 && in.material <= 11 && in.material != 7 { sun *= wide_shadow(in.near, n); }
     if world.y < 1200. && max(abs(world.x), abs(world.z)) < LAND * 0.49 {
         let lit = textureSampleLevel(daylight, once, on_land(world.xz), 0.).r;
         sun *= mix(1., lit, smoothstep(320., 60., world.y - land_height(world.xz)));
@@ -296,17 +302,17 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
     let mirrors_all = mirrored(mirrors, rough, nv);
     // What is mirrored doesn't get into the paint.
     let matte = color * (1. - metal) * (1. - mirrors_all);
-    var c = matte * (SUNLIGHT * sun * max(dot(n, SUN), 0.) + sky_ambient(n) * open * 0.95 + lamplight(in.near, n));
+    var c = matte * (s.sunlight.rgb * sun * max(dot(n, s.sun.xyz), 0.) + sky_ambient(n) * open * 0.95 + lamplight(in.near, n));
     // Grooves and holes see less of the sky.
     let sees = open * clamp(1. + plate.tone * 1.6, 0.25, 1.);
     c += mirrors_all * surroundings(reflect(d, n), rough, world) * sees;
-    c += SUNLIGHT * sun * facets(n, v, SUN, max(rough, 0.09), mirrors);
+    c += s.sunlight.rgb * sun * facets(n, v, s.sun.xyz, max(rough, 0.09), mirrors);
     for (var i = 0; i < i32(s.extra.y); i++) {
         let to = s.lamps[i * 2].xyz - in.near;
         let part = dot(to, to) / (s.lamps[i * 2].w * s.lamps[i * 2].w);
         if part >= 1. { continue; }
         c += s.lamps[i * 2 + 1].rgb * (1. - part) * (1. - part) / (1. + 60. * part) * facets(n, v, normalize(to), max(rough, 0.2), mirrors);
     }
-    if in.material == 3 { c += vec3f(0.02, 0.026, 0.03); }
+    if in.material == 3 { c += vec3f(0.02, 0.026, 0.03) * s.dim.rgb; }
     return vec4f(haze(c + glow, d, far), 1.);
 }

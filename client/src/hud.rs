@@ -11,6 +11,7 @@ use crate::game::{Doing, FUEL, Game};
 use crate::gfx::text::Font::{Mono, Title};
 use crate::gfx::ui::Align::{Left, Middle, Right};
 use crate::gfx::ui::{Color, Page};
+use crate::shake::SOUND;
 
 const RADAR: f32 = 5200.;
 
@@ -22,12 +23,22 @@ impl Game {
     }
 
     pub fn hud(&mut self, page: &mut Page) {
+        if self.replay.plays() {
+            self.film_page(page);
+            return;
+        }
         let flying = self.doing == Doing::Fly;
         let scores = self.show_scores || matches!(self.stage, Stage::Over { .. });
-        if !scores {
+        if !scores && self.ride.is_none() {
             self.names(page);
         }
-        if flying && !scores {
+        if flying && !scores && self.ride.is_some() {
+            self.ride_page(page);
+            self.warnings(page);
+            if self.touch {
+                self.pads(page);
+            }
+        } else if flying && !scores {
             self.sight(page);
             self.dials(page);
             self.weapons(page);
@@ -61,6 +72,29 @@ impl Game {
         }
         if scores {
             self.scores(page);
+        }
+    }
+
+    /// Black bars like in the cinema, and who got whom.
+    fn film_page(&self, page: &mut Page) {
+        let Some(show) = &self.replay.show else {
+            return;
+        };
+        let size = page.size;
+        let high = size.y * 0.115 * smooth(0., 0.35, show.age);
+        page.fill(Vec2::ZERO, vec2(size.x, high), Color(0., 0., 0., 1.));
+        page.fill(vec2(0., size.y - high), vec2(size.x, high), Color(0., 0., 0., 1.));
+        let faint = smooth(0.15, 0.5, show.age);
+        page.text(vec2(size.x / 2., high * 0.66), high * 0.5, Middle, Color::ORANGE.fade(faint), Title, "FINAL KILL");
+        let word = if show.clip.weapon == Weapon::Missile { "blew up" } else { "gunned down" };
+        let (by, who) = (show.clip.by, show.clip.who);
+        let parts =
+            [(self.name_of(by), self.color_of(by)), (word.into(), Color::DIM), (self.name_of(who), self.color_of(who))];
+        let letters = 22.;
+        let wide: f32 = parts.iter().map(|(t, _)| page.fonts.width(Title, t) * letters + 10.).sum::<f32>() - 10.;
+        let mut x = (size.x - wide) / 2.;
+        for (text, color) in parts {
+            x += page.text(vec2(x, size.y - high * 0.40), letters, Left, color.fade(faint), Title, &text) + 10.;
         }
     }
 
@@ -256,6 +290,18 @@ impl Game {
         let load = self.flight.load();
         let hard = if load > 7.5 { Color::ORANGE } else { color.fade(0.8) };
         page.text(vec2(middle.x - away - 42., middle.y + 34.), 13., Left, hard, Mono, &format!("G {load:.1}"));
+        // Lights up beyond the speed of sound.
+        let mach = self.flight.speed() / SOUND;
+        let at = vec2(middle.x - away - 42., middle.y + 40.);
+        let text = format!("MACH {mach:.2}");
+        let through = self.ahead.get(&self.me).is_some_and(|ahead| *ahead);
+        if through {
+            page.fill(at + vec2(-3., 0.), vec2(84., 18.), Color::ORANGE);
+            page.text(at + vec2(39., 13.5), 13., Middle, Color(0.03, 0.03, 0.02, 1.), Mono, &text);
+        } else {
+            let close = if mach > 0.93 { Color::ORANGE } else { color.fade(0.8) };
+            page.text(at + vec2(0., 13.5), 13., Left, close, Mono, &text);
+        }
         let ground = self.flight.at.y - self.gfx.land.surface(self.flight.at);
         if ground < 600. {
             let low = if ground < 120. { Color::ORANGE } else { color.fade(0.8) };
@@ -329,6 +375,9 @@ impl Game {
         };
         rack(page, bottom - 52., self.missiles, plane.missiles, "MISSILE", vec2(15., 13.));
         rack(page, bottom - 74., self.flares, plane.flares, "FLARE", vec2(15., 13.));
+        if !self.touch && self.own_missile().is_some() {
+            page.text(vec2(left, bottom - 86.), 13., Left, Color::ORANGE, Title, "HOLD Z  to see it hit");
+        }
     }
 
     fn radar(&self, page: &mut Page) {
@@ -427,6 +476,7 @@ impl Game {
                 Pad::Flare => self.flares >= 1.,
                 Pad::Boost => self.fuel > 1.,
                 Pad::Gun => !self.jammed,
+                Pad::Ride => self.own_missile().is_some(),
                 _ => true,
             };
             let color = match pad {

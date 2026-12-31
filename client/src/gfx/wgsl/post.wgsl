@@ -196,14 +196,15 @@ fn grain(at: vec2f) -> vec3f {
         uv += wet.xy;
         shade -= wet.z;
     }
-    if s.heat.w > 0. {
-        // Hot air behind the nozzles.
-        let to = (in.uv - s.heat.xy) * flat_out / s.heat.z;
+    for (var i = 0; i < 2; i++) {
+        let hot = s.heat[i];
+        if hot.w <= 0. { continue; }
+        let to = (in.uv - hot.xy) * flat_out / hot.z;
         let near = 1. - smoothstep(0.15, 1., length(to));
         if near > 0. {
             let a = puff(vec3f(to * 0.42 + 0.3, s.eye.w * 1.9));
             let b = puff(vec3f(to.yx * 0.47 + 0.8, s.eye.w * 2.3));
-            uv += (vec2f(a, b) - 0.5) * near * s.heat.w;
+            uv += (vec2f(a, b) - 0.5) * near * hot.w;
         }
     }
     for (var i = 0; i < 4; i++) {
@@ -243,7 +244,7 @@ fn grain(at: vec2f) -> vec3f {
     c += shine;
     c *= 1. + s.extra.w;
 
-    c = grade(film(c * 0.88));
+    c = grade(film(c * 0.88 * s.dim.w));
     let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     let edge = length(from_middle * vec2f(1.05, 1.));
     c *= 1. - smoothstep(0.36, 0.95, edge) * 0.58;

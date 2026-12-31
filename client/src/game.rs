@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use dogfight_rules::flight::{Flight, Stick, steer};
 use dogfight_rules::message::{Ace, Mode, Pilot, Pose, Settings, Slot, Stage, ToClient, ToServer, doing, pack, unpack};
 use dogfight_rules::planes::{Plane, plane};
-use dogfight_rules::{EDGE, SUN, gun, lead, missile, smooth};
+use dogfight_rules::{EDGE, gun, lead, missile, smooth};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, client};
 
@@ -19,11 +19,14 @@ use crate::gfx::ui::Page;
 use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Thing};
 use crate::news::News;
 use crate::prefs::Prefs;
+use crate::replay::Replay;
+use crate::ride::Ride;
 use crate::scenery;
 use crate::shake::Rough;
 use crate::sound::{Cue, Say, Sounds};
 use crate::surfaces::{self, Surfaces};
 use crate::sync::{Seen, Sync};
+use crate::weather::{self, Weather};
 
 const WIND: Vec3 = vec3(4., 0., 2.);
 /// Seconds of afterburner, and until it is full again.
@@ -103,6 +106,10 @@ pub struct Game {
     pub red: f32,
     slow: f32,
     pub battle: Battle,
+    pub weather: Weather,
+    pub replay: Replay,
+    /// The missile that the camera follows.
+    pub ride: Option<Ride>,
     pub surfaces: Surfaces,
     /// Who is faster than sound.
     pub ahead: HashMap<Slot, bool>,
@@ -212,6 +219,9 @@ impl ClientGame for Game {
             red: 0.,
             slow: 0.,
             battle,
+            weather: Weather::new(),
+            replay: Replay::default(),
+            ride: None,
             surfaces: Surfaces::default(),
             ahead: HashMap::new(),
             still,
@@ -302,7 +312,8 @@ impl Game {
         let view = self.camera.view;
         match message {
             ToClient::Welcome { you, .. } => self.me = you,
-            ToClient::Roster { pilots, settings, host, stage } => {
+            ToClient::Roster { pilots, settings, host, stage, sky } => {
+                self.gfx.set_sky(sky);
                 self.pilots = pilots;
                 self.settings = settings;
                 self.host = host;
@@ -310,6 +321,10 @@ impl Game {
                     self.sounds.play(Cue::Kill, 1.2);
                     self.sounds.play(Cue::Deep, 0.8);
                     self.round_ends(stage);
+                    self.start_replay();
+                } else if matches!((self.stage, stage), (Stage::Over { .. }, Stage::Fight { .. })) {
+                    self.replay.forget();
+                    self.effects.clean();
                 }
                 self.stage = stage;
             }
@@ -341,6 +356,12 @@ impl Game {
                 }
                 if at.y < 25. && self.gfx.land.ground(at.x, at.z) < 0. {
                     self.effects.splash(at.with_y(0.), 2.6);
+                } else if at.y < self.gfx.land.surface(at) + 14. {
+                    self.effects.scorch(at, 28.);
+                }
+                if let Some(by) = by.filter(|by| *by != slot) {
+                    let velocity = if slot == self.me { self.flight.velocity } else { velocity };
+                    self.replay.caught(self.now, (by, slot), weapon, at, velocity);
                 }
                 self.sounds.play_at(Cue::Boom, 1.5, at, &view);
                 self.sounds.play_at(Cue::Far, 1.8, at, &view);
@@ -368,6 +389,8 @@ impl Game {
                 self.effects.explosion(at, Vec3::ZERO, 0.62);
                 if self.gfx.land.surface(at) + 12. > at.y && self.gfx.land.ground(at.x, at.z) < 0. {
                     self.effects.splash(at.with_y(0.), 1.6);
+                } else if self.gfx.land.surface(at) + 7. > at.y {
+                    self.effects.scorch(at, 11.);
                 }
                 self.sounds.play_at(Cue::Crack, 1.6, at, &view);
                 self.sounds.play_at(Cue::Boom, 0.7, at, &view);
@@ -412,10 +435,11 @@ impl Game {
         self.now = now;
         self.watch_speed(seconds);
         self.planes = self.sync.planes(now);
+        let seconds = self.show_replay(seconds);
         self.controls.flying = self.doing == Doing::Fly;
         self.keys();
         match self.doing {
-            Doing::Fly => self.pilot_plane(seconds),
+            Doing::Fly if self.aboard() => self.pilot_plane(seconds),
             _ => {
                 self.stick = Stick::default();
                 self.firing = false;
@@ -424,6 +448,10 @@ impl Game {
                 self.sounds.warn(0., 0.);
             }
         }
+        if !self.replay.plays() {
+            let own = self.aboard().then(|| self.own());
+            self.record(own);
+        }
         self.others_shoot(seconds);
         self.move_bullets();
         self.effects.step(&self.gfx.land, WIND, seconds);
@@ -431,6 +459,7 @@ impl Game {
         self.move_camera(seconds);
         self.news.step(seconds);
         self.happen(seconds);
+        self.weather(seconds);
         self.grey -= self.grey * (seconds * 1.2).min(1.);
         self.red -= self.red * (seconds * 1.6).min(1.);
         self.draw(seconds);
@@ -495,7 +524,20 @@ impl Game {
             self.camera.jump(&self.flight);
         }
         #[cfg(feature = "demo")]
+        for (key, sky) in ["1", "2", "3", "4"].into_iter().zip(&dogfight_rules::message::Sky::ALL[1..]) {
+            if hit(&[key], None) {
+                self.gfx.set_sky(*sky);
+                tell(&ToServer::Set(Settings { sky: *sky, ..self.settings }));
+            }
+        }
+        #[cfg(feature = "demo")]
+        let film = hit(&["5"], None);
+        #[cfg(feature = "demo")]
         let (wreck, flares) = (hit(&["F7"], None), hit(&["F8"], None));
+        #[cfg(feature = "demo")]
+        if film {
+            self.start_replay();
+        }
         #[cfg(feature = "demo")]
         if wreck {
             let at = self.flight.at + self.flight.forward() * 420. + self.flight.right() * 60.;
@@ -507,6 +549,10 @@ impl Game {
         if flares {
             let at = self.flight.at + self.flight.forward() * 150.;
             self.effects.flares(at, self.flight.turn, self.flight.velocity * 1.3);
+        }
+        if menu && self.replay.plays() {
+            self.end_replay();
+            return;
         }
         self.show_scores = self.controls.key(&["Tab"]);
         if look {
@@ -824,6 +870,7 @@ impl Game {
             self.effects.shoot(from + velocity * (self.since_round + 1. / gun::RATE), velocity, true, true);
             self.effects.glow(from + forward * 1.5, self.flight.velocity, 1.7, 0.045, vec3(9., 5.5, 2.4));
             self.effects.light(from + forward * 1.2, self.flight.velocity, 26., 0.05, vec3(16., 9., 3.8));
+            self.effects.casing(from - forward * 2.2, self.flight.turn, self.flight.velocity);
         }
     }
 
@@ -832,7 +879,8 @@ impl Game {
         let mut dice = dogfight_rules::Random((self.now * 7.) as u64 | 1);
         dice.roll();
         for p in &self.planes {
-            if p.slot == self.me || p.doing & doing::FIRE == 0 || dice.roll() > seconds * gun::RATE {
+            let own = p.slot == self.me && !self.replay.plays();
+            if own || p.doing & doing::FIRE == 0 || dice.roll() > seconds * gun::RATE {
                 continue;
             }
             let plane = plane(self.pilots.iter().find(|q| q.slot == p.slot).map_or(0, |q| q.plane));
@@ -840,6 +888,9 @@ impl Game {
             let velocity = (p.forward() + dice.ball() * 0.012).normalize() * gun::SPEED + p.velocity;
             self.effects.shoot(from, velocity, false, true);
             self.effects.glow(from, p.velocity, 2.2, 0.06, vec3(9., 5.5, 2.4));
+            if from.distance(self.camera.view.eye) < 260. {
+                self.effects.casing(from - p.forward() * 2., p.turn, p.velocity);
+            }
             if dice.roll() < 0.3 {
                 self.sounds.play_at(Cue::Hit, 0.35, p.at, &self.camera.view);
             }
@@ -878,6 +929,18 @@ impl Game {
     fn move_camera(&mut self, seconds: f32) {
         let size = self.gfx.size();
         self.camera.view.wide = size.x / size.y.max(1.);
+        if self.replay.plays() {
+            self.film(seconds);
+            self.sounds.engine(0.15, 0.25, 0.25);
+            return;
+        }
+        if self.doing == Doing::Fly {
+            if self.follow_missile(seconds) {
+                return;
+            }
+        } else {
+            self.ride = None;
+        }
         match self.doing {
             Doing::Menu => {
                 let (at, _) = self.show_place();
@@ -932,13 +995,27 @@ impl Game {
         let eye = self.camera.view.eye;
         let mut clear: f32 = 1.;
         for k in 1..60 {
-            let at = eye + SUN * (k * k) as f32 * 3.;
+            let at = eye + self.gfx.air.sun.truncate() * (k * k) as f32 * 3.;
             if at.y > 2000. {
                 break;
             }
             clear = clear.min(smooth(-12., 12., at.y - self.gfx.land.surface(at)));
         }
         clear
+    }
+
+    /// Our own plane, like the others.
+    fn own(&self) -> Seen {
+        Seen {
+            slot: self.me,
+            at: self.flight.at,
+            turn: self.flight.turn,
+            velocity: self.flight.velocity,
+            rates: self.flight.rates,
+            doing: (u8::from(self.stick.boost) * doing::BOOST) | (u8::from(self.firing) * doing::FIRE),
+            throttle: 90,
+            health: self.health as u8,
+        }
     }
 
     fn plane_thing(&self, number: u8, at: Vec3, turn: Quat, color: Vec3, heat: f32, damage: f32) -> (usize, Thing) {
@@ -963,7 +1040,7 @@ impl Game {
         }
         let mut focus = eye + self.camera.view.forward * 20.;
         let mut planes = std::mem::take(&mut self.planes);
-        planes.retain(|p| p.slot != self.me);
+        planes.retain(|p| p.slot != self.me || self.replay.plays());
         for p in &planes {
             let number = self.pilot(p.slot).map_or(0, |q| q.plane);
             let color = if self.foe(p.slot) { RED } else { BLUE };
@@ -973,29 +1050,24 @@ impl Game {
             things.push(thing);
             self.dress(p, number, &mut beams, &mut dots, puff);
         }
-        if self.doing == Doing::Fly {
-            let own = Seen {
-                slot: self.me,
-                at: self.flight.at,
-                turn: self.flight.turn,
-                velocity: self.flight.velocity,
-                rates: self.flight.rates,
-                doing: u8::from(self.stick.boost) * doing::BOOST,
-                throttle: 90,
-                health: self.health as u8,
-            };
+        if self.aboard() {
+            let own = self.own();
+            let inside = self.inside();
             let number = self.pilot(self.me).map_or(self.prefs.plane, |p| p.plane);
             let asked = surfaces::asked(number, &self.stick, self.flight.speed());
             let controls = self.surfaces.step(self.me, asked, seconds);
-            if !self.camera.inside {
+            if !inside {
                 let heat = 0.12 + (self.flight.power - 0.9).max(0.) * 0.8;
                 let mut thing = self.plane_thing(number, own.at, own.turn, BLUE, heat, 1. - self.health / 100.);
                 thing.1.controls = controls.to_array();
                 things.push(thing);
             }
-            self.dress(&own, number, &mut beams, &mut dots, puff && !self.camera.inside);
-            if self.camera.inside {
-                beams.clear();
+            let others = beams.len();
+            self.dress(&own, number, &mut beams, &mut dots, puff && !inside);
+            if inside {
+                beams.truncate(others);
+            } else {
+                self.gun_smoke(puff);
             }
             focus = own.at;
         }
@@ -1015,16 +1087,22 @@ impl Game {
             focus = at;
         }
         self.planes = planes;
+        if let Some(at) = self.film_focus() {
+            focus = at;
+        }
 
-        let missiles = self.sync.missiles(self.now);
+        let missiles = self.missiles_seen();
         for m in &missiles {
             let way = m.velocity.normalize_or(Vec3::X);
             let mut thing = Thing::new(m.at, gfx::towards(way), Vec3::splat(2.6), Vec3::ONE);
             thing.state[0] = 1.;
             things.push((MISSILE, thing));
             self.effects.trail((u32::from(m.id) + 1000, 10), m.at - way * 2., 1.);
-            let (beam, mut dot) = flame(m.at - way * 2.2, -way, 0.34, 1.3, f32::from(m.id));
-            dot.size = 7.;
+            // Its fire would blind a camera right behind it.
+            let near = self.ride.as_ref().is_some_and(|ride| ride.id == m.id);
+            let (power, glow) = if near { (0.30, 1.1) } else { (1.3, 7.) };
+            let (beam, mut dot) = flame(m.at - way * 2.2, -way, 0.34, power, f32::from(m.id));
+            dot.size = glow;
             beams.push(beam);
             dots.push(dot);
             if !self.missile_ids.contains(&m.id) && m.from != self.me {
@@ -1034,15 +1112,20 @@ impl Game {
         self.missile_ids = missiles.iter().map(|m| m.id).collect();
         self.effects.paint(&mut things, &mut dots, &mut beams);
         vapour::scraps(eye, &mut dots);
+        let clock = (self.now / 1000.) as f32;
+        let air = self.gfx.air;
+        self.weather.paint(air.rim.w, clock, &mut beams, &mut dots);
+        weather::beacons(&self.gfx.land, eye, air.sunlight.w, clock, &mut dots);
         let fogs = self.effects.take_fogs();
         let mut lamps: Vec<Lamp> = Vec::new();
         self.effects.lamps(&mut lamps);
         for m in &missiles {
             lamps.push(Lamp { at: m.at, reach: 110., color: vec3(6., 3.2, 1.4) });
         }
-        let burning = self.planes.iter().filter(|p| p.doing & doing::BOOST != 0 && p.slot != self.me);
+        let film = self.replay.plays();
+        let burning = self.planes.iter().filter(|p| p.doing & doing::BOOST != 0 && (film || p.slot != self.me));
         let burning = burning.map(|p| (p.at, p.forward()));
-        let own = (self.doing == Doing::Fly && self.stick.boost).then(|| (self.flight.at, self.flight.forward()));
+        let own = (self.aboard() && self.stick.boost).then(|| (self.flight.at, self.flight.forward()));
         for (at, forward) in burning.chain(own) {
             lamps.push(Lamp { at: at - forward * 11., reach: 75., color: vec3(3.0, 1.8, 2.0) });
         }
@@ -1054,7 +1137,7 @@ impl Game {
             _ => self.hud(&mut page),
         }
         let speed = self.flight.speed();
-        let flying = self.doing == Doing::Fly;
+        let flying = self.aboard();
         let mood = Mood {
             grey: if flying { self.grey } else { 0. },
             red: if flying { self.red.max(smooth(28., 5., self.health) * 0.35) } else { 0. },
@@ -1063,9 +1146,15 @@ impl Game {
             wet: self.battle.wet,
             flash: self.battle.flash,
             glitch: if flying { self.battle.glitch } else { 0. },
+            stop: self.film_stop(),
         };
         let blasts = self.effects.blasts();
-        let heat = (flying && !self.camera.inside && self.flight.power > 1.05).then(|| {
+        let outside = flying && !self.camera.inside && self.ride.is_none();
+        let gun = (outside && self.heat > 0.55).then(|| {
+            let at = self.flight.at + self.flight.turn * vec3(0.9, 0.5, self.plane().nose * 0.5);
+            Bend { at, radius: 2.6, strength: (self.heat - 0.55) * 0.045 }
+        });
+        let heat = (outside && self.flight.power > 1.05).then(|| {
             let plane = self.plane();
             let at = self.flight.at + self.flight.turn * (plane.nozzle * vec3(0., 1., 1.) + Vec3::Z * 3.);
             Bend { at, radius: 4.2 + plane.nozzle.x, strength: (self.flight.power - 1.) * 0.030 }
@@ -1083,7 +1172,8 @@ impl Game {
             sun_shows,
             lamps: &mut lamps,
             blasts: &blasts,
-            heat,
+            heat: [heat, gun],
+            scorches: &self.effects.scorches(),
             ink: &page.ink,
         });
         self.page = Some(page);

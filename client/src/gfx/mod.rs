@@ -1,6 +1,7 @@
 //! Draws the battle: shadows, land, sea and sky, then clouds, smoke and fire, and finally what a
 //! camera makes of it.
 
+pub mod air;
 pub mod assets;
 mod land;
 mod pipes;
@@ -11,14 +12,16 @@ pub mod ui;
 
 use bytemuck::{Pod, Zeroable};
 use dogfight_rules::land::Land;
-use dogfight_rules::{SUN, smooth};
-use glam::{Mat4, Quat, Vec2, Vec3, Vec4, vec2};
+use dogfight_rules::message::Sky;
+use dogfight_rules::smooth;
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
 use mumina_arcade_sdk::gpu::{self, Canvas};
 use mumina_arcade_sdk::{ClientStart, Screen, wgpu};
 
+use air::Air;
 use assets::Model;
 use land::Pieces;
-use pipes::{MOST_WOODS, Pipes};
+use pipes::{MOST_WOODS, Pipes, WIDE_SHADOW_SIDE};
 use targets::Targets;
 
 const NEAR: f32 = 0.6;
@@ -76,7 +79,10 @@ struct Scene {
     blasts: [Vec4; 4],
     lamps: [Vec4; 8],
     extra: Vec4,
-    heat: Vec4,
+    heat: [Vec4; 2],
+    air: Air,
+    wide: Mat4,
+    scorch: [Vec4; 8],
 }
 
 /// One copy of a model.
@@ -159,6 +165,8 @@ pub struct Mood {
     pub flash: f32,
     /// Disturbs what the screens in the cockpit show.
     pub glitch: f32,
+    /// How much light the lens keeps out, from 0 to 1.
+    pub stop: f32,
 }
 
 /// Something bright that lights up its surroundings.
@@ -201,8 +209,10 @@ pub struct Shot<'a> {
     pub lamps: &'a mut Vec<Lamp>,
     /// Shock waves.
     pub blasts: &'a [Bend],
-    /// Behind the nozzles.
-    pub heat: Option<Bend>,
+    /// Behind the nozzles, and at a hot gun.
+    pub heat: [Option<Bend>; 2],
+    /// Burnt ground: x and z, radius, and how much of it still glows.
+    pub scorches: &'a [Vec4],
     pub ink: &'a [ui::Ink],
 }
 
@@ -227,6 +237,8 @@ pub struct Gfx {
     canvas: Canvas,
     screen: Screen,
     quality: Quality,
+    sky: Sky,
+    pub air: Air,
     pipes: Pipes,
     targets: Targets,
     pieces: Pieces,
@@ -251,6 +263,8 @@ impl Gfx {
             canvas,
             screen: start.screen,
             quality,
+            sky: Sky::Day,
+            air: Air::of(Sky::Day),
             pipes,
             targets,
             land,
@@ -270,6 +284,16 @@ impl Gfx {
             self.quality = quality;
             self.resize(self.screen);
         }
+    }
+
+    /// Another time of day, or other weather.
+    pub fn set_sky(&mut self, sky: Sky) {
+        if self.sky == sky {
+            return;
+        }
+        self.sky = sky;
+        self.air = Air::of(sky);
+        self.pipes.shine(&self.queue, &self.land, sky, self.air.sun.truncate());
     }
 
     pub fn resize(&mut self, screen: Screen) {
@@ -296,19 +320,32 @@ impl Gfx {
         for (to, lamp) in lamps.as_chunks_mut::<2>().0.iter_mut().zip(shot.lamps.iter()) {
             *to = [(lamp.at - view.eye).extend(lamp.reach), lamp.color.extend(0.)];
         }
+        let mut marks: Vec<Vec4> =
+            shot.scorches.iter().map(|m| *m - Vec4::new(view.eye.x, view.eye.z, 0., 0.)).collect();
+        marks.sort_by(|a, b| a.truncate().truncate().length().total_cmp(&b.truncate().truncate().length()));
+        let mut scorch = [Vec4::ZERO; 8];
+        scorch.iter_mut().zip(marks).for_each(|(to, mark)| *to = mark);
+        let mut air = self.air;
+        air.dim.w *= 1. - shot.mood.stop;
         let matrix = view.matrix();
         // The sun looks at the plane from the side.
         let reach = 17.;
+        let sunward = self.air.sun.truncate();
         let middle = shot.focus - view.eye;
         let shade = Mat4::orthographic_rh(-reach, reach, -reach, reach, 0., reach * 4.)
-            * Mat4::look_to_rh(middle + SUN.normalize() * reach * 2., -SUN.normalize(), Vec3::Y);
+            * Mat4::look_to_rh(middle + sunward * reach * 2., -sunward, Vec3::Y);
         let size = self.size();
         let inner = self.targets.size;
-        let (sun, ahead) = view.project(view.eye + SUN * 1e5);
+        let (sun, ahead) = view.project(view.eye + sunward * 1e5);
+        let dazzles = self.air.dazzles();
         let edge = (sun - 0.5).abs().max_element();
-        let shows = if ahead > 0. { shot.sun_shows * (1. - (edge - 0.5).max(0.) * 4.).max(0.) } else { 0. };
+        let shows = if ahead > 0. { dazzles * shot.sun_shows * (1. - (edge - 0.5).max(0.) * 4.).max(0.) } else { 0. };
         // Beams also reach into the picture when the sun is a little outside of it.
-        let beams = if ahead > 0. { shot.sun_shows.max(0.25) * (1. - (edge - 0.5).max(0.) * 2.8).max(0.) } else { 0. };
+        let beams = if ahead > 0. {
+            dazzles * shot.sun_shows.max(0.25) * (1. - (edge - 0.5).max(0.) * 2.8).max(0.)
+        } else {
+            0.
+        };
         let touch = self.screen.touch;
         let quality = self.quality;
         let steps = quality.pick([18., 26., 36., 64.]);
@@ -326,8 +363,29 @@ impl Gfx {
             blasts,
             lamps,
             extra: Vec4::new(shot.mood.wet, shot.lamps.len().min(4) as f32, beams, shot.mood.flash),
-            heat: shot.heat.as_ref().map_or(Vec4::ZERO, on_screen),
+            heat: shot.heat.map(|bend| bend.as_ref().map_or(Vec4::ZERO, on_screen)),
+            air,
+            wide: self.wide_shade(&view),
+            scorch,
         }
+    }
+
+    /// The sun looks at what is on the ground ahead of the eye. Moves in whole points of the shadow
+    /// map, or its edges would crawl.
+    fn wide_shade(&self, view: &View) -> Mat4 {
+        const REACH: f32 = 900.;
+        const DEEP: f32 = 2600.;
+        let sunward = self.air.sun.truncate();
+        let ahead = view.eye + view.forward.with_y(0.).normalize_or(Vec3::X) * REACH * 0.6;
+        let ground = ahead.with_y(self.land.surface(ahead));
+        let turn = Mat4::look_to_rh(Vec3::ZERO, -sunward, Vec3::Y);
+        let middle = turn.transform_point3(ground);
+        let point = 2. * REACH / WIDE_SHADOW_SIDE as f32;
+        let middle = vec3((middle.x / point).round() * point, (middle.y / point).round() * point, middle.z + DEEP);
+        Mat4::orthographic_rh(-REACH, REACH, -REACH, REACH, 0., DEEP * 2.)
+            * Mat4::from_translation(-middle)
+            * turn
+            * Mat4::from_translation(view.eye)
     }
 
     pub fn draw(&mut self, shot: &mut Shot<'_>) {
@@ -344,19 +402,14 @@ impl Gfx {
         woods.truncate(MOST_WOODS);
         near = near.min(woods.len());
 
-        // Copies of the same model behind each other.
+        let mut casters = shot.things.clone();
+        casters.retain(|(_, t)| {
+            let at = scene.wide.project_point3(t.at - eye);
+            at.x.abs().max(at.y.abs()) < 1. + t.stretch.length() / 900.
+        });
+        let (casters, shaded) = in_runs(&mut casters, eye);
         shot.things.retain(|(_, t)| shot.view.sees(t.at, t.stretch.length()));
-        shot.things.sort_by_key(|(model, _)| *model);
-        shot.things.truncate(MOST_THINGS);
-        let mut runs: Vec<(usize, u32, u32)> = Vec::new();
-        for (i, (model, thing)) in (0_u32..).zip(shot.things.iter_mut()) {
-            thing.at -= eye;
-            match runs.last_mut() {
-                Some(run) if run.0 == *model => run.2 = i + 1,
-                _ => runs.push((*model, i, i + 1)),
-            }
-        }
-        let things: Vec<Thing> = shot.things.iter().map(|(_, thing)| *thing).collect();
+        let (things, runs) = in_runs(shot.things, eye);
         // Smoke covers what is behind it.
         shot.dots.sort_by(|a, b| b.at.distance_squared(eye).total_cmp(&a.at.distance_squared(eye)));
         let skip = shot.dots.len().saturating_sub(MOST_DOTS);
@@ -375,6 +428,7 @@ impl Gfx {
         fill(&pipes.woods, bytemuck::cast_slice(&woods));
         fill(&pipes.pieces, bytemuck::cast_slice(&pieces));
         fill(&pipes.things, bytemuck::cast_slice(&things));
+        fill(&pipes.casters, bytemuck::cast_slice(&casters));
         fill(&pipes.dots, bytemuck::cast_slice(dots));
         fill(&pipes.beams, bytemuck::cast_slice(beams));
         fill(&pipes.fogs, bytemuck::cast_slice(fogs));
@@ -383,10 +437,10 @@ impl Gfx {
         fill(&pipes.page, bytemuck::bytes_of(&page));
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let models = |pass: &mut wgpu::RenderPass<'_>| {
+        let models = |pass: &mut wgpu::RenderPass<'_>, things: &wgpu::Buffer, runs: &[Run]| {
             pass.set_vertex_buffer(0, pipes.corners.slice(..));
-            pass.set_vertex_buffer(1, pipes.things.slice(..));
-            for (model, from, to) in &runs {
+            pass.set_vertex_buffer(1, things.slice(..));
+            for (model, from, to) in runs {
                 let model = &self.models[*model];
                 pass.draw(model.first..model.first + model.count, *from..*to);
             }
@@ -396,14 +450,20 @@ impl Gfx {
             let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.shadow_view, Some(1.))));
             pass.set_pipeline(&pipes.shade);
             pass.set_bind_group(0, &pipes.shade_group, &[]);
-            models(&mut pass);
+            models(&mut pass, &pipes.things, &runs);
+        }
+        {
+            let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.wide_shadow_view, Some(1.))));
+            pass.set_pipeline(&pipes.shade_wide);
+            pass.set_bind_group(0, &pipes.shade_group, &[]);
+            models(&mut pass, &pipes.casters, &shaded);
         }
         {
             let color = (&targets.color, None, Some(wgpu::Color::BLACK));
             let mut pass = targets::pass(&mut encoder, &[color], Some((&targets.depth, Some(0.))));
             pass.set_bind_group(0, &pipes.scene_group, &[]);
             pass.set_pipeline(&pipes.model);
-            models(&mut pass);
+            models(&mut pass, &pipes.things, &runs);
             pass.set_pipeline(&pipes.land);
             pass.set_vertex_buffer(0, pipes.grid.slice(..));
             pass.set_vertex_buffer(1, pipes.pieces.slice(..));
@@ -479,6 +539,23 @@ impl Gfx {
         self.queue.submit([encoder.finish()]);
         self.canvas.present();
     }
+}
+
+/// Model, and from which copy to which.
+type Run = (usize, u32, u32);
+
+/// Copies of the same model behind each other, relative to the eye.
+fn in_runs(things: &mut Vec<(usize, Thing)>, eye: Vec3) -> (Vec<Thing>, Vec<Run>) {
+    things.sort_by_key(|(model, _)| *model);
+    things.truncate(MOST_THINGS);
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, (model, _)) in (0_u32..).zip(things.iter()) {
+        match runs.last_mut() {
+            Some(run) if run.0 == *model => run.2 = i + 1,
+            _ => runs.push((*model, i, i + 1)),
+        }
+    }
+    (things.iter().map(|(_, thing)| Thing { at: thing.at - eye, ..*thing }).collect(), runs)
 }
 
 /// A turn that brings `-z` to `towards`.

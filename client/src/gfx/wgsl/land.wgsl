@@ -64,7 +64,7 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     let d = in.near / far;
     let dpx = dpdx(p);
     let dpy = dpdy(p);
-    if p.y < -2.5 { return vec4f(0.10, 0.16, 0.16, 1.); }
+    if p.y < -2.5 { return vec4f(vec3f(0.10, 0.16, 0.16) * s.dim.rgb, 1.); }
 
     let map = on_land(p.xz);
     let baked = textureSampleGrad(relief, once, map, dpx.xz / LAND, dpy.xz / LAND);
@@ -115,16 +115,29 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     let wood = baked.a * smoothstep(0.55, 1.05, far / s.quality.z) * (1. - steep);
     c = mix(c, vec3f(0.030, 0.056, 0.020) * (0.6 + speckle * 1.2), clamp(wood * 1.5, 0., 0.92));
     c = airfield(p.xz, c);
+    // Burnt where something fell.
+    var embers = 0.;
+    for (var i = 0; i < 8; i++) {
+        let mark = s.scorch[i];
+        if mark.z <= 0. { break; }
+        let r = length(in.near.xz - mark.xy) / mark.z;
+        if r >= 1.45 { continue; }
+        let ragged = r + (puff(vec3f(p.xz / (mark.z * 2.4), 0.4)) - 0.5) * 1.1 + (puff(vec3f(p.xz / (mark.z * 0.7), 0.9)) - 0.5) * 0.4;
+        c = mix(c, vec3f(0.011, 0.010, 0.009), (1. - smoothstep(0.35, 1., ragged)) * 0.94);
+        let coal = smoothstep(0.62, 0.86, puff(vec3f(p.xz / (mark.z * 1.7), s.eye.w * 0.03)) * 0.6 + puff(vec3f(p.zx / (mark.z * 0.57), 0.2 - s.eye.w * 0.05)) * 0.6);
+        embers = max(embers, mark.w * smoothstep(0.75, 0.15, ragged) * coal);
+    }
 
     let fine = s.quality.y * (1. - smoothstep(500., 3500., far));
     n = normalize(n + vec3f(tilt.x, 0., tilt.y) * fine * 0.55);
     let lit = textureSampleLevel(daylight, once, map, 0.);
-    let sun = lit.r * cloud_shadow(p) * max(dot(n, SUN), 0.);
-    var light = SUNLIGHT * sun + sky_ambient(n) * lit.g * 1.05;
+    let shade = lit.r * wide_shadow(in.near, vec3f(0., 1., 0.)) * deep_shadow(in.near, 9);
+    let sun = shade * cloud_shadow(p) * max(dot(n, s.sun.xyz), 0.);
+    var light = s.sunlight.rgb * sun + sky_ambient(n) * lit.g * 1.05;
     // Light that comes back from the sunny side of the valley.
-    light += vec3f(0.20, 0.17, 0.10) * (1. - lit.g) * 0.6;
+    light += weathered(vec3f(0.20, 0.17, 0.10)) * (1. - lit.g) * 0.6;
     // Wet sand mirrors the sky, snow and rock shine a little.
-    let wet = sandy * (1. - smoothstep(0.1, 1.9, p.y));
+    let wet = max(sandy * (1. - smoothstep(0.1, 1.9, p.y)), s.rim.w * 0.55 * smoothstep(0.75, 0.95, n.y));
     let grain = dot(c, vec3f(0.33));
     let rough = mix(mix(mix(0.95, 0.62 - grain * 0.5, steep), 0.50, snowy), 0.20, wet);
     let facing = max(dot(n, -d), 0.03);
@@ -134,12 +147,12 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
         let m = reflect(d, n);
         c = mix(c, sky(normalize(vec3f(m.x, abs(m.y) + 0.05, m.z))) * lit.g, min(mirrors, 0.75));
     }
-    c += SUNLIGHT * sun * min(glint(n, -d, rough), 9.) * (0.05 + 0.10 * wet);
+    c += s.sunlight.rgb * sun * min(glint(n, -d, rough), 9.) * (0.05 + 0.10 * wet);
     // Single crystals of snow that happen to face the sun.
     if snowy > 0.2 && far < 700. {
         let cell = hash2(floor(p.xz * 3.1));
         let spark = step(0.985, cell.x) * smoothstep(0.93, 1., sin(cell.y * 90. + dot(d, vec3f(140., 90., 170.))));
-        c += SUNLIGHT * lit.r * spark * snowy * smoothstep(700., 150., far) * 1.6;
+        c += s.sunlight.rgb * lit.r * spark * snowy * smoothstep(700., 150., far) * 1.6;
     }
-    return vec4f(haze(c, d, far), 1.);
+    return vec4f(haze(c + vec3f(5.5, 1.15, 0.16) * embers, d, far), 1.);
 }

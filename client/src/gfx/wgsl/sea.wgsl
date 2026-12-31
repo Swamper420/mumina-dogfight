@@ -105,7 +105,7 @@ fn mirrored(p: vec3f, m: vec3f, far: f32, steps: i32) -> vec4f {
     c = mix(c, vec3f(0.34, 0.33, 0.32) * (0.6 + speckle * 0.7), 1. - smoothstep(0.66, 0.83, n.y));
     c = mix(c, vec3f(0.85), smoothstep(1000., 1200., q.y) * smoothstep(0.52, 0.76, n.y));
     let lit = textureSampleLevel(daylight, once, map, 0.);
-    c *= SUNLIGHT * lit.r * max(dot(n, SUN), 0.) + sky_ambient(n) * lit.g;
+    c *= s.sunlight.rgb * lit.r * max(dot(n, s.sun.xyz), 0.) + sky_ambient(n) * lit.g;
     return vec4f(mix(c, sky(vec3f(m.x, max(m.y, 0.03), m.z)), 1. - exp(-t / 21000.)), 1.);
 }
 
@@ -142,7 +142,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     let dy = ahead * pixel / max(-d.y, 0.0005);
 
     // Gusts darken and roughen the water in patches.
-    let gust = 0.55 + 0.95 * smoothstep(0.30, 0.72, puff(vec3f(p.xz / 2700. - s.eye.w * vec2f(0.004, 0.003), 0.41)) * 0.65
+    let gust = 0.55 + 0.75 * s.rim.w + 0.95 * smoothstep(0.30, 0.72, puff(vec3f(p.xz / 2700. - s.eye.w * vec2f(0.004, 0.003), 0.41)) * 0.65
         + puff(vec3f(p.zx / 760., s.eye.w * 0.003)) * 0.35);
     var shallow = 40.;
     if inside { shallow = clamp((0.5 - textureSampleLevel(relief, once, map, 0.).b) * 64., 0., 40.); }
@@ -160,8 +160,10 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     let facing = max(dot(n, to_eye), 0.02);
     let shine = 0.02 + 0.98 * pow(1. - facing, 5.) / (1. + 22. * sqrt(rough) * (1. - facing));
 
+    let day = s.sunlight.rgb / DAYLIGHT;
     var sun = cloud_shadow(p);
     if inside { sun *= textureSampleLevel(daylight, once, map, 0.).r; }
+    if far < 2500. { sun *= wide_shadow(d * far, vec3f(0., 1., 0.)) * deep_shadow(d * far, 9); }
 
     // ---- What is under the water ----
     var under = clamp(shallow - w.high * 0.4, 0., 40.);
@@ -175,15 +177,15 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     var bottom = vec3f(0.62, 0.55, 0.40);
     let weed = smoothstep(0.45, 0.66, puff(vec3f(p.xz / 210., 0.9))) * smoothstep(1.5, 5., under);
     bottom = mix(bottom, vec3f(0.10, 0.13, 0.07), weed * 0.75);
-    var light = vec3f(0.30, 0.36, 0.42) + SUNLIGHT * sun * 0.30;
+    var light = vec3f(0.30, 0.36, 0.42) * s.dim.rgb + s.sunlight.rgb * sun * 0.30;
     if rich && under < 14. && pixel < 1.6 {
-        light += SUNLIGHT * sun * caustic(p.xz + slope * under) * 0.32 * smoothstep(0., 1.2, under) * (1. - smoothstep(0.4, 1.6, pixel));
+        light += s.sunlight.rgb * sun * caustic(p.xz + slope * under) * 0.32 * smoothstep(0., 1.2, under) * (1. - smoothstep(0.4, 1.6, pixel));
     }
     // Light from inside the water, most of all through the crests in front of the sun.
-    let through = pow(max(dot(normalize(vec3f(d.x, 0., d.z)), normalize(vec3f(SUN.x, 0., SUN.z))), 0.), 3.);
+    let through = pow(max(dot(normalize(vec3f(d.x, 0., d.z)), normalize(vec3f(s.sun.xyz.x, 0., s.sun.xyz.z))), 0.), 3.);
     let lift = clamp(w.crests * 1.4 + 0.25, 0., 1.);
-    var inner = vec3f(0.0055, 0.040, 0.074) * (0.40 + 0.75 * sun);
-    inner += vec3f(0.010, 0.120, 0.105) * sun * lift * (0.16 + 0.55 * through) * (1. - 0.7 * smoothstep(300., 5000., far));
+    var inner = vec3f(0.0055, 0.040, 0.074) * (0.40 * s.dim.rgb + 0.75 * sun * day);
+    inner += vec3f(0.010, 0.120, 0.105) * sun * day * lift * (0.16 + 0.55 * through) * (1. - 0.7 * smoothstep(300., 5000., far));
     var c = mix(inner, bottom * light, clear);
 
     // ---- What it mirrors ----
@@ -192,7 +194,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     m = normalize(m);
     var up = sky(m);
     let over = p.xz + m.xz / max(m.y, 0.05) * 2000.;
-    up = mix(up, mix(vec3f(0.62, 0.66, 0.74), vec3f(1.5, 1.25, 1.0), 0.45), cloud_cover(over) * smoothstep(0.04, 0.2, m.y) * 0.55);
+    up = mix(up, weathered(mix(vec3f(0.62, 0.66, 0.74), vec3f(1.5, 1.25, 1.0), 0.45)), cloud_cover(over) * smoothstep(0.04, 0.2, m.y) * 0.55);
     if rich && shine > 0.03 && max(abs(p.x), abs(p.z)) < LAND * 0.62 {
         let island = mirrored(p, m, far, select(17, 34, s.quality.x > 50.));
         up = mix(up, island.rgb, island.a * 0.92);
@@ -200,11 +202,11 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     c = mix(c, up, shine);
 
     // Glitter: the share of facets that throw the sun at the eye.
-    let half_way = normalize(to_eye + SUN);
+    let half_way = normalize(to_eye + s.sun.xyz);
     let tilt = half_way.xz / half_way.y + slope;
     let facets = exp(-dot(tilt, tilt) / (2. * rough)) / (2. * PI * rough);
     let mirror_like = 0.02 + 0.98 * pow(1. - max(dot(half_way, to_eye), 0.), 5.);
-    c += SUNLIGHT * min(facets * mirror_like * 0.30 / (4. * max(facing, 0.12) * SUN.y), 15.) * sun;
+    c += s.sunlight.rgb * min(facets * mirror_like * 0.30 / (4. * max(facing, 0.12) * max(s.sun.y, 0.2)), 15.) * sun;
 
     for (var i = 0; i < i32(s.extra.y); i++) {
         // Long, broken reflections of fire.
@@ -237,6 +239,6 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
         foam = max(foam, smoothstep(1.3, 0.1, shallow) * (0.35 + 0.65 * holes));
     }
     foam = max(foam, max(wake(p.xz, vec2f(-8600., 2500.), 0.4), wake(p.xz, vec2f(6500., -1700.), 2.7)));
-    c = mix(c, vec3f(0.80, 0.84, 0.86) * (vec3f(0.30, 0.36, 0.44) + SUNLIGHT * sun * 0.34), clamp(foam, 0., 1.) * 0.9);
+    c = mix(c, vec3f(0.80, 0.84, 0.86) * (vec3f(0.30, 0.36, 0.44) * s.dim.rgb + BOLT * s.core.w + s.sunlight.rgb * sun * 0.34), clamp(foam, 0., 1.) * 0.9);
     return vec4f(haze(c, d, far), 1.);
 }

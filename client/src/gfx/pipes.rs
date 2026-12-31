@@ -1,9 +1,12 @@
 //! Pipelines, buffers and textures that stay for the whole game.
 
 use dogfight_rules::land::Land;
+use dogfight_rules::message::Sky;
+use glam::Vec3;
 use mumina_arcade_sdk::gpu::Canvas;
 use mumina_arcade_sdk::wgpu;
 
+use super::air;
 use super::assets::{self, Corner, Model, Picture};
 use super::{Beam, Dot, Fog, MOST_BEAMS, MOST_DOTS, MOST_FOGS, MOST_INK, MOST_THINGS, Scene, Thing, text, ui};
 
@@ -13,6 +16,8 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
 /// The same number is in `model.wgsl`.
 const SHADOW_SIDE: u32 = 1536;
+/// The same number is in `common.wgsl`.
+pub const WIDE_SHADOW_SIDE: u32 = 2048;
 const MOST_PIECES: usize = 2048;
 pub const MOST_WOODS: usize = 1024;
 
@@ -25,11 +30,15 @@ pub struct Pipes {
     pub pieces: wgpu::Buffer,
     pub woods: wgpu::Buffer,
     pub things: wgpu::Buffer,
+    /// Things that throw a wide shadow.
+    pub casters: wgpu::Buffer,
     pub dots: wgpu::Buffer,
     pub beams: wgpu::Buffer,
     pub fogs: wgpu::Buffer,
     pub ink: wgpu::Buffer,
     pub shadow_view: wgpu::TextureView,
+    pub wide_shadow_view: wgpu::TextureView,
+    daylight: wgpu::Texture,
     pub scene_group: wgpu::BindGroup,
     pub shade_group: wgpu::BindGroup,
     pub page_group: wgpu::BindGroup,
@@ -37,6 +46,7 @@ pub struct Pipes {
     pub cloud_layout: wgpu::BindGroupLayout,
     pub post_layout: wgpu::BindGroupLayout,
     pub shade: wgpu::RenderPipeline,
+    pub shade_wide: wgpu::RenderPipeline,
     pub model: wgpu::RenderPipeline,
     pub land: wgpu::RenderPipeline,
     pub trees: wgpu::RenderPipeline,
@@ -78,6 +88,14 @@ struct Flat<'a> {
 }
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, flat: &Flat<'_>) -> wgpu::TextureView {
+    view_of(&texture(device, queue, flat), flat.view)
+}
+
+fn view_of(texture: &wgpu::Texture, dimension: wgpu::TextureViewDimension) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() })
+}
+
+fn texture(device: &wgpu::Device, queue: &wgpu::Queue, flat: &Flat<'_>) -> wgpu::Texture {
     let volume = flat.dimension == wgpu::TextureDimension::D3;
     let [width, height, deep] = flat.size;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -111,7 +129,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, flat: &Flat<'_>) -> wgpu::
             );
         }
     }
-    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(flat.view), ..Default::default() })
+    texture
 }
 
 fn pictures(
@@ -244,6 +262,15 @@ struct Grounds {
     layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
+    wide_shadow_view: wgpu::TextureView,
+    daylight: wgpu::Texture,
+}
+
+/// Sun and open sky for each point of the land, with other sunlight or that of a day.
+fn light_of(sun: Option<Vec<u8>>) -> Vec<u8> {
+    let light = include_bytes!("../../../assets/light.bin");
+    let (day, open) = light.split_at(light.len() / 2);
+    sun.as_deref().unwrap_or(day).iter().zip(open).flat_map(|(a, b)| [*a, *b]).collect()
 }
 
 /// Everything the shaders of the scene look things up in.
@@ -277,10 +304,8 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
     let n = land.points as u32;
     let heights = upload(device, queue, &flat(n, Format::R32Float, 4, bytemuck::cast_slice(&land.heights)));
     let relief = pictures(device, queue, &[assets::relief(land)], Format::Rgba8Unorm, View::D2);
-    let light = include_bytes!("../../../assets/light.bin");
-    let (sun, open) = light.split_at(light.len() / 2);
-    let light: Vec<u8> = sun.iter().zip(open).flat_map(|(a, b)| [*a, *b]).collect();
-    let light = upload(device, queue, &flat(n / 2, Format::Rg8Unorm, 2, &light));
+    let daylight = texture(device, queue, &flat(n / 2, Format::Rg8Unorm, 2, &light_of(None)));
+    let light = view_of(&daylight, View::D2);
     let puffs = upload(
         device,
         queue,
@@ -297,18 +322,21 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
     let colors = pictures(device, queue, &colors, Format::Rgba8UnormSrgb, View::D2Array);
     let bumps = pictures(device, queue, &bumps, Format::Rgba8Unorm, View::D2Array);
     let plates = pictures(device, queue, &super::plating::plates(), Format::Rgba8Unorm, View::D2Array);
-    let shadow = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width: SHADOW_SIDE, height: SHADOW_SIDE, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: DEPTH,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let shadow_view = shadow.create_view(&wgpu::TextureViewDescriptor::default());
+    let shadow_map = |side| {
+        let shadow = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        shadow.create_view(&wgpu::TextureViewDescriptor::default())
+    };
+    let (shadow_view, wide_shadow_view) = (shadow_map(SHADOW_SIDE), shadow_map(WIDE_SHADOW_SIDE));
 
     let soft = wgpu::TextureSampleType::Float { filterable: true };
     let hard = wgpu::TextureSampleType::Float { filterable: false };
@@ -328,6 +356,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             texture_type(wgpu::TextureSampleType::Depth, View::D2, false),
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
             texture_type(soft, View::D2Array, false),
+            texture_type(wgpu::TextureSampleType::Depth, View::D2, false),
         ],
     );
     let view = wgpu::BindingResource::TextureView;
@@ -347,9 +376,10 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             view(&shadow_view),
             wgpu::BindingResource::Sampler(&compares),
             view(&plates),
+            view(&wide_shadow_view),
         ],
     );
-    Grounds { layout, group, shadow_view }
+    Grounds { layout, group, shadow_view, wide_shadow_view, daylight }
 }
 
 const UNIFORM: wgpu::BindingType = wgpu::BindingType::Buffer {
@@ -442,17 +472,20 @@ impl Pipes {
             samples: SAMPLES,
             depth: nearer,
         };
-        let shade = pipeline(
-            device,
-            &Pipe {
-                vertex: "shade",
-                fragment: None,
-                layouts: &[&shade_layout],
-                samples: 1,
-                depth: Some((wgpu::CompareFunction::Less, true)),
-                ..solid
-            },
-        );
+        let shade = |vertex| {
+            pipeline(
+                device,
+                &Pipe {
+                    vertex,
+                    fragment: None,
+                    layouts: &[&shade_layout],
+                    samples: 1,
+                    depth: Some((wgpu::CompareFunction::Less, true)),
+                    ..solid
+                },
+            )
+        };
+        let (shade, shade_wide) = (shade("shade"), shade("shade_wide"));
         let model = pipeline(device, &solid);
         let land_pipe = pipeline(
             device,
@@ -608,6 +641,7 @@ impl Pipes {
             woods: buffer(device, MOST_WOODS * 16, Usage::VERTEX),
             pieces: buffer(device, MOST_PIECES * 16, Usage::VERTEX),
             things: buffer(device, MOST_THINGS * size_of::<Thing>(), Usage::VERTEX),
+            casters: buffer(device, MOST_THINGS * size_of::<Thing>(), Usage::VERTEX),
             dots: buffer(device, MOST_DOTS * size_of::<Dot>(), Usage::VERTEX),
             beams: buffer(device, MOST_BEAMS * size_of::<Beam>(), Usage::VERTEX),
             fogs: buffer(device, MOST_FOGS * size_of::<Fog>(), Usage::VERTEX),
@@ -617,6 +651,8 @@ impl Pipes {
             page,
             page_group,
             shadow_view: grounds.shadow_view,
+            wide_shadow_view: grounds.wide_shadow_view,
+            daylight: grounds.daylight,
             scene_group: grounds.group,
             depth_layout,
             cloud_layout,
@@ -628,6 +664,7 @@ impl Pipes {
             develop: post("develop", None, Canvas::FORMAT),
             post_layout,
             shade,
+            shade_wide,
             model,
             land: land_pipe,
             trees,
@@ -642,6 +679,20 @@ impl Pipes {
             write,
         };
         (pipes, models)
+    }
+}
+
+impl Pipes {
+    /// The sun moved, and with it the shadows of the mountains.
+    pub fn shine(&self, queue: &wgpu::Queue, land: &Land, sky: Sky, sun: Vec3) {
+        let side = self.daylight.width();
+        let light = light_of((sky != Sky::Day).then(|| air::shadows(land, sun, side as usize)));
+        queue.write_texture(
+            self.daylight.as_image_copy(),
+            &light,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 2), rows_per_image: Some(side) },
+            self.daylight.size(),
+        );
     }
 }
 

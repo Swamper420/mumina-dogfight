@@ -49,6 +49,29 @@ pub enum Mode {
     Alone,
 }
 
+/// The time of day and the weather.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sky {
+    /// Another one each round.
+    #[default]
+    Varied,
+    Day,
+    Sunset,
+    Night,
+    Storm,
+}
+
+impl Sky {
+    pub const ALL: [Self; 5] = [Self::Varied, Self::Day, Self::Sunset, Self::Night, Self::Storm];
+
+    /// What it is in this round.
+    #[must_use]
+    pub fn in_round(self, round: usize) -> Self {
+        let turns = [Self::Day, Self::Sunset, Self::Storm, Self::Night];
+        if self == Self::Varied { turns[round % turns.len()] } else { self }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub mode: Mode,
@@ -57,11 +80,12 @@ pub struct Settings {
     /// From 0 to 2.
     pub skill: u8,
     pub minutes: u8,
+    pub sky: Sky,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { mode: Mode::Teams, planes: 10, skill: 1, minutes: 8 }
+        Self { mode: Mode::Teams, planes: 10, skill: 1, minutes: 8, sky: Sky::Varied }
     }
 }
 
@@ -176,6 +200,8 @@ pub enum ToClient {
         settings: Settings,
         host: Slot,
         stage: Stage,
+        /// Never `Varied`.
+        sky: Sky,
     },
     World(World),
     /// Somebody is in the air again.

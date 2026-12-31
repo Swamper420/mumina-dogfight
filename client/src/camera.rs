@@ -113,6 +113,34 @@ impl Camera {
         self.look(eye, forward + tremble, Vec3::Y);
     }
 
+    /// Right behind a missile. `first` when it wasn't followed before.
+    pub fn ride(&mut self, at: Vec3, way: Vec3, first: bool, seconds: f32) {
+        let tremble = self.shake.watch(seconds) * self.strength;
+        self.fov += (1.12 - self.fov) * towards(5., seconds);
+        self.direction = if first { way } else { self.direction.lerp(way, towards(7., seconds)).normalize_or(way) };
+        let d = self.direction;
+        let side = d.cross(Vec3::Y).normalize_or(Vec3::X);
+        self.up = Vec3::Y;
+        self.look(at - d * 7.5 + side.cross(d) * 1.9 + side * 1.1, d + tremble, Vec3::Y);
+    }
+
+    /// Away from where the missile hit.
+    pub fn back_off(&mut self, at: Vec3, way: Vec3, ground: f32, seconds: f32) {
+        let tremble = self.shake.watch(seconds) * self.strength;
+        let goal = at - way * 95. + Vec3::Y * 22.;
+        let mut eye = self.view.eye.lerp(goal, towards(4.5, seconds));
+        eye.y = eye.y.max(ground);
+        self.look(eye, (at - eye).normalize_or(way) + tremble, Vec3::Y);
+    }
+
+    /// Exactly from here to there.
+    pub fn film(&mut self, eye: Vec3, at: Vec3, fov: f32, seconds: f32) {
+        let tremble = self.shake.watch(seconds) * self.strength;
+        self.fov = fov;
+        self.up = Vec3::Y;
+        self.look(eye, (at - eye).normalize_or(Vec3::X) + tremble, Vec3::Y);
+    }
+
     /// Hang behind somebody who still flies.
     pub fn chase(&mut self, at: Vec3, forward: Vec3, seconds: f32) {
         let tremble = self.shake.watch(seconds) * self.strength;

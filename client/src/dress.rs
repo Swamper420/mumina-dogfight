@@ -9,12 +9,13 @@ use glam::{Vec3, vec3};
 
 use crate::effects::flame;
 use crate::effects::vapour::collar;
-use crate::game::{Doing, Game};
+use crate::game::Game;
 use crate::gfx::{Beam, Dot};
 use crate::shake::SOUND;
 use crate::sound::Cue;
 use crate::surfaces;
 use crate::sync::Seen;
+use crate::weather::lamp;
 
 impl Game {
     /// Nozzles, vapour and smoke of one plane.
@@ -42,7 +43,10 @@ impl Game {
             let tip = p.at + p.turn * (wing * vec3(side, 1., 1.));
             self.effects.trail((u32::from(p.slot), i), tip, pull.max(cold));
         }
-        let inside = self.camera.inside && p.slot == self.me;
+        let inside = self.inside() && p.slot == self.me;
+        if !inside {
+            self.night_lights(p, wing, plane.nozzle.z, dots);
+        }
         if !inside && p.at.distance(self.camera.view.eye) < 1800. {
             let seed = f32::from(p.slot) * 1.37 % 10.;
             let press = smooth(0.08, 0.20, slip) * smooth(120., 200., speed);
@@ -76,6 +80,33 @@ impl Game {
         }
     }
 
+    /// Red on the left wing, green on the right one, white at the back, and flashes on both wings.
+    fn night_lights(&self, p: &Seen, wing: Vec3, back: f32, dots: &mut Vec<Dot>) {
+        let eye = self.camera.view.eye;
+        let dark = 0.35 + 0.65 * self.gfx.air.sunlight.w;
+        let phase = ((self.now / 1250.) as f32 + f32::from(p.slot) * 0.37).fract();
+        let flash = phase < 0.045 || (0.12..0.165).contains(&phase);
+        for (side, color) in [(-1., vec3(5., 0.25, 0.15)), (1., vec3(0.2, 4.2, 1.1))] {
+            let tip = p.at + p.turn * (wing * vec3(side, 1., 1.) + vec3(side * 0.12, 0., 0.));
+            lamp(dots, eye, tip, color * dark * 0.8, 0.30, 3800.);
+            if flash {
+                lamp(dots, eye, tip + p.turn * Vec3::Z * 0.6, vec3(9., 9.5, 11.) * dark, 1.15, 6000.);
+            }
+        }
+        lamp(dots, eye, p.at + p.turn * vec3(0., 0.7, back + 0.3), vec3(1.4, 1.4, 1.5) * dark, 0.17, 3000.);
+    }
+
+    /// The gun of a plane at work: empty cases, and smoke once it is too hot.
+    pub fn gun_smoke(&mut self, puff: bool) {
+        let nose = self.plane().nose;
+        let flight = &self.flight;
+        let muzzle = flight.at + flight.turn * vec3(0.9, 0.05, nose * 0.55);
+        if puff && (self.jammed || self.heat > 0.72) {
+            let solid = if self.jammed { 0.34 } else { 0.16 };
+            self.effects.smoke(muzzle, flight.velocity * 0.93, 0.35, 0.5, 0.62, solid);
+        }
+    }
+
     fn over_sea(&self, at: Vec3) -> bool {
         self.gfx.land.ground(at.x, at.z) < -0.5
     }
@@ -101,7 +132,7 @@ impl Game {
         if p.at.y < 90. && self.over_sea(p.at) {
             self.effects.slap(p.at.with_y(0.5), p.velocity, smooth(90., 25., p.at.y));
         }
-        if p.slot == self.me && self.doing == Doing::Fly {
+        if p.slot == self.me && self.aboard() {
             self.sounds.play(Cue::Far, 0.9);
             self.sounds.play(Cue::Deep, 0.7);
             self.camera.shake.shock(0.5);

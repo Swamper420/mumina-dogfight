@@ -106,7 +106,7 @@ fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f
     let steps = select(10., 15., in.shape.x < 0.5);
     let long = (end - start) / steps;
     let shift = hash2(floor(in.at.xy) + fract(s.eye.w * 7.13) * 531.).x;
-    let sun = vec3f(dot(SUN, right), dot(SUN, up), dot(SUN, back));
+    let sun = vec3f(dot(s.sun.xyz, right), dot(s.sun.xyz, up), dot(s.sun.xyz, back));
     var light = 0.;
     var through = 1.;
     for (var i = 0.; i < steps && through > 0.03; i += 1.) {
@@ -131,7 +131,7 @@ fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f
     let far = length(in.middle.xyz);
     let thin = 1. - air(in.middle.xyz / far, far);
     // Drops of water throw light ahead: bright against the sun.
-    let ahead = 0.50 + 1.1 * pow(max(dot(d, SUN), 0.), 5.) * (1. - 0.6 * solid);
-    let c = SUNLIGHT * light * ahead * cloud_shadow(in.middle.xyz + s.eye.xyz) + vec3f(0.36, 0.44, 0.56) * solid;
+    let ahead = 0.50 + 1.1 * pow(max(dot(d, s.sun.xyz), 0.), 5.) * (1. - 0.6 * solid);
+    let c = s.sunlight.rgb * light * ahead * cloud_shadow(in.middle.xyz + s.eye.xyz) + (vec3f(0.36, 0.44, 0.56) * s.dim.rgb + BOLT * s.core.w) * solid;
     return vec4f(mix(sky(vec3f(d.x, max(d.y, 0.03), d.z)) * solid, c, thin), solid);
 }

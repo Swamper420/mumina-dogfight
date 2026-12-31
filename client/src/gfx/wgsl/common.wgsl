@@ -15,7 +15,19 @@ struct Scene {
     blasts: array<vec4f, 4>, // shock waves: middle on the screen, radius and strength
     lamps: array<vec4f, 8>,  // lights near the eye: place and reach, then colour
     extra: vec4f,    // drops on the lens, number of lamps, sunbeams, flash
-    heat: vec4f,     // hot air: middle on the screen, radius and strength
+    heat: array<vec4f, 2>, // hot air behind nozzles and at the gun: middle on the screen, radius and strength
+    // The weather, see air.rs.
+    sun: vec4f,      // where it is, 1 for the moon
+    sunlight: vec4f, // lamps that are on
+    rim: vec4f,      // rain
+    warm: vec4f,     // more clouds
+    zenith: vec4f,   // stars
+    halo: vec4f,     // mist
+    core: vec4f,     // lightning
+    dim: vec4f,      // exposure
+    // From near the eye to the wide shadow map.
+    wide: mat4x4f,
+    scorch: array<vec4f, 8>, // burnt ground: near x and z, radius, and how much still glows
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 @group(0) @binding(1) var tiles: sampler;
@@ -30,35 +42,43 @@ struct Scene {
 @group(0) @binding(10) var compares: sampler_comparison;
 @group(0) @binding(11) var plates: texture_2d_array<f32>;   // slope, how rough, how bright; see plating.rs
 
-const SUN = vec3f(-0.62022, 0.36013, 0.69725);
-const SUNLIGHT = vec3f(4.3, 3.35, 2.35);
+@group(0) @binding(12) var wide_shadows: texture_depth_2d;  // of houses, ships and all planes
+
+// Light of the sun on a clear day.
+const DAYLIGHT = vec3f(4.3, 3.35, 2.35);
+// Colour of lightning.
+const BOLT = vec3f(0.62, 0.70, 1.05);
 const LAND = 24576.;
 const PI = 3.14159265;
 
 fn sky(d: vec3f) -> vec3f {
     let up = max(d.y, 0.);
-    let to_sun = max(dot(d, SUN), 0.);
-    let flat_sun = max(dot(normalize(vec3f(d.x, 0.001, d.z)), normalize(vec3f(SUN.x, 0., SUN.z))), 0.);
+    let to_sun = max(dot(d, s.sun.xyz), 0.);
+    let flat_sun = max(dot(normalize(vec3f(d.x, 0.001, d.z)), normalize(vec3f(s.sun.x, 0., s.sun.z))), 0.);
     let high = 1. - exp(-up * 3.4);
-    let rim = mix(vec3f(0.46, 0.58, 0.74), vec3f(1.05, 0.74, 0.50), pow(flat_sun, 2.5) * 0.85);
-    var c = mix(rim, vec3f(0.066, 0.215, 0.44), high);
-    c += vec3f(1.1, 0.62, 0.30) * pow(to_sun, 7.) * 0.34;
-    c += vec3f(1.3, 0.95, 0.62) * pow(to_sun, 90.) * 0.75;
-    return c;
+    let rim = mix(s.rim.rgb, s.warm.rgb, pow(flat_sun, 2.5) * 0.85);
+    var c = mix(rim, s.zenith.rgb, high);
+    c += s.halo.rgb * pow(to_sun, 7.);
+    c += s.core.rgb * pow(to_sun, 90.);
+    return c + BOLT * s.core.w * 0.5;
 }
 
 fn sky_ambient(n: vec3f) -> vec3f {
     let up = n.y * 0.5 + 0.5;
-    let side = dot(n, SUN) * 0.5 + 0.5;
-    return mix(vec3f(0.16, 0.155, 0.14), vec3f(0.36, 0.47, 0.68), up) + vec3f(0.16, 0.10, 0.05) * side;
+    let side = dot(n, s.sun.xyz) * 0.5 + 0.5;
+    return (mix(vec3f(0.16, 0.155, 0.14), vec3f(0.36, 0.47, 0.68), up) + vec3f(0.16, 0.10, 0.05) * side) * s.dim.rgb
+        + BOLT * s.core.w * (0.4 + up);
 }
+
+// Something as bright as on a clear day, in this weather.
+fn weathered(c: vec3f) -> vec3f { return c * mix(s.dim.rgb, s.sunlight.rgb / DAYLIGHT, 0.5) + c * BOLT * s.core.w; }
 
 // How much air is between the eye and a point this far away.
 fn air(d: vec3f, far: f32) -> f32 {
     let fall = 1. / 1500.;
     let y = select(d.y, 0.0002, abs(d.y) < 0.0002);
     let depth = exp(-max(s.eye.y, 0.) * fall) * (1. - exp(-far * y * fall)) / (y * fall);
-    return 1. - exp(-depth / 21000. - far / 90000.);
+    return 1. - exp((-depth / 21000. - far / 90000.) * s.halo.w);
 }
 
 fn haze(color: vec3f, d: vec3f, far: f32) -> vec3f {
@@ -77,7 +97,7 @@ fn cloud_cover(p: vec2f) -> f32 {
     let q = p + vec2f(14., 6.) * s.eye.w;
     let a = puff(vec3f(q / 23000., 0.31));
     let b = puff(vec3f(q.yx / 9100., 0.77));
-    return smoothstep(0.50, 0.74, a * 0.62 + b * 0.48);
+    return smoothstep(0.50, 0.74, a * 0.62 + b * 0.48 + s.warm.w);
 }
 
 fn cloud(p: vec3f, cover: f32, fine: bool) -> f32 {
@@ -97,8 +117,8 @@ fn cloud(p: vec3f, cover: f32, fine: bool) -> f32 {
 
 // Sun that gets through the clouds to something below them.
 fn cloud_shadow(p: vec3f) -> f32 {
-    let up = max(CLOUD_LOW + 260. - p.y, 0.) / SUN.y;
-    let at = p + SUN * up;
+    let up = max(CLOUD_LOW + 260. - p.y, 0.) / max(s.sun.y, 0.2);
+    let at = p + s.sun.xyz * up;
     let there = 1. - smoothstep(CLOUD_LOW, CLOUD_LOW + 500., p.y);
     let q = vec3f(at.x, CLOUD_LOW + 260., at.z);
     return 1. - 0.78 * there * smoothstep(0.02, 0.4, cloud(q, cloud_cover(at.xz), false));
@@ -127,7 +147,7 @@ fn hash2(p: vec2f) -> vec2f {
 
 // Rough and shiny surfaces under the sun, after Trowbridge and Reitz.
 fn glint(n: vec3f, to_eye: vec3f, rough: f32) -> f32 {
-    let half_way = normalize(to_eye + SUN);
+    let half_way = normalize(to_eye + s.sun.xyz);
     let a = rough * rough;
     let c = max(dot(n, half_way), 0.);
     let k = c * c * (a * a - 1.) + 1.;
@@ -146,6 +166,37 @@ fn lamplight(near: vec3f, n: vec3f) -> vec3f {
         sum += s.lamps[i * 2 + 1].rgb * (1. - part) * (1. - part) * facing / (1. + 60. * part);
     }
     return sum;
+}
+
+// Shadows that planes, houses and ships throw on something with this normal, up to a kilometre away.
+fn wide_shadow(near: vec3f, n: vec3f) -> f32 {
+    let q = s.wide * vec4f(near + n * 1.3, 1.);
+    let edge = max(abs(q.x), abs(q.y));
+    if edge > 0.97 || q.z >= 1. { return 1.; }
+    let uv = q.xy * vec2f(0.5, -0.5) + 0.5;
+    var sum = 0.;
+    for (var i = 0; i < 4; i++) {
+        let shift = (vec2f(f32(i & 1), f32(i >> 1u)) - 0.5) * 1.1 / 2048.;
+        sum += textureSampleCompareLevel(wide_shadows, compares, uv + shift, q.z - 0.00025);
+    }
+    return mix(sum * 0.25, 1., smoothstep(0.85, 0.97, edge));
+}
+
+// The sharp shadow of our own plane, however far below it the ground is. Softer the deeper it falls.
+fn deep_shadow(near: vec3f, taps: i32) -> f32 {
+    let q = s.shade * vec4f(near, 1.);
+    if max(abs(q.x), abs(q.y)) > 0.97 || q.z < 0.4 { return 1.; }
+    let deep = (q.z - 0.5) * 68.;
+    let soft = min(0.12 + deep * 0.0045, 2.6) / 34.;
+    let uv = q.xy * vec2f(0.5, -0.5) + 0.5;
+    var sum = 0.;
+    for (var i = 0; i < taps; i++) {
+        // A spiral of points.
+        let r = sqrt((f32(i) + 0.5) / f32(taps)) * soft;
+        let turn = f32(i) * 2.39996;
+        sum += textureSampleCompareLevel(shadows, compares, uv + vec2f(cos(turn), sin(turn)) * r, min(q.z - 0.004, 0.9999));
+    }
+    return sum / f32(taps);
 }
 
 struct Full {

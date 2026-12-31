@@ -1,4 +1,5 @@
 use dogfight_rules::flight::Flight;
+use dogfight_rules::message::Sky;
 use mumina_arcade_sdk::testing::{self, ServerCall};
 
 use super::*;
@@ -138,6 +139,11 @@ fn rounds_end_and_aces_are_remembered() {
     assert_eq!((best[0].name.as_str(), best[0].kills, best[0].wins), ("P1", 3, 1));
     run(&mut game, now, 15);
     assert!(game.fighting());
+    let mut skies = heard().into_iter().filter_map(|m| match m {
+        ToClient::Roster { sky, .. } => Some(sky),
+        _ => None,
+    });
+    assert_eq!(skies.next_back(), Some(Sky::Sunset), "the weather changes with the round");
     assert_eq!(game.seats[0].kills, 0);
 }
 
