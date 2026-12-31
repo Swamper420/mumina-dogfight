@@ -1,0 +1,129 @@
+struct Ground {
+    @builtin(position) at: vec4f,
+    @location(0) near: vec3f,
+}
+
+// A square piece of land: corner, size, and how far away it is still drawn this finely.
+@vertex fn shape(@location(0) grid: vec2f, @location(1) piece: vec4f) -> Ground {
+    var at = piece.xy + grid * piece.z / 32.;
+    // Points in between slide to their neighbours before the next coarser piece takes over.
+    let h = land_height(at);
+    let far = length(vec3f(at.x, h, at.y) - s.eye.xyz);
+    let slide = clamp((far / piece.w - 0.72) / 0.25, 0., 1.);
+    at -= fract(grid * 0.5) * 2. * slide * piece.z / 32.;
+    let near = vec3f(at.x - s.eye.x, land_height(at) - s.eye.y, at.y - s.eye.z);
+    return Ground(s.view * vec4f(near, 1.), near);
+}
+
+const SAND = 0;
+const GRASS = 1;
+const MEADOW = 2;
+const CLIFF = 3;
+const SNOW = 4;
+
+fn layer(uv: vec2f, dx: vec2f, dy: vec2f, which: i32, far: f32) -> vec3f {
+    // Two sizes hide that it repeats.
+    let close = textureSampleGrad(ground, tiles, uv, which, dx, dy).rgb;
+    let wide = textureSampleGrad(ground, tiles, uv.yx * 0.093 + 0.37, which, dx.yx * 0.093, dy.yx * 0.093).rgb;
+    return mix(close * (0.45 + 1.1 * wide.g / max(dot(wide, vec3f(0.33)), 0.05) * dot(wide, vec3f(0.6))), wide, far);
+}
+
+fn bump(uv: vec2f, dx: vec2f, dy: vec2f, which: i32) -> vec2f {
+    return textureSampleGrad(bumps, tiles, uv, which, dx, dy).rg * 2. - 1.;
+}
+
+// The airfield: concrete, asphalt and paint, by metres across and along the runway.
+fn airfield(p: vec2f, color: vec3f) -> vec3f {
+    let turn = 0.35;
+    let q = p - vec2f(3300., 5200.);
+    let across = q.x * cos(turn) - q.y * sin(turn);
+    let along = q.x * sin(turn) + q.y * cos(turn);
+    if abs(across) > 330. || abs(along) > 1500. { return color; }
+    let soft = max(length(fwidth(p)) * 0.6, 0.05);
+    let box = vec2f(abs(across), abs(along));
+    var c = color;
+    let inside = 1. - smoothstep(-soft, soft, max(box.x - 30., box.y - 1300.));
+    let taxi = 1. - smoothstep(-soft, soft, max(abs(across - 120.) - 11., box.y - 1200.));
+    let apron = 1. - smoothstep(-soft, soft, max(abs(across - 205.) - 65., abs(along) - 420.));
+    var links = 1.;
+    for (var i = -1; i <= 1; i++) {
+        links = min(links, smoothstep(-soft, soft, max(abs(along - f32(i) * 1000.) - 12., abs(across - 75.) - 46.)));
+    }
+    let worn = 0.75 + 0.5 * puff(vec3f(p / 90., 0.2));
+    c = mix(c, vec3f(0.20, 0.20, 0.195) * worn, max(max(taxi, apron), 1. - links));
+    c = mix(c, vec3f(0.055, 0.057, 0.06) * worn, inside);
+    let dash = step(0.5, fract(along / 60.)) * (1. - smoothstep(0.45, 0.45 + soft, abs(across)));
+    let side = 1. - smoothstep(0.4, 0.4 + soft, abs(box.x - 27.));
+    let keys = step(1235., box.y) * step(box.y, 1275.) * step(0.45, fract(across / 5.4)) * step(box.x, 25.);
+    return mix(c, vec3f(0.72), inside * max(max(dash * step(box.y, 1200.), side), keys) * 0.85);
+}
+
+@fragment fn surface(in: Ground) -> @location(0) vec4f {
+    let p = in.near + s.eye.xyz;
+    let far = length(in.near);
+    let d = in.near / far;
+    let dpx = dpdx(p);
+    let dpy = dpdy(p);
+    if p.y < -2.5 { return vec4f(0.10, 0.16, 0.16, 1.); }
+
+    let map = on_land(p.xz);
+    let baked = textureSampleGrad(relief, once, map, dpx.xz / LAND, dpy.xz / LAND);
+    let slope = baked.xy * 2. - 1.;
+    var n = normalize(vec3f(slope.x, sqrt(max(1. - dot(slope, slope), 0.02)), slope.y));
+    let patchy = puff(vec3f(p.xz / 1900., 0.13));
+    let speckle = puff(vec3f(p.xz / 260., 0.63));
+
+    let blend = smoothstep(350., 2600., far);
+    let size = 1. / 26.;
+    let flat_uv = p.xz * size;
+    let fx = dpx.xz * size;
+    let fy = dpy.xz * size;
+
+    let snowy = smoothstep(960., 1230., p.y + (patchy - 0.5) * 420. + (speckle - 0.5) * 160.) * smoothstep(0.52, 0.76, n.y);
+    let steep = 1. - smoothstep(0.66, 0.83, n.y + (speckle - 0.5) * 0.16);
+    let sandy = 1. - smoothstep(1.6, 6.5, p.y + (speckle - 0.5) * 5.);
+    let dry = smoothstep(180., 760., p.y + (patchy - 0.5) * 500.);
+
+    var c = layer(flat_uv, fx, fy, GRASS, blend) * vec3f(0.92, 1.0, 0.72);
+    if dry > 0. {
+        c = mix(c, layer(flat_uv * 0.8, fx * 0.8, fy * 0.8, MEADOW, blend) * vec3f(0.95, 0.9, 0.85), dry);
+    }
+    var tilt = bump(flat_uv, fx, fy, GRASS).xy;
+    if steep > 0. {
+        let k = 1. / 47.;
+        let x = layer(p.zy * k, dpx.zy * k, dpy.zy * k, CLIFF, blend);
+        let z = layer(p.xy * k, dpx.xy * k, dpy.xy * k, CLIFF, blend);
+        let w = abs(n.x) / (abs(n.x) + abs(n.z) + 0.001);
+        let rock = mix(z, x, smoothstep(0.35, 0.65, w));
+        // Colder than the photograph.
+        let grey = vec3f(dot(rock, vec3f(0.35, 0.45, 0.2)));
+        c = mix(c, mix(rock, grey * vec3f(0.98, 0.97, 1.0), 0.72) * 0.92, steep);
+        let bx = bump(p.zy * k, dpx.zy * k, dpy.zy * k, CLIFF);
+        let bz = bump(p.xy * k, dpx.xy * k, dpy.xy * k, CLIFF);
+        tilt = mix(tilt, mix(bz, bx, w) * 1.6, steep);
+    }
+    if sandy > 0. {
+        let sand = layer(flat_uv, fx, fy, SAND, blend) * vec3f(1.45, 1.3, 1.05);
+        let wet = 1. - 0.45 * (1. - smoothstep(0.2, 1.6, p.y));
+        c = mix(c, sand * wet, sandy);
+    }
+    if snowy > 0. {
+        c = mix(c, layer(flat_uv, fx, fy, SNOW, blend) * vec3f(1.12, 1.16, 1.25), snowy);
+        tilt = mix(tilt, bump(flat_uv, fx, fy, SNOW) * 0.5, snowy);
+    }
+    // Woods too far away for single trees.
+    let wood = baked.a * smoothstep(0.55, 1.05, far / s.quality.z) * (1. - steep);
+    c = mix(c, vec3f(0.030, 0.056, 0.020) * (0.6 + speckle * 1.2), clamp(wood * 1.5, 0., 0.92));
+    c = airfield(p.xz, c);
+
+    let fine = s.quality.y * (1. - smoothstep(500., 3500., far));
+    n = normalize(n + vec3f(tilt.x, 0., tilt.y) * fine * 0.55);
+    let lit = textureSampleLevel(daylight, once, map, 0.);
+    let sun = lit.r * cloud_shadow(p) * max(dot(n, SUN), 0.);
+    var light = SUNLIGHT * sun + sky_ambient(n) * lit.g * 1.05;
+    // Light that comes back from the sunny side of the valley.
+    light += vec3f(0.20, 0.17, 0.10) * (1. - lit.g) * 0.6;
+    c *= light + lamplight(in.near, n);
+    c += SUNLIGHT * snowy * glint(n, -d, 0.55) * sun * 0.05;
+    return vec4f(haze(c, d, far), 1.);
+}

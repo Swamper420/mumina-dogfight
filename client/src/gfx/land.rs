@@ -1,0 +1,145 @@
+//! Which pieces of the island to draw, and how finely.
+
+use dogfight_rules::land::{Land, SIZE};
+use glam::{Quat, Vec2, Vec3, vec2, vec3};
+
+use super::View;
+
+/// Metres along the smallest pieces, which have 32 squares along each side.
+const PIECE: f32 = 384.;
+const LEVELS: usize = 7;
+
+/// Lowest and highest point of every piece, smallest pieces first.
+pub struct Pieces {
+    levels: Vec<Vec<(f32, f32)>>,
+    /// How far the smallest pieces reach.
+    pub reach: f32,
+}
+
+impl Pieces {
+    pub fn new(land: &Land) -> Self {
+        let n = land.points / 32;
+        let mut first = vec![(f32::MAX, f32::MIN); n * n];
+        for (k, h) in land.heights.iter().enumerate() {
+            let (i, j) = (k % land.points / 32, k / land.points / 32);
+            let piece = &mut first[j * n + i];
+            *piece = (piece.0.min(*h), piece.1.max(*h));
+        }
+        let mut levels = vec![first];
+        let mut n = n;
+        while n > 1 {
+            let from = levels.last().expect("there is a first one");
+            let half = n / 2;
+            let join = |k: usize| {
+                let (i, j) = (k % half * 2, k / half * 2);
+                let four = [j * n + i, j * n + i + 1, (j + 1) * n + i, (j + 1) * n + i + 1];
+                four.iter().fold((f32::MAX, f32::MIN), |(low, high), at| (low.min(from[*at].0), high.max(from[*at].1)))
+            };
+            let next = (0..half * half).map(join).collect();
+            levels.push(next);
+            n = half;
+        }
+        Self { levels, reach: 1000. }
+    }
+
+    /// Blocks of trees in sight: corner in cells, nothing, and whether they are far away. The far
+    /// ones come last. Returns how many are near, too.
+    pub fn woods(&self, view: &View, reach: f32) -> (Vec<[f32; 4]>, usize) {
+        const CELLS: f32 = 16.;
+        const BLOCK: f32 = 13. * CELLS;
+        let n = (SIZE / PIECE) as usize;
+        let around = (reach / BLOCK).ceil() as i32;
+        let middle = (vec2(view.eye.x, view.eye.z) / BLOCK).floor();
+        let (mut near, mut far) = (Vec::new(), Vec::new());
+        for k in 0..(2 * around + 1).pow(2) {
+            let (i, j) = (k % (2 * around + 1) - around, k / (2 * around + 1) - around);
+            let block = middle + vec2(i as f32, j as f32);
+            let center = (block + 0.5) * BLOCK;
+            let away = center.distance(vec2(view.eye.x, view.eye.z)) - BLOCK * 0.71;
+            let cell = (center + SIZE / 2.) / PIECE;
+            if away > reach || cell.min_element() < 0. || cell.max_element() >= n as f32 {
+                continue;
+            }
+            let (low, high) = self.levels[0][cell.y as usize * n + cell.x as usize];
+            let at = vec3(center.x, f32::midpoint(low, high), center.y);
+            if high < 1. || !view.sees(at, BLOCK + (high - low) / 2.) {
+                continue;
+            }
+            let distant = away > reach * 0.33;
+            let list = if distant { &mut far } else { &mut near };
+            list.push([block.x * CELLS, block.y * CELLS, 0., f32::from(u8::from(distant))]);
+        }
+        let count = near.len();
+        near.extend(far);
+        (near, count)
+    }
+
+    /// Corner, size and reach of each piece in sight, the nearest first.
+    pub fn choose(&self, view: &View) -> Vec<[f32; 4]> {
+        let mut out = Vec::new();
+        self.look(view, LEVELS - 1, 0, 0, &mut out);
+        let eye = vec2(view.eye.x, view.eye.z);
+        let away = |p: &[f32; 4]| (vec2(p[0], p[1]) + p[2] / 2.).distance_squared(eye);
+        out.sort_by(|a, b| away(a).total_cmp(&away(b)));
+        out
+    }
+
+    fn reach_of(&self, level: usize) -> f32 {
+        self.reach * (1 << level) as f32
+    }
+
+    /// False when it is too far away for this level.
+    fn look(&self, view: &View, level: usize, i: usize, j: usize, out: &mut Vec<[f32; 4]>) -> bool {
+        let size = PIECE * (1 << level) as f32;
+        let corner = vec2(i as f32, j as f32) * size - Vec2::splat(SIZE / 2.);
+        let n = (SIZE / size) as usize;
+        let (low, high) = self.levels[level][j * n + i];
+        let least = vec3(corner.x, low, corner.y);
+        let most = vec3(corner.x + size, high, corner.y + size);
+        let near = view.eye.clamp(least, most).distance(view.eye);
+        if level + 1 < LEVELS && near > self.reach_of(level) {
+            return false;
+        }
+        // Nothing but sea, or behind the player.
+        if high < -4. || !view.sees((least + most) / 2., (most - least).length() / 2.) {
+            return true;
+        }
+        if level == 0 || near > self.reach_of(level - 1) {
+            out.push([corner.x, corner.y, size, self.reach_of(level)]);
+            return true;
+        }
+        for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            if !self.look(view, level - 1, i * 2 + di, j * 2 + dj, out) {
+                // Its shape is that of this level, only in a smaller piece.
+                let half = size / 2.;
+                let at = corner + vec2(di as f32, dj as f32) * half;
+                out.push([at.x, at.y, half, self.reach_of(level - 1)]);
+            }
+        }
+        true
+    }
+}
+
+impl View {
+    /// Look up, to the left, and lean to the left, by radians.
+    pub fn turn(&mut self, by: Vec3) {
+        let turn = Quat::from_axis_angle(self.right(), by.x)
+            * Quat::from_axis_angle(self.up, by.y)
+            * Quat::from_axis_angle(-self.forward, by.z);
+        self.forward = (turn * self.forward).normalize();
+        self.up = (turn * self.up).normalize();
+    }
+
+    /// Is any of this ball on the screen?
+    pub fn sees(&self, at: Vec3, radius: f32) -> bool {
+        let near = at - self.eye;
+        let deep = near.dot(self.forward);
+        if deep < -radius {
+            return false;
+        }
+        let tall = (self.fov / 2.).tan();
+        let wide = tall * self.wide;
+        let inside = |across: f32, slope: f32| across.abs() - deep * slope <= radius * slope.hypot(1.);
+        inside(near.dot(self.right()), wide) && inside(near.dot(self.up), tall)
+    }
+}

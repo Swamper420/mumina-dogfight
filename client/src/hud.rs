@@ -1,0 +1,586 @@
+//! Instruments over the view.
+
+use std::f32::consts::{PI, TAU};
+
+use dogfight_rules::message::{Mode, Pilot, Stage, Weapon, Winner, doing};
+use dogfight_rules::{BASES, FIELD, missile, smooth};
+use glam::{Vec2, Vec3, Vec3Swizzles, vec2};
+
+use crate::controls::{PADS, Pad, STICK, pad_at};
+use crate::game::{Doing, FUEL, Game};
+use crate::gfx::text::Font::{Mono, Title};
+use crate::gfx::ui::Align::{Left, Middle, Right};
+use crate::gfx::ui::{Color, Page};
+
+const RADAR: f32 = 5200.;
+
+impl Game {
+    /// Where a point of the world is on the page, if it is ahead.
+    fn on_page(&self, size: Vec2, at: Vec3) -> Option<Vec2> {
+        let (on, deep) = self.camera.view.project(at);
+        (deep > 1.).then(|| on * size)
+    }
+
+    pub fn hud(&mut self, page: &mut Page) {
+        let flying = self.doing == Doing::Fly;
+        let scores = self.show_scores || matches!(self.stage, Stage::Over { .. });
+        if !scores {
+            self.names(page);
+        }
+        if flying && !scores {
+            self.sight(page);
+            self.dials(page);
+            self.weapons(page);
+            self.radar(page);
+            self.warnings(page);
+            if self.touch {
+                self.pads(page);
+            }
+        }
+        self.score_bar(page);
+        if self.now < self.volume_until {
+            let at = vec2(page.size.x / 2. - 100., page.size.y - 132.);
+            page.panel(at, vec2(200., 44.), Color::GLASS);
+            page.text(at + vec2(100., 19.), 15., Middle, Color::WHITE, Title, "VOLUME");
+            page.fill(at + vec2(16., 28.), vec2(168., 6.), Color::WHITE.fade(0.14));
+            page.fill(at + vec2(16., 28.), vec2(16.8 * f32::from(self.prefs.volume), 6.), Color::ORANGE);
+        }
+        self.feed(page);
+        self.shouts(page);
+        if let Doing::Dead { since, .. } = self.doing {
+            let left = 3.5 - (self.now - since) / 1000.;
+            let text = if left > 0. {
+                format!("Back in the air in {:.0}", left.ceil())
+            } else if self.touch {
+                "Tap to fly".into()
+            } else {
+                "Space to fly   Esc for another plane".into()
+            };
+            let at = vec2(page.size.x / 2., page.size.y - 70.);
+            page.text(at, 22., Middle, Color::WHITE, Title, &text);
+        }
+        if scores {
+            self.scores(page);
+        }
+    }
+
+    /// Boxes around the others, and arrows to those outside.
+    fn names(&self, page: &mut Page) {
+        for p in &self.planes {
+            if p.slot == self.me {
+                continue;
+            }
+            let foe = self.foe(p.slot);
+            let color = if foe { Color::RED } else { Color::BLUE };
+            let far = p.at.distance(self.camera.view.eye);
+            let target = Some(p.slot) == self.target && self.doing == Doing::Fly;
+            let on = self.on_page(page.size, p.at);
+            let inside = on.filter(|at| at.cmpge(Vec2::splat(12.)).all() && at.cmplt(page.size - 12.).all());
+            let Some(at) = inside else {
+                if target || (foe && far < 1600.) {
+                    self.arrow(page, p.at, color, target);
+                }
+                continue;
+            };
+            let half = (900. / far * page.size.y / 660. * 9.).clamp(if target { 13. } else { 5. }, 90.);
+            let faint = 1. - smooth(3500., 9000., far) * 0.65;
+            if target {
+                let arm = half * 0.45;
+                for (x, y) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
+                    let corner = at + vec2(x, y) * half;
+                    page.line(corner, corner - vec2(x * arm, 0.), 1.8, color);
+                    page.line(corner, corner - vec2(0., y * arm), 1.8, color);
+                }
+                let name = self.name_of(p.slot);
+                page.text(at + vec2(half + 8., -half + 9.), 15., Left, color, Title, &name);
+                let km = format!("{:.1} km", far / 1000.);
+                page.text(at + vec2(half + 8., -half + 23.), 11., Left, color, Mono, &km);
+                let bar = at + vec2(-half, half + 6.);
+                page.fill(bar, vec2(half * 2., 3.), Color::GLASS);
+                page.fill(bar, vec2(half * 2. * f32::from(p.health) / 100., 3.), color);
+            } else {
+                // A small mark above says friend or foe.
+                let tip = at - vec2(0., half + 5.);
+                page.shape([tip - vec2(5., 7.), tip + vec2(5., -7.), tip, tip], color.fade(faint));
+                if far < 3200. {
+                    let name = self.name_of(p.slot);
+                    page.text(tip - vec2(0., 11.), 12., Middle, color.fade(faint * 0.9), Title, &name);
+                }
+            }
+        }
+    }
+
+    fn arrow(&self, page: &mut Page, at: Vec3, color: Color, large: bool) {
+        let view = &self.camera.view;
+        let near = at - view.eye;
+        let way = vec2(near.dot(view.right()), -near.dot(view.up)).normalize_or(Vec2::Y);
+        let middle = page.size / 2.;
+        let place = middle + way * page.size.y * 0.36;
+        let size = if large { 13. } else { 8. };
+        let side = way.perp() * size * 0.7;
+        page.shape(
+            [place + way * size, place + side, place - side, place - way * size * 0.3],
+            color.fade(if large { 0.95 } else { 0.55 }),
+        );
+    }
+
+    fn sight(&self, page: &mut Page) {
+        let forward = self.flight.forward();
+        let eye = self.camera.view.eye;
+        // Far enough that it doesn't matter where the camera is.
+        let cross = self.on_page(page.size, eye + forward * 900. + (self.flight.at - eye) * 0.4);
+        let color = Color::HUD;
+        if let Some(at) = cross {
+            page.circle(at, 11., 1.5, color);
+            page.disc(at, 1.3, color);
+            for angle in [0., PI, -PI / 2.] {
+                let way = Vec2::from_angle(angle);
+                page.line(at + way * 11., at + way * 20., 1.5, color);
+            }
+            if self.news.hit > 0. {
+                let mark = Color::WHITE.fade(self.news.hit * 6.);
+                for angle in [PI / 4., 3. * PI / 4., 5. * PI / 4., 7. * PI / 4.] {
+                    let way = Vec2::from_angle(angle);
+                    page.line(at + way * 9., at + way * 18., 2.4, mark);
+                }
+            }
+            if self.heat > 0.02 {
+                let hot = if self.jammed {
+                    Color::RED
+                } else if self.heat > 0.7 {
+                    Color::ORANGE
+                } else {
+                    color
+                };
+                page.arc(at, 27., PI * 0.75, PI * (0.75 - 0.5 * self.heat), 3., hot);
+            }
+            self.horizon(page, at);
+        }
+        if let Some((pip, far)) = self.pip()
+            && let Some(at) = self.on_page(page.size, pip)
+        {
+            let near = cross.map_or(999., |c| c.distance(at));
+            let color = if near < 13. { Color::RED } else { Color::ORANGE };
+            page.circle(at, 8., 2., color);
+            page.disc(at, 2., color);
+            // How far, as part of a circle.
+            page.arc(at, 13., -PI / 2., -PI / 2. + TAU * (1. - far / 1900.).clamp(0.05, 1.), 1.6, color.fade(0.8));
+            if let Some(from) = self.target.and_then(|t| self.planes.iter().find(|p| p.slot == t))
+                && let Some(from) = self.on_page(page.size, from.at)
+                && from.distance(at) > 26.
+            {
+                let way = (at - from).normalize();
+                page.line(from + way * 12., at - way * 10., 1., color.fade(0.45));
+            }
+        }
+        if self.lock > 0.
+            && self.missiles >= 1.
+            && let Some(target) = self.planes.iter().find(|p| Some(p.slot) == self.target)
+            && let Some(at) = self.on_page(page.size, target.at)
+        {
+            let part = (self.lock / missile::LOCK_SECONDS).min(1.);
+            let locked = self.locked();
+            let color = if locked { Color::RED } else { Color::HUD };
+            let size = 25. + (1. - part) * 70.;
+            let turn = (1. - part) * 1.6;
+            let corner = |k: f32| at + Vec2::from_angle(turn + k * PI / 2.) * size;
+            for k in 0..4 {
+                page.line(corner(k as f32), corner(k as f32 + 1.), 1.8, color);
+            }
+            if locked && !((self.now / 160.) as u64).is_multiple_of(3) {
+                page.text(at + vec2(0., size + 16.), 15., Middle, color, Title, "LOCK");
+            }
+        }
+    }
+
+    /// Lines that stay level while the plane does not.
+    fn horizon(&self, page: &mut Page, cross: Vec2) {
+        let forward = self.flight.forward();
+        let flat = forward.with_y(0.);
+        if flat.length() < 0.3 {
+            return;
+        }
+        let flat = flat.normalize();
+        let eye = self.camera.view.eye + (self.flight.at - self.camera.view.eye) * 0.4;
+        for degrees in [-30_i32, -20, -10, 0, 10, 20, 30] {
+            let angle = (degrees as f32).to_radians();
+            if (forward.y.asin() - angle).abs() > 0.30 {
+                continue;
+            }
+            let way = flat * angle.cos() + Vec3::Y * angle.sin();
+            let side = flat.cross(Vec3::Y);
+            let size = page.size;
+            let point = |s: f32| self.on_page(size, eye + (way + side * s).normalize() * 900.);
+            let (inner, outer) = if degrees == 0 { (0.10, 0.27) } else { (0.10, 0.165) };
+            for s in [-1., 1.] {
+                if let (Some(a), Some(b)) = (point(inner * s), point(outer * s)) {
+                    let faint = Color::HUD.fade(0.55 * smooth(420., 120., cross.distance((a + b) / 2.)));
+                    page.line(a, b, 1.3, faint);
+                    if degrees != 0 && s > 0. {
+                        page.text(b + vec2(6., 4.), 10., Left, faint, Mono, &degrees.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn dials(&self, page: &mut Page) {
+        let middle = page.size / 2.;
+        let away = (page.size.x * 0.24).min(330.);
+        let color = Color::HUD;
+        let kmh = self.flight.speed() * 3.6;
+        let height = self.flight.at.y * 1.;
+        let dial = |page: &mut Page, x: f32, value: f32, title: &str, step: f32, side: f32| {
+            let at = vec2(x, middle.y);
+            page.panel(at + vec2(-42., -15.), vec2(84., 30.), Color::GLASS);
+            page.frame(at + vec2(-42., -15.), vec2(84., 30.), 1.2, color.fade(0.7));
+            page.text(at + vec2(35., 7.), 20., Right, color, Mono, &format!("{value:.0}"));
+            page.text(at + vec2(0., -26.), 12., Middle, color.fade(0.75), Title, title);
+            // Marks that run past.
+            let edge = x + side * 50.;
+            let gap = 13.;
+            let first = (value / step).floor();
+            for k in -7..=7 {
+                let mark = first + k as f32;
+                let y = middle.y - (mark - value / step) * gap;
+                if mark < 0. || (y - middle.y).abs() > 92. {
+                    continue;
+                }
+                let long = if mark as i64 % 5 == 0 { 10. } else { 5. };
+                let faint = color.fade(0.6 * (1. - (y - middle.y).abs() / 100.));
+                page.line(vec2(edge, y), vec2(edge + side * long, y), 1.2, faint);
+            }
+        };
+        dial(page, middle.x - away, kmh, "KM/H", 20., 1.);
+        dial(page, middle.x + away, height, "M", 20., -1.);
+        let load = self.flight.load();
+        let hard = if load > 7.5 { Color::ORANGE } else { color.fade(0.8) };
+        page.text(vec2(middle.x - away - 42., middle.y + 34.), 13., Left, hard, Mono, &format!("G {load:.1}"));
+        let ground = self.flight.at.y - self.gfx.land.surface(self.flight.at);
+        if ground < 600. {
+            let low = if ground < 120. { Color::ORANGE } else { color.fade(0.8) };
+            page.text(vec2(middle.x + away + 42., middle.y + 34.), 13., Right, low, Mono, &format!("R {ground:.0}"));
+        }
+        // Compass.
+        let forward = self.flight.forward();
+        let heading = forward.x.atan2(-forward.z).to_degrees().rem_euclid(360.);
+        let y = 74.;
+        for k in -4..=4 {
+            let mark = ((heading / 15.).round() + k as f32) * 15.;
+            let x = middle.x + (mark - heading) * 3.1;
+            let faint = color.fade(0.8 * (1. - (x - middle.x).abs() / 210.));
+            page.line(vec2(x, y), vec2(x, y + 6.), 1.2, faint);
+            let mark = mark.rem_euclid(360.) as i32;
+            let name = match mark {
+                0 => "N".into(),
+                90 => "E".into(),
+                180 => "S".into(),
+                270 => "W".into(),
+                _ => format!("{:02}", mark / 10),
+            };
+            if mark % 30 == 0 {
+                page.text(vec2(x, y + 19.), 12., Middle, faint, Mono, &name);
+            }
+        }
+        page.shape(
+            [vec2(middle.x - 5., y - 8.), vec2(middle.x + 5., y - 8.), vec2(middle.x, y - 1.), vec2(middle.x, y - 1.)],
+            color,
+        );
+    }
+
+    fn weapons(&self, page: &mut Page) {
+        let plane = self.plane();
+        // The thumbs need that corner on phones.
+        let right = if self.touch { page.size.x / 2. + 150. } else { page.size.x - 24. };
+        let bottom = page.size.y - if self.touch { 14. } else { 24. };
+        let wide = if self.touch { 300. } else { 232. };
+        let left = right - wide;
+        let bar = |page: &mut Page, y: f32, part: f32, name: &str, color: Color| {
+            page.text(vec2(left, y + 8.), 13., Left, Color::WHITE, Title, name);
+            let at = vec2(left + 62., y);
+            let size = vec2(wide - 62., 9.);
+            page.fill(at, size, Color::GLASS);
+            page.fill(at, vec2(size.x * part.clamp(0., 1.), size.y), color);
+            for k in 1..10 {
+                let x = at.x + size.x * k as f32 / 10.;
+                page.fill(vec2(x, at.y), vec2(1.5, size.y), Color(0., 0.02, 0.03, 0.6));
+            }
+        };
+        let health = self.health / 100.;
+        let color = if health < 0.3 {
+            Color::RED
+        } else if health < 0.6 {
+            Color::ORANGE
+        } else {
+            Color::HUD
+        };
+        bar(page, bottom - 9., health, "ARMOR", color);
+        let fuel = self.fuel / FUEL;
+        bar(page, bottom - 27., fuel, "BOOST", if fuel < 0.2 { Color::ORANGE } else { Color::BLUE });
+        let rack = |page: &mut Page, y: f32, have: f32, most: u8, name: &str, size: Vec2| {
+            page.text(vec2(left, y + 10.), 13., Left, Color::WHITE, Title, name);
+            for k in 0..most {
+                let at = vec2(left + 62. + f32::from(k) * (size.x + 7.), y);
+                let part = (have - f32::from(k)).clamp(0., 1.);
+                page.fill(at, size, Color::GLASS);
+                let color = if part >= 1. { Color::HUD } else { Color::DIM.fade(0.6) };
+                page.fill(at + vec2(0., size.y * (1. - part)), vec2(size.x, size.y * part), color);
+            }
+        };
+        rack(page, bottom - 52., self.missiles, plane.missiles, "MISSILE", vec2(15., 13.));
+        rack(page, bottom - 74., self.flares, plane.flares, "FLARE", vec2(15., 13.));
+    }
+
+    fn radar(&self, page: &mut Page) {
+        let radius = if self.touch { 54. } else { 82. };
+        let at = if self.touch { vec2(radius + 16., 128.) } else { vec2(radius + 24., page.size.y - radius - 24.) };
+        page.disc(at, radius, Color::GLASS);
+        page.circle(at, radius, 1.4, Color::HUD.fade(0.55));
+        page.circle(at, radius / 2., 1., Color::HUD.fade(0.22));
+        let forward = self.flight.forward().xz().normalize_or(Vec2::NEG_Y);
+        let right = vec2(-forward.y, forward.x);
+        let place = |world: Vec3| {
+            let apart = (world - self.flight.at).xz();
+            let on = vec2(apart.dot(right), -apart.dot(forward)) / RADAR;
+            (at + on.clamp_length_max(0.97) * radius, on.length() < 1.)
+        };
+        let teams = self.settings.mode == Mode::Teams;
+        let mine = self.pilot(self.me).map_or(0, |p| usize::from(p.team));
+        for (i, base) in BASES.iter().enumerate() {
+            let (p, _) = place(*base);
+            let color = if teams && i != mine { Color::RED } else { Color::BLUE };
+            page.frame(p - 4., vec2(8., 8.), 1.3, color.fade(0.85));
+        }
+        page.frame(place(FIELD).0 - 4., vec2(8., 8.), 1.3, Color::DIM);
+        for p in self.planes.iter().filter(|p| p.slot != self.me) {
+            let (on, near) = place(p.at);
+            let color = if self.foe(p.slot) { Color::RED } else { Color::BLUE };
+            let size = if Some(p.slot) == self.target { 4.6 } else { 3.2 };
+            if near {
+                let way = p.forward().xz();
+                let way = vec2(way.dot(right), -way.dot(forward)).normalize_or(Vec2::NEG_Y);
+                let side = way.perp() * size;
+                page.shape(
+                    [on + way * size * 1.7, on + side - way * size, on - side - way * size, on - way * size * 0.4],
+                    color,
+                );
+            } else {
+                page.disc(on, 1.8, color.fade(0.6));
+            }
+        }
+        if let Some(world) = self.sync.latest() {
+            for m in &world.missiles {
+                let (on, near) = place(m.at);
+                if near {
+                    let color = if m.to == Some(self.me) { Color::ORANGE } else { Color::WHITE.fade(0.8) };
+                    page.disc(on, 1.7, color);
+                }
+            }
+        }
+        page.shape([at - vec2(0., 7.), at + vec2(4.5, 5.), at + vec2(-4.5, 5.), at + vec2(0., 2.)], Color::WHITE);
+    }
+
+    fn warnings(&self, page: &mut Page) {
+        let middle = page.size / 2.;
+        let blink = !((self.now / 130.) as u64).is_multiple_of(3);
+        let mut y = middle.y + 118.;
+        let mut warn = |page: &mut Page, text: &str, color: Color| {
+            let wide = page.fonts.width(Title, text) * 24. + 36.;
+            page.panel(vec2(middle.x - wide / 2., y - 23.), vec2(wide, 32.), Color::GLASS);
+            if blink {
+                page.frame(vec2(middle.x - wide / 2., y - 23.), vec2(wide, 32.), 1.6, color);
+                page.text(vec2(middle.x, y + 1.), 24., Middle, color, Title, text);
+            }
+            y += 40.;
+        };
+        if let Some(far) = self.threat() {
+            warn(page, if far < 900. { "MISSILE  FLARE NOW" } else { "MISSILE" }, Color::RED);
+        }
+        if self.pull_up() {
+            warn(page, "PULL UP", Color::RED);
+        }
+        if self.leaving() {
+            warn(page, "RETURN TO THE BATTLE", Color::ORANGE);
+        }
+        if self.stalls() {
+            warn(page, "STALL", Color::ORANGE);
+        }
+        let repaired = self.planes.iter().any(|p| p.slot == self.me && p.doing & doing::REPAIR != 0);
+        if repaired {
+            page.text(vec2(middle.x, y), 20., Middle, Color::HUD, Title, "REPAIRING");
+        }
+        if let Some((from, left)) = self.news.hurt_from {
+            // A red arc on the side it came from.
+            let view = &self.camera.view;
+            let near = from - view.eye;
+            let way = vec2(near.dot(view.right()), -near.dot(view.up)).normalize_or(Vec2::Y).to_angle();
+            page.arc(middle, page.size.y * 0.3, way - 0.32, way + 0.32, 7., Color::RED.fade(left));
+        }
+    }
+
+    fn pads(&self, page: &mut Page) {
+        for (pad, place, radius, name) in PADS {
+            let at = pad_at(place, page.size);
+            let on = self.controls.pad(pad);
+            let ready = match pad {
+                Pad::Missile => self.missiles >= 1.,
+                Pad::Flare => self.flares >= 1.,
+                Pad::Boost => self.fuel > 1.,
+                Pad::Gun => !self.jammed,
+                _ => true,
+            };
+            let color = match pad {
+                Pad::Missile if ready && self.locked() => Color::RED,
+                Pad::Flare if self.threat().is_some() => Color::ORANGE,
+                _ if ready => Color::WHITE,
+                _ => Color::DIM.fade(0.4),
+            };
+            page.disc(at, radius, if on { color.fade(0.4) } else { Color::GLASS.fade(0.75) });
+            page.circle(at, radius, 2., color.fade(0.85));
+            page.text(at + vec2(0., 5.), (radius * 0.36).clamp(11., 18.), Middle, color, Title, name);
+        }
+        if let Some((from, to)) = self.controls.stick() {
+            page.circle(from, STICK, 2., Color::WHITE.fade(0.4));
+            page.disc(from + (to - from).clamp_length_max(STICK), 27., Color::WHITE.fade(0.35));
+        } else {
+            let at = vec2(150., page.size.y - 140.);
+            page.circle(at, STICK, 1.6, Color::WHITE.fade(0.2));
+            page.text(at + vec2(0., 5.), 14., Middle, Color::WHITE.fade(0.35), Title, "STEER");
+        }
+    }
+
+    fn score_bar(&self, page: &mut Page) {
+        let middle = page.size.x / 2.;
+        let (until, _) = match self.stage {
+            Stage::Fight { until_ms } => (until_ms, false),
+            Stage::Over { until_ms, .. } => (until_ms, true),
+        };
+        let left = ((f64::from(until) - self.sync.server_now(self.now)) / 1000.).max(0.) as u32;
+        let time = format!("{}:{:02}", left / 60, left % 60);
+        page.panel(vec2(middle - 46., 12.), vec2(92., 36.), Color::GLASS);
+        let hurry = if left < 30 { Color::ORANGE } else { Color::WHITE };
+        page.text(vec2(middle, 38.), 24., Middle, hurry, Title, &time);
+        let side = |page: &mut Page, x: f32, points: u32, color: Color| {
+            page.panel(vec2(x - 36., 12.), vec2(72., 36.), color.fade(0.55));
+            page.text(vec2(x, 39.), 28., Middle, Color::WHITE, Title, &points.to_string());
+        };
+        let (ours, theirs) = if self.settings.mode == Mode::Teams {
+            let mine = self.pilot(self.me).map_or(0, |p| p.team);
+            let sum = |own: bool| {
+                let on = self.pilots.iter().filter(|p| (p.team == mine) == own);
+                on.map(|p| u32::from(p.kills)).sum::<u32>()
+            };
+            (sum(true), sum(false))
+        } else {
+            let others = self.pilots.iter().filter(|p| p.slot != self.me);
+            let mine = self.pilot(self.me).map_or(0, |p| u32::from(p.kills));
+            (mine, others.map(|p| u32::from(p.kills)).max().unwrap_or(0))
+        };
+        side(page, middle - 88., ours, Color(0.05, 0.35, 0.85, 1.));
+        side(page, middle + 88., theirs, Color(0.8, 0.1, 0.06, 1.));
+    }
+
+    fn feed(&self, page: &mut Page) {
+        let mut y = 34.;
+        for line in &self.news.lines {
+            let faint = (line.left * 1.5).min(1.);
+            let size = 15.;
+            let mut x = page.size.x - 24.;
+            let word = match (&line.by, line.weapon) {
+                (None, _) => "crashed",
+                (_, Weapon::Gun) => "gunned down",
+                (_, Weapon::Missile) => "blew up",
+                (_, Weapon::Ground) => "drove into the ground",
+            };
+            let who = &line.who;
+            let parts: Vec<(&str, Color)> = match &line.by {
+                Some(by) => vec![(&who.0, who.1), (word, Color::DIM), (&by.0, by.1)],
+                None => vec![(word, Color::DIM), (&who.0, who.1)],
+            };
+            let wide: f32 = parts.iter().map(|(t, _)| page.fonts.width(Title, t) * size + 7.).sum();
+            let back = if line.ours { Color(0.18, 0.16, 0.05, 0.75) } else { Color::GLASS };
+            page.panel(vec2(x - wide - 5., y - 16.), vec2(wide + 13., 23.), back.fade(faint));
+            for (text, color) in parts {
+                x -= page.text(vec2(x, y), size, Right, color.fade(faint), Title, text) + 7.;
+            }
+            y += 26.;
+        }
+    }
+
+    fn shouts(&self, page: &mut Page) {
+        let Some((text, below, left)) = &self.news.shout else {
+            return;
+        };
+        let age = 2.6 - left;
+        let faint = (left * 2.).min(1.) * (age * 9.).min(1.);
+        // It lands with a bump.
+        let size = 40. * (1. + 0.7 * (1. - (age * 6.).min(1.)).powi(2));
+        let at = vec2(page.size.x / 2., page.size.y * 0.25);
+        page.text(at, size, Middle, Color::WHITE.fade(faint), Title, text);
+        page.text(at + vec2(0., 25.), 19., Middle, Color::ORANGE.fade(faint), Title, below);
+    }
+
+    pub fn scores(&self, page: &mut Page) {
+        let teams = self.settings.mode == Mode::Teams;
+        let mine = self.pilot(self.me).map_or(0, |p| p.team);
+        let rows = |team: Option<bool>| {
+            let on = |p: &&Pilot| team.is_none_or(|own| (p.team == mine) == own);
+            let mut rows: Vec<&Pilot> = self.pilots.iter().filter(on).collect();
+            rows.sort_by_key(|p| std::cmp::Reverse((p.kills, p.score, u16::MAX - p.deaths)));
+            rows
+        };
+        let lists: Vec<(&str, Vec<&Pilot>, Color)> = if teams {
+            vec![("BLUE WING", rows(Some(true)), Color::BLUE), ("RED WING", rows(Some(false)), Color::RED)]
+        } else {
+            vec![("EVERYBODY FOR THEMSELVES", rows(None), Color::ORANGE)]
+        };
+        let wide = if teams { 390. } else { 520. };
+        let most = lists.iter().map(|l| l.1.len()).max().unwrap_or(0) as f32;
+        let step = 25_f32.min((page.size.y - 210.) / most.max(1.));
+        let high = 62. + step * most;
+        let all = wide * lists.len() as f32 + 14. * (lists.len() as f32 - 1.);
+        let mut x = (page.size.x - all) / 2.;
+        let mut y = ((page.size.y - high) / 2.).max(130.);
+        if let Stage::Over { winner, .. } = self.stage {
+            let (text, color) = match winner {
+                Winner::Team(team) if team == mine => ("VICTORY".into(), Color::HUD),
+                Winner::Team(_) => ("DEFEAT".into(), Color::RED),
+                Winner::Pilot(slot) if slot == self.me => ("VICTORY".into(), Color::HUD),
+                Winner::Pilot(slot) => (format!("{} WINS", self.name_of(slot).to_uppercase()), Color::ORANGE),
+                Winner::Nobody => ("DRAW".into(), Color::WHITE),
+            };
+            y = y.max(150.);
+            page.text(vec2(page.size.x / 2., y - 28.), 58., Middle, color, Title, &text);
+        }
+        for (name, rows, color) in lists {
+            page.panel(vec2(x, y), vec2(wide, high), Color(0.015, 0.03, 0.045, 0.82));
+            page.fill(vec2(x + 9., y), vec2(wide - 9., 3.), color);
+            page.text(vec2(x + 16., y + 30.), 21., Left, color, Title, name);
+            let columns = [("K", 150.), ("D", 112.), ("A", 74.), ("SCORE", 16.)];
+            for (title, from) in columns {
+                page.text(vec2(x + wide - from, y + 29.), 13., Right, Color::DIM, Title, title);
+            }
+            let mut row = y + 46. + step * 0.6;
+            for p in rows {
+                let me = p.slot == self.me;
+                if me {
+                    page.fill(vec2(x + 6., row - step * 0.68), vec2(wide - 12., step * 0.94), color.fade(0.22));
+                }
+                let color = if me {
+                    Color::WHITE
+                } else if p.bot {
+                    Color::DIM
+                } else {
+                    Color::WHITE
+                };
+                page.text_in(vec2(x + 16., row), 16., wide - 210., Left, color, Title, &p.name);
+                let values = [p.kills.into(), p.deaths.into(), p.assists.into(), p.score];
+                for ((_, from), value) in columns.iter().zip(values) {
+                    page.text(vec2(x + wide - from, row), 14., Right, color, Mono, &value.to_string());
+                }
+                row += step;
+            }
+            x += wide + 14.;
+        }
+    }
+}

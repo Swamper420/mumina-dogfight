@@ -1,0 +1,29 @@
+[package]
+name = "dogfight-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# A pilot that flies by itself (F9), for taking pictures.
+demo = []
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck.workspace = true
+dogfight-rules.workspace = true
+glam.workspace = true
+lewton = "0.10"
+mumina-arcade-sdk = { workspace = true, features = ["gpu"] }
+serde.workspace = true
+zune-jpeg = "0.4"
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }

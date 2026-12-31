@@ -1,0 +1,15 @@
+[package]
+name = "dogfight-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+postcard.workspace = true
+serde.workspace = true

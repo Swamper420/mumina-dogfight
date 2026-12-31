@@ -1,0 +1,224 @@
+@group(1) @binding(0) var source: texture_2d<f32>;
+@group(1) @binding(1) var bloom: texture_2d<f32>;
+@group(1) @binding(2) var streaks: texture_2d<f32>;
+@group(1) @binding(3) var dust: texture_2d<f32>;
+
+@vertex fn everywhere(@builtin(vertex_index) i: u32) -> Full { return whole(i, 0.); }
+
+// One broken pixel must not spread over the whole picture.
+fn tap(uv: vec2f) -> vec3f { return clamp(textureSampleLevel(source, once, uv, 0.).rgb, vec3f(0.), vec3f(200.)); }
+
+// Halve the picture. The first time only what is bright stays.
+fn halved(uv: vec2f) -> vec3f {
+    let t = 1. / vec2f(textureDimensions(source));
+    return (tap(uv + t * vec2f(-1., -1.)) + tap(uv + t * vec2f(1., -1.)) + tap(uv + t * vec2f(-1., 1.)) + tap(uv + t)) * 0.17 + tap(uv) * 0.32;
+}
+
+@fragment fn bright(in: Full) -> @location(0) vec4f {
+    let c = min(halved(in.uv), vec3f(24.));
+    let top = max(c.r, max(c.g, c.b));
+    return vec4f(c * max(top - 1.25, 0.) / max(top, 0.001), 1.);
+}
+
+@fragment fn down(in: Full) -> @location(0) vec4f { return vec4f(halved(in.uv), 1.); }
+
+@fragment fn up(in: Full) -> @location(0) vec4f {
+    let t = 1. / vec2f(textureDimensions(source));
+    var c = tap(in.uv) * 0.25;
+    c += (tap(in.uv + t * vec2f(1., 0.)) + tap(in.uv - t * vec2f(1., 0.)) + tap(in.uv + t * vec2f(0., 1.)) + tap(in.uv - t * vec2f(0., 1.))) * 0.125;
+    c += (tap(in.uv + t) + tap(in.uv - t) + tap(in.uv + t * vec2f(1., -1.)) + tap(in.uv + t * vec2f(-1., 1.))) * 0.0625;
+    return vec4f(c, 1.);
+}
+
+fn film(x: vec3f) -> vec3f {
+    // Stephen Hill's fit of the ACES curve.
+    let into = mat3x3f(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+    let out_ = mat3x3f(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+    let v = into * x;
+    let c = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
+    return clamp(out_ * c, vec3f(0.), vec3f(1.));
+}
+
+fn flare(uv: vec2f) -> vec3f {
+    if s.lens.z <= 0. { return vec3f(0.); }
+    let shape = s.size.z / s.size.w;
+    let sun = s.lens.xy;
+    var c = vec3f(0.);
+    let axis = vec2f(0.5) - sun;
+    let spots = array(vec4f(0.45, 0.030, 0.9, 0.5), vec4f(0.8, 0.055, 0.35, 0.8), vec4f(1.25, 0.022, 0.6, 0.3), vec4f(1.6, 0.095, 0.25, 0.55), vec4f(1.95, 0.04, 0.8, 0.9));
+    for (var i = 0; i < 5; i++) {
+        let spot = spots[i];
+        let d = length((uv - sun - axis * spot.x) * vec2f(shape, 1.)) / spot.y;
+        let disc = (1. - smoothstep(0.86, 1., d)) * (0.35 + 0.65 * d * d);
+        c += mix(vec3f(0.16, 0.42, 1.25), vec3f(0.45, 0.55, 1.), spot.w) * disc * spot.z * 0.075;
+    }
+    let to = (uv - sun) * vec2f(shape, 1.);
+    let r = length(to);
+    c += vec3f(1., 0.78, 0.55) * exp(-r * 6.) * 0.20;
+    // Blue lines through the sun, a thin one and a soft one, and a ring around it.
+    c += vec3f(0.20, 0.48, 1.45) * exp(-abs(to.y) * 210.) * exp(-abs(to.x) * 1.0) * 0.85;
+    c += vec3f(0.10, 0.27, 1.0) * exp(-abs(to.y) * 26.) * exp(-abs(to.x) * 1.5) * 0.20;
+    c += vec3f(0.08, 0.24, 0.9) * exp(-pow((r - 0.42) * 15., 2.)) * 0.085;
+    c += vec3f(0.06, 0.17, 0.62) * exp(-r * 1.9) * 0.16;
+    return c * s.lens.z;
+}
+
+fn glow(uv: vec2f) -> vec3f { return textureSampleLevel(bloom, once, uv, 0.).rgb; }
+
+// Dust, smudges and drops on the glass, seen only against the light. Drawn once.
+@fragment fn dirt(in: Full) -> @location(0) vec4f {
+    let uv = in.uv;
+    let p = uv * vec2f(s.size.z / s.size.w, 1.);
+    var sum = 0.;
+    for (var k = 0; k < 3; k++) {
+        let q = p * (4.5 + f32(k) * 5.5) + f32(k) * 17.;
+        let cell = floor(q);
+        for (var i = 0; i < 4; i++) {
+            let c = cell + vec2f(f32(i & 1), f32(i >> 1u)) - step(fract(q), vec2f(0.5));
+            let r = hash2(c + 3.7);
+            let z = hash2(c + 51.9);
+            let size = 0.10 + 0.34 * z.x * z.x;
+            let d = length(q - c - r) / size;
+            sum += (1. - smoothstep(0.80, 1., d)) * (0.25 + 0.75 * smoothstep(0.2, 0.95, d)) * z.y * z.y * 0.55;
+        }
+    }
+    let smear = puff(vec3f(p * vec2f(0.35, 0.8) + p.yx * 0.2, 0.7));
+    return vec4f((sum + smoothstep(0.45, 0.85, smear) * 0.38) * 0.4);
+}
+
+// Light from around the sun that gets past planes and mountains.
+fn sunbeams(in: Full) -> vec3f {
+    if s.extra.z <= 0.01 { return vec3f(0.); }
+    let way = (s.lens.xy - in.uv) * 0.85 / 24.;
+    var at = in.uv + way * fract(52.9829189 * fract(dot(floor(in.at.xy), vec2f(0.06711056, 0.00583715))));
+    var sum = vec3f(0.);
+    var weight = 0.075;
+    for (var i = 0; i < 24; i++) {
+        sum += min(tap(at), vec3f(2.6)) * weight;
+        weight *= 0.96;
+        at += way;
+    }
+    return sum * vec3f(1., 0.80, 0.56) * s.extra.z * 0.62;
+}
+
+// An anamorphic lens draws every bright light out to the sides, in blue.
+@fragment fn streak(in: Full) -> @location(0) vec4f {
+    let t = 1. / f32(textureDimensions(source).x);
+    var c = vec3f(0.);
+    for (var i = -32; i <= 32; i++) {
+        // Thinner and thinner, and nothing at all at the ends.
+        let end = 1. - abs(f32(i)) / 33.;
+        c += max(tap(in.uv + vec2f(f32(i) * t * 2.6, 0.)) - 0.25, vec3f(0.)) * exp(-abs(f32(i)) * 0.085) * end * end;
+    }
+    return vec4f(dot(min(c, vec3f(60.)), vec3f(0.4)) * vec3f(0.08, 0.30, 1.15) * 0.030 + sunbeams(in), 1.);
+}
+
+// The look of a war film: teal shadows, warm lights, hard contrast.
+fn grade(color: vec3f) -> vec3f {
+    let grey = dot(color, vec3f(0.2126, 0.7152, 0.0722));
+    var c = mix(vec3f(grey), color, 0.90);
+    let dark = 1. - smoothstep(0., 0.48, grey);
+    let light = smoothstep(0.32, 0.95, grey);
+    c *= mix(vec3f(1.), vec3f(0.74, 0.99, 1.16), dark * 0.78);
+    c *= mix(vec3f(1.), vec3f(1.09, 1.005, 0.87), light * 0.8);
+    c += vec3f(0.0004, 0.0032, 0.0052) * dark;
+    let curve = c * c * (3. - 2. * c);
+    return mix(c, curve, 0.34);
+}
+
+// Which way drops of water on the lens bend the picture, and how much light they take.
+fn drops(uv: vec2f) -> vec3f {
+    let shape = s.size.z / s.size.w;
+    var bend = vec2f(0.);
+    var dark = 0.;
+    for (var k = 0; k < 2; k++) {
+        let q = uv * vec2f(shape, 1.) * (7. + f32(k) * 9.) + f32(k) * 5.3;
+        let cell = floor(q);
+        let own = hash2(cell + f32(k) * 31.);
+        let clock = s.eye.w * (0.35 + 0.5 * own.x) + own.y * 7.;
+        let now = hash2(cell + floor(clock) * 3.17 + 0.5);
+        if now.x > s.extra.x * 0.34 { continue; }
+        // The wind pulls them outwards until they are gone.
+        let age = fract(clock);
+        let size = (0.12 + 0.26 * now.y * now.y) * (1. - age * age);
+        let out_there = normalize(uv - 0.5 + 0.0001) * age * 0.22;
+        let to = (fract(q) - 0.5 - (now.yx - 0.5) * 0.3 - out_there) / size;
+        let r2 = dot(to, to);
+        if r2 >= 1. { continue; }
+        let soft = 1. - smoothstep(0.7, 1., r2);
+        bend -= to * (0.35 + r2) * size * 0.14 * soft;
+        // Lit from above, through the lower rim.
+        dark += (r2 * r2 * -to.y * 0.55 + 0.05) * soft;
+    }
+    return vec3f(bend, dark);
+}
+
+@fragment fn develop(in: Full) -> @location(0) vec4f {
+    let flat_out = vec2f(s.size.z / s.size.w, 1.);
+    var uv = in.uv;
+    var shade = 1.;
+    if s.extra.x > 0.01 {
+        let wet = drops(uv);
+        uv += wet.xy;
+        shade -= wet.z;
+    }
+    if s.heat.w > 0. {
+        // Hot air behind the nozzles.
+        let to = (in.uv - s.heat.xy) * flat_out / s.heat.z;
+        let near = 1. - smoothstep(0.15, 1., length(to));
+        if near > 0. {
+            let a = puff(vec3f(to * 0.42 + 0.3, s.eye.w * 1.9));
+            let b = puff(vec3f(to.yx * 0.47 + 0.8, s.eye.w * 2.3));
+            uv += (vec2f(a, b) - 0.5) * near * s.heat.w;
+        }
+    }
+    for (var i = 0; i < 4; i++) {
+        // Air pressed together bends light.
+        let blast = s.blasts[i];
+        if blast.w <= 0. { continue; }
+        let to = (in.uv - blast.xy) * flat_out;
+        let r = length(to);
+        let x = (r - blast.z) / (0.012 + blast.z * 0.14);
+        let ring = exp(-x * x) * blast.w;
+        uv -= to / max(r, 0.001) / flat_out * ring;
+        shade += ring * 5.;
+    }
+    let from_middle = in.uv - 0.5;
+    let out_there = dot(from_middle, from_middle);
+    // Cheap glass bends the colours apart, far more so towards the edges and when it gets a knock.
+    // Speed smears along the same way.
+    let split = from_middle * (0.0025 + 0.062 * out_there) * (1. + 0.7 * s.mood.z + 0.8 * s.mood.y + 2.2 * s.mood.w);
+    let smear = from_middle * 0.085 * s.mood.z * smoothstep(0.1, 0.7, sqrt(out_there));
+    var c = vec3f(0.);
+    var sum = vec3f(0.);
+    let dither = fract(52.9829189 * fract(dot(floor(in.at.xy), vec2f(0.06711056, 0.00583715))));
+    for (var i = 0; i < 9; i++) {
+        let k = (f32(i) + dither) / 4.5 - 1.;
+        // Red outside, then green, blue inside, each of them fairly sharp.
+        let color = max(1. - 2.6 * abs(k - vec3f(0.62, 0., -0.62)), vec3f(0.));
+        c += tap(uv - split * k - smear * (k + 1.) * 0.5) * color;
+        sum += color;
+    }
+    c *= shade / sum;
+    let soft = glow(uv);
+    c += soft * 0.17;
+    c += textureSampleLevel(streaks, once, in.uv, 0.).rgb;
+    let shine = flare(in.uv);
+    let sun_near = exp(-length((in.uv - s.lens.xy) * vec2f(s.size.z / s.size.w, 1.)) * 2.1) * s.lens.z;
+    c += textureSampleLevel(dust, once, in.uv, 0.).r * 2.5 * (min(soft, vec3f(5.)) * 0.20 + vec3f(0.72, 0.82, 1.05) * sun_near * 0.42);
+    c += shine;
+    c *= 1. + s.extra.w;
+
+    c = grade(film(c * 0.88));
+    let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    let edge = length(from_middle * vec2f(1.05, 1.));
+    c *= 1. - smoothstep(0.36, 0.95, edge) * 0.58;
+    // The blood leaves the head, or fills the eyes.
+    let tunnel = smoothstep(0.75 - s.mood.x * 0.75, 1.0 - s.mood.x * 0.45, edge * 1.25);
+    c = mix(c, vec3f(grey) * 0.25 * (1. - tunnel), clamp(s.mood.x * (0.4 + tunnel), 0., 1.));
+    c = mix(c, vec3f(0.62, 0.02, 0.0), clamp(s.mood.y * smoothstep(0.28, 1.0, edge), 0., 0.55));
+    // Grain of film, stronger in the shadows.
+    let r = hash2(in.at.xy + fract(s.eye.w * 7.13) * 531.);
+    c += (r.x + r.y - 1.) * 0.052 * sqrt(max(c, vec3f(0.0004))) * (1. - 0.55 * grey);
+    return vec4f(max(c, vec3f(0.)), 1.);
+}

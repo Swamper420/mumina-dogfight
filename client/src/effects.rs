@@ -1,0 +1,597 @@
+//! Smoke, fire, sparks, tracers, vapour and pieces of what used to fly.
+
+use std::collections::{HashMap, VecDeque};
+
+use dogfight_rules::Random;
+use dogfight_rules::land::Land;
+use dogfight_rules::smooth;
+use glam::{Quat, Vec3, Vec4, vec3};
+
+use crate::gfx::assets::SHARD;
+use crate::gfx::{Beam, Bend, Dot, Lamp, Thing};
+
+const SMOKE: f32 = 0.;
+const FIRE: f32 = 1.;
+const RING: f32 = 2.;
+const GLOW: f32 = 3.;
+
+const LINE: f32 = 0.;
+const FLAME: f32 = 1.;
+const VAPOUR: f32 = 2.;
+
+#[derive(Clone, Copy)]
+struct Particle {
+    at: Vec3,
+    velocity: Vec3,
+    /// Share of the speed that is left after a second.
+    drag: f32,
+    /// Metres per second and second upwards.
+    rise: f32,
+    size: f32,
+    grow: f32,
+    age: f32,
+    life: f32,
+    color: Vec4,
+    kind: f32,
+    seed: f32,
+    turn: f32,
+    spin: f32,
+}
+
+struct Shard {
+    at: Vec3,
+    velocity: Vec3,
+    turn: Quat,
+    spin: Vec3,
+    size: f32,
+    left: f32,
+    burns: bool,
+    /// Blows up once more where it falls.
+    heavy: bool,
+}
+
+/// A lamp that goes out.
+struct Light {
+    lamp: Lamp,
+    velocity: Vec3,
+    age: f32,
+    life: f32,
+}
+
+/// The front of an explosion.
+struct Wave {
+    at: Vec3,
+    size: f32,
+    age: f32,
+}
+
+/// Burns on the ground, with a column of smoke above.
+struct Blaze {
+    at: Vec3,
+    size: f32,
+    left: f32,
+}
+
+/// Goes off later.
+struct Fuse {
+    wait: f32,
+    at: Vec3,
+    velocity: Vec3,
+    size: f32,
+}
+
+pub struct Bullet {
+    pub at: Vec3,
+    pub velocity: Vec3,
+    pub age: f32,
+    /// Can hit somebody. The others' bullets are only for show.
+    pub mine: bool,
+    bright: bool,
+}
+
+/// Points of a trail: place, strength and age.
+type Trail = VecDeque<(Vec3, f32, f32)>;
+
+pub struct Effects {
+    dice: Random,
+    particles: Vec<Particle>,
+    shards: Vec<Shard>,
+    pub bullets: Vec<Bullet>,
+    /// By whose they are and which one.
+    trails: HashMap<(u32, u8), Trail>,
+    lights: Vec<Light>,
+    waves: Vec<Wave>,
+    blazes: Vec<Blaze>,
+    fuses: Vec<Fuse>,
+    puff_clock: f32,
+    /// What went off by itself since the last look, and how large it was.
+    pub bangs: Vec<(Vec3, f32)>,
+}
+
+impl Effects {
+    pub fn new() -> Self {
+        Self {
+            dice: Random(0x9E37_79B9_7F4A_7C15),
+            particles: Vec::new(),
+            shards: Vec::new(),
+            bullets: Vec::new(),
+            trails: HashMap::new(),
+            lights: Vec::new(),
+            waves: Vec::new(),
+            blazes: Vec::new(),
+            fuses: Vec::new(),
+            puff_clock: 0.,
+            bangs: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, particle: Particle) {
+        if self.particles.len() < 6000 {
+            self.particles.push(particle);
+        }
+    }
+
+    fn particle(&mut self, kind: f32, at: Vec3, velocity: Vec3, size: f32, life: f32, color: Vec4) -> Particle {
+        Particle {
+            at,
+            velocity,
+            drag: 0.3,
+            rise: 0.,
+            size,
+            grow: size * 0.6,
+            age: 0.,
+            life,
+            color,
+            kind,
+            seed: self.dice.roll() * 10.,
+            turn: self.dice.roll() * 6.3,
+            spin: self.dice.both() * 0.5,
+        }
+    }
+
+    pub fn smoke(&mut self, at: Vec3, velocity: Vec3, size: f32, life: f32, shade: f32, solid: f32) {
+        let color = Vec3::splat(shade).extend(solid);
+        let mut p = self.particle(SMOKE, at, velocity, size, life, color);
+        p.grow = size * 1.1;
+        self.add(p);
+    }
+
+    pub fn glow(&mut self, at: Vec3, velocity: Vec3, size: f32, life: f32, color: Vec3) {
+        let mut p = self.particle(GLOW, at, velocity, size, life, color.extend(0.));
+        p.grow = 0.;
+        p.drag = 1.;
+        self.add(p);
+    }
+
+    pub fn fire(&mut self, at: Vec3, velocity: Vec3, size: f32, life: f32) {
+        let mut p = self.particle(FIRE, at, velocity, size, life, Vec4::ONE);
+        p.rise = 5.;
+        self.add(p);
+    }
+
+    fn sparks(&mut self, at: Vec3, velocity: Vec3, many: u32, speed: f32) {
+        for _ in 0..many {
+            let way = velocity + self.dice.ball() * speed;
+            let life = 0.25 + self.dice.roll() * 0.7;
+            let mut p = self.particle(GLOW, at, way, 0.5, life, Vec4::new(7., 3.4, 1.2, 0.));
+            p.rise = -14.;
+            p.grow = -0.3;
+            self.add(p);
+        }
+    }
+
+    pub fn light(&mut self, at: Vec3, velocity: Vec3, reach: f32, life: f32, color: Vec3) {
+        if self.lights.len() < 64 {
+            self.lights.push(Light { lamp: Lamp { at, reach, color }, velocity, age: 0., life });
+        }
+    }
+
+    /// Something on the ground burns for so many seconds.
+    pub fn blaze(&mut self, at: Vec3, size: f32, seconds: f32) {
+        if self.blazes.len() < 14 {
+            self.blazes.push(Blaze { at, size, left: seconds });
+        }
+    }
+
+    pub fn burns_at(&self, at: Vec3) -> bool {
+        self.blazes.iter().any(|blaze| blaze.at == at)
+    }
+
+    /// A shell bursts in the air.
+    pub fn flak(&mut self, at: Vec3) {
+        self.glow(at, Vec3::ZERO, 16., 0.10, vec3(12., 7., 3.));
+        self.light(at, Vec3::ZERO, 160., 0.12, vec3(9., 5., 2.));
+        self.sparks(at, Vec3::ZERO, 9, 80.);
+        for _ in 0..6 {
+            let way = self.dice.ball();
+            let (size, life) = (3. + self.dice.roll() * 3., 3.5 + self.dice.roll() * 3.);
+            self.smoke(at + way * 2., way * 13., size, life, 0.055, 0.8);
+        }
+    }
+
+    /// Water that hard turns press out of the air over the wings.
+    pub fn vapour(&mut self, at: Vec3, turn: Quat, velocity: Vec3, tip: f32, strength: f32) {
+        for side in [-1., 1.] {
+            for along in [0.32, 0.55, 0.8] {
+                let from = at + turn * vec3(side * tip * along, 0.45, 0.4 + along * 2.4 + self.dice.both() * 0.7);
+                let life = 0.13 + self.dice.roll() * 0.10;
+                let color = Vec4::new(1.05, 1.05, 1.08, 0.42 * strength);
+                let mut p = self.particle(SMOKE, from, velocity * 0.96, 0.9 + strength * 0.7, life, color);
+                p.drag = 1.;
+                p.grow = 7.;
+                self.add(p);
+            }
+        }
+    }
+
+    /// `size` 1 is a plane.
+    pub fn explosion(&mut self, at: Vec3, velocity: Vec3, size: f32) {
+        self.light(at, velocity * 0.2, 800. * size, 0.9, vec3(26., 11.5, 4.4));
+        self.waves.push(Wave { at, size, age: 0. });
+        self.glow(at, velocity * 0.2, 90. * size, 0.22, vec3(14., 8., 4.));
+        self.glow(at, velocity * 0.2, 34. * size, 0.7, vec3(5., 2.2, 0.7));
+        let mut ring = self.particle(RING, at, Vec3::ZERO, 8. * size, 0.45, Vec4::new(0.9, 0.75, 0.6, 0.));
+        ring.grow = 190. * size;
+        self.add(ring);
+        let many = (26. * size.sqrt()) as u32;
+        for i in 0..many {
+            let way = self.dice.ball();
+            let push = way * (34. * size) + velocity * (0.15 + 0.4 * self.dice.roll());
+            let life = 1.1 + self.dice.roll() * 1.5;
+            let big = (4. + self.dice.roll() * 7.) * size;
+            self.fire(at + way * 3. * size, push, big, life);
+            if i % 2 == 0 {
+                let life = 4. + self.dice.roll() * 4.;
+                self.smoke(at + way * 6. * size, push * 0.45, big * 1.15, life, 0.10, 0.62);
+            }
+        }
+        self.sparks(at, velocity * 0.4, (46. * size) as u32, 95. * size);
+    }
+
+    /// Everything that is left of a plane.
+    pub fn wreck(&mut self, at: Vec3, velocity: Vec3) {
+        self.explosion(at, velocity, 1.);
+        for i in 0..15 {
+            let way = self.dice.ball();
+            self.shards.push(Shard {
+                at: at + way * 3.,
+                velocity: velocity * (0.45 + 0.5 * self.dice.roll()) + way * 42.,
+                turn: Quat::from_scaled_axis(way * 3.),
+                spin: self.dice.ball() * 9.,
+                size: 0.8 + self.dice.roll() * 2.3,
+                left: 9.,
+                burns: i < 6,
+                heavy: i == 0,
+            });
+        }
+        // Fuel and rounds go off one after the other.
+        for _ in 0..3 {
+            let wait = 0.16 + self.dice.roll() * 1.1;
+            let velocity = velocity * 0.4;
+            let size = 0.22 + self.dice.roll() * 0.3;
+            let at = at + velocity * wait * 0.8 + self.dice.ball() * 14. - Vec3::Y * 5. * wait * wait;
+            self.fuses.push(Fuse { wait, at, velocity, size });
+        }
+    }
+
+    pub fn splash(&mut self, at: Vec3, size: f32) {
+        for _ in 0..(14. * size) as u32 {
+            let way = self.dice.ball();
+            let up = vec3(way.x * 9., 16. + self.dice.roll() * 26., way.z * 9.) * size;
+            let life = 0.9 + self.dice.roll() * 0.9;
+            let mut p = self.particle(SMOKE, at, up, 2.2 * size, life, Vec4::new(0.95, 0.97, 1., 0.55));
+            p.rise = -26.;
+            p.drag = 0.6;
+            self.add(p);
+        }
+    }
+
+    /// Mist that a plane right above the sea pulls up.
+    pub fn spray(&mut self, at: Vec3, velocity: Vec3, strength: f32) {
+        for side in [-1., 1.] {
+            let across = velocity.cross(Vec3::Y).normalize_or(Vec3::X) * side;
+            let way = velocity * 0.45
+                + across * (9. + self.dice.roll() * 7.)
+                + Vec3::Y * (7. + self.dice.roll() * 9.) * strength;
+            let from = at + across * (1. + self.dice.roll() * 2.5);
+            let life = 0.8 + self.dice.roll() * 0.7;
+            let color = Vec4::new(0.95, 0.98, 1., 0.42 * strength);
+            let mut p = self.particle(SMOKE, from, way, 1.6 + strength * 1.2, life, color);
+            p.rise = -12.;
+            p.grow = 7.;
+            self.add(p);
+        }
+    }
+
+    /// A plane becomes faster than its own sound.
+    pub fn barrier(&mut self, at: Vec3, turn: Quat, velocity: Vec3) {
+        for i in 0..26 {
+            let angle = i as f32 / 26. * std::f32::consts::TAU;
+            let out = turn * vec3(angle.cos(), angle.sin(), 0.);
+            let push = velocity * 0.93 + out * (16. + self.dice.roll() * 6.);
+            let life = 0.35 + self.dice.roll() * 0.35;
+            let mut p = self.particle(SMOKE, at + out * 3.4, push, 2.1, life, Vec4::new(1., 1., 1., 0.36));
+            p.drag = 0.8;
+            p.grow = 10.;
+            self.add(p);
+        }
+    }
+
+    pub fn dust(&mut self, at: Vec3, size: f32) {
+        for _ in 0..4 {
+            let way = self.dice.ball() * 5. + Vec3::Y * 7.;
+            self.smoke(at, way * size, 1.8 * size, 1.4, 0.42, 0.5);
+        }
+    }
+
+    pub fn hit(&mut self, at: Vec3, velocity: Vec3) {
+        self.sparks(at, velocity * 0.9, 7, 45.);
+        self.glow(at, velocity, 4.5, 0.09, vec3(7., 5., 3.));
+        self.smoke(at, velocity * 0.6, 1.3, 0.7, 0.2, 0.5);
+    }
+
+    pub fn flares(&mut self, at: Vec3, turn: Quat, velocity: Vec3) {
+        self.light(at - Vec3::Y * 12., velocity * 0.72, 420., 2.8, vec3(8., 5.6, 3.8));
+        for i in 0..8 {
+            let side = if i % 2 == 0 { 1. } else { -1. };
+            let push = turn * vec3(side * (16. + i as f32 * 5.), -12. - i as f32 * 2., 14.) + self.dice.ball() * 5.;
+            let life = 2.6 + self.dice.roll();
+            let mut p = self.particle(GLOW, at, velocity * 0.72 + push, 6., life, Vec4::new(10., 6.6, 4., 0.));
+            p.rise = -9.;
+            p.grow = -1.4;
+            p.drag = 0.35;
+            // Such a glow leaves smoke behind, see `step`.
+            p.spin = 77.;
+            self.add(p);
+        }
+    }
+
+    pub fn shoot(&mut self, at: Vec3, velocity: Vec3, mine: bool, bright: bool) {
+        if self.bullets.len() < 900 {
+            self.bullets.push(Bullet { at, velocity, age: 0., mine, bright });
+        }
+    }
+
+    /// Lengthen the trail of a wing tip or a missile. No strength ends the vapour there.
+    pub fn trail(&mut self, key: (u32, u8), at: Vec3, strength: f32) {
+        let trail = self.trails.entry(key).or_default();
+        let last = trail.back().map(|p| p.0);
+        if last.is_some_and(|last| last.distance(at) > 500.) {
+            trail.clear();
+        }
+        // The last point stays at the wing until there is enough room for a new one.
+        if trail.len() >= 2 && trail[trail.len() - 2].0.distance(at) < 7. {
+            trail.pop_back();
+        }
+        trail.push_back((at, strength, 0.));
+    }
+
+    pub fn step(&mut self, land: &Land, wind: Vec3, seconds: f32) {
+        let mut smoking = Vec::new();
+        self.particles.retain_mut(|p| {
+            p.age += seconds;
+            p.velocity *= p.drag.powf(seconds);
+            p.velocity.y += p.rise * seconds;
+            p.at += (p.velocity + if p.kind == SMOKE { wind } else { Vec3::ZERO }) * seconds;
+            p.size = (p.size + p.grow * seconds * (1. - 0.5 * p.age / p.life)).max(0.);
+            if p.spin == 77. {
+                smoking.push((p.at, p.velocity, p.age));
+            } else {
+                p.turn += p.spin * seconds;
+            }
+            p.age < p.life
+        });
+        for (at, velocity, age) in smoking {
+            if self.dice.roll() < seconds * 28. {
+                self.smoke(at, velocity * 0.1, 1. + age, 2.8, 0.85, 0.32);
+            }
+        }
+        self.lights.retain_mut(|light| {
+            light.age += seconds;
+            light.velocity *= 0.35_f32.powf(seconds);
+            light.lamp.at += light.velocity * seconds;
+            light.age < light.life
+        });
+        self.waves.retain_mut(|wave| {
+            wave.age += seconds;
+            wave.age < 1.1
+        });
+        self.step_fires(land, seconds);
+        let mut shards = std::mem::take(&mut self.shards);
+        shards.retain_mut(|shard| {
+            shard.left -= seconds;
+            shard.velocity *= 0.72_f32.powf(seconds);
+            shard.velocity.y -= 9.8 * seconds;
+            shard.at += shard.velocity * seconds;
+            shard.turn = (shard.turn * Quat::from_scaled_axis(shard.spin * seconds)).normalize();
+            if shard.burns && self.dice.roll() < seconds * 34. {
+                self.fire(shard.at, shard.velocity * 0.3, shard.size * 1.1, 0.7);
+                self.smoke(shard.at, shard.velocity * 0.15, shard.size * 1.3, 3.4, 0.09, 0.55);
+            }
+            if shard.at.y < land.surface(shard.at) {
+                let water = land.ground(shard.at.x, shard.at.z) < 0.;
+                if shard.heavy {
+                    let at = shard.at.with_y(land.surface(shard.at) + 2.);
+                    self.fuses.push(Fuse { wait: 0., at, velocity: Vec3::Y * 12., size: 0.7 });
+                    if water {
+                        self.splash(at, 2.4);
+                    } else {
+                        self.blaze(at, 1., 38.);
+                    }
+                } else if water {
+                    self.splash(shard.at.with_y(0.), 0.5);
+                } else {
+                    self.dust(shard.at, 1.5);
+                }
+                return false;
+            }
+            shard.left > 0.
+        });
+        self.shards = shards;
+
+        let mut fallen = Vec::new();
+        self.bullets.retain_mut(|b| {
+            b.age += seconds;
+            b.at += b.velocity * seconds;
+            if b.at.y < land.surface(b.at) {
+                fallen.push(b.at);
+                return false;
+            }
+            b.age < 1.45
+        });
+        for at in fallen {
+            if self.dice.roll() < 0.6 {
+                let ground = land.ground(at.x, at.z);
+                if ground < 0. {
+                    self.splash(at.with_y(0.), 0.22);
+                } else {
+                    self.dust(at.with_y(ground), 0.6);
+                }
+            }
+        }
+        self.trails.retain(|key, trail| {
+            let life = trail_life(key.1);
+            trail.iter_mut().for_each(|p| p.2 += seconds);
+            while trail.front().is_some_and(|p| p.2 > life) {
+                trail.pop_front();
+            }
+            !trail.is_empty()
+        });
+    }
+
+    fn step_fires(&mut self, land: &Land, seconds: f32) {
+        let mut due = Vec::new();
+        self.fuses.retain_mut(|fuse| {
+            fuse.wait -= seconds;
+            if fuse.wait <= 0. {
+                due.push((fuse.at, fuse.velocity, fuse.size));
+            }
+            fuse.wait > 0.
+        });
+        for (at, velocity, size) in due {
+            let at = at.with_y(at.y.max(land.surface(at) + 1.));
+            self.explosion(at, velocity, size);
+            self.bangs.push((at, size));
+        }
+        self.blazes.retain_mut(|blaze| {
+            blaze.left -= seconds;
+            blaze.left > 0.
+        });
+        self.puff_clock += seconds;
+        if self.puff_clock < 0.22 {
+            return;
+        }
+        self.puff_clock = 0.;
+        for i in 0..self.blazes.len() {
+            let Blaze { at, size, left } = self.blazes[i];
+            let near = self.dice.ball().with_y(0.) * 5. * size;
+            let (big, life) = ((3. + self.dice.roll() * 2.5) * size, 0.9 + self.dice.roll() * 0.7);
+            self.fire(at + near, Vec3::Y * 5., big, life);
+            if self.dice.roll() < 0.42 {
+                let up = vec3(0., 13. + self.dice.roll() * 5., 0.) * size.sqrt();
+                let life = (11. + self.dice.roll() * 5.) * smooth(0., 8., left).max(0.3);
+                let color = Vec4::new(0.05, 0.05, 0.052, 0.60);
+                let mut p = self.particle(SMOKE, at + near + Vec3::Y * 6. * size, up, 5. * size, life, color);
+                p.drag = 0.88;
+                p.grow = 3.6 * size;
+                self.add(p);
+            }
+        }
+    }
+
+    /// What shines on everything else.
+    pub fn lamps(&self, lamps: &mut Vec<Lamp>) {
+        for light in &self.lights {
+            let t = light.age / light.life;
+            let fade = (1. - t) * (1. - t);
+            lamps.push(Lamp { color: light.lamp.color * fade, ..light.lamp });
+        }
+        for blaze in &self.blazes {
+            let flicker = 0.8 + 0.2 * (blaze.left * 23.).sin() * (blaze.left * 7.3).sin();
+            let color = vec3(3.4, 1.35, 0.4) * flicker;
+            lamps.push(Lamp { at: blaze.at + Vec3::Y * 6., reach: 130. * blaze.size, color });
+        }
+    }
+
+    pub fn blasts(&self) -> Vec<Bend> {
+        let bend = |wave: &Wave| {
+            let fade = 1. - wave.age / 1.1;
+            Bend { at: wave.at, radius: 6. + 330. * wave.age, strength: 0.034 * fade * fade * wave.size.sqrt() }
+        };
+        self.waves.iter().map(bend).collect()
+    }
+
+    /// Hand everything to the painter.
+    pub fn paint(&self, things: &mut Vec<(usize, Thing)>, dots: &mut Vec<Dot>, beams: &mut Vec<Beam>) {
+        for p in &self.particles {
+            let t = p.age / p.life;
+            let mut color = p.color;
+            match p.kind {
+                SMOKE => color.w *= (t * 9.).min(1.) * (1. - t) * (1. - t * 0.4),
+                GLOW if p.spin == 77. => color *= (1. - t * t) * (0.75 + 0.25 * (p.age * 61. + p.seed).sin()),
+                GLOW | RING => color *= (1. - t) * (1. - t),
+                _ => {}
+            }
+            dots.push(Dot { at: p.at, size: p.size, color: color.to_array(), more: [p.turn, p.seed, p.kind, t] });
+        }
+        for shard in &self.shards {
+            let mut thing = Thing::new(shard.at, shard.turn, Vec3::splat(shard.size), Vec3::splat(0.12));
+            thing.state[1] = 0.7;
+            things.push((SHARD, thing));
+        }
+        for b in &self.bullets {
+            if !b.bright || b.age < 0.012 {
+                continue;
+            }
+            let back = b.velocity * 0.017_f32.min(b.age);
+            let color = Vec4::new(9., 4.6, 1.5, 0.) * (1. - b.age * 0.5);
+            beams.push(Beam {
+                a: (b.at - back).extend(0.05),
+                b: b.at.extend(0.16),
+                color_a: (color * 0.15).to_array(),
+                color_b: color.to_array(),
+                more: [LINE, 0., 0., 0.],
+            });
+        }
+        for (key, trail) in &self.trails {
+            let life = trail_life(key.1);
+            let missile = key.1 >= 10;
+            for (a, b) in trail.iter().zip(trail.iter().skip(1)) {
+                if a.1 + b.1 <= 0.02 {
+                    continue;
+                }
+                let end = |p: &(Vec3, f32, f32)| {
+                    let old = p.2 / life;
+                    let width = if missile { 0.55 + old * 3.6 } else { 0.10 + old * 0.75 };
+                    let solid = p.1 * (1. - old) * if missile { 0.72 } else { 0.55 };
+                    (p.0.extend(width), [1.45, 1.38, 1.32, solid])
+                };
+                let ((a, color_a), (b, color_b)) = (end(a), end(b));
+                beams.push(Beam { a, b, color_a, color_b, more: [VAPOUR, 0., 0., 0.] });
+            }
+        }
+    }
+}
+
+fn trail_life(which: u8) -> f32 {
+    if which >= 10 { 4.2 } else { 2.3 }
+}
+
+/// The flame behind a nozzle.
+pub fn flame(at: Vec3, back: Vec3, radius: f32, power: f32, seed: f32) -> (Beam, Dot) {
+    let long = radius * (5. + 15. * power);
+    let beam = Beam {
+        a: at.extend(radius * 0.92),
+        b: (at + back * long).extend(radius * 0.92),
+        color_a: [power, power, power, 0.],
+        color_b: [power, power, power, 0.],
+        more: [FLAME, seed, 0., 0.],
+    };
+    let dot = Dot {
+        at: at + back * radius,
+        size: radius * 6.5,
+        color: [1.5 * power, 0.75 * power, 0.42 * power, 0.],
+        more: [0., seed, GLOW, 0.],
+    };
+    (beam, dot)
+}

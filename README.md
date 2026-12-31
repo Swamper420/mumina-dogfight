@@ -1,0 +1,71 @@
+# Dogfight
+
+![An F-15 pulls 11 g behind an enemy, on fire](docs/fight.jpg)
+
+Fighter jets over an island, for up to 16 players and bots: eight planes, guns, guided missiles, flares, clouds to hide in, and two carriers and an airfield to repair at.
+
+This is a game for the arcade of a [Mumina](https://github.com/Swamper420/mumina) server (10.6 or newer). It runs in the desktop and Android apps, in a sandbox: it can't reach files, the network or anything else on a player's device. It needs a graphics card.
+
+## Add it to a server
+
+1. Get `dogfight.mgame`, or build it as below.
+2. In Mumina, open Settings, Server, Arcade and add the file. Or put it into the `arcade` folder in the server's data directory, or run `mumina-server arcade add dogfight.mgame`.
+
+The game shows up behind the Arcade button. Replace the file to update it.
+
+## How to play
+
+It flies like the jets in Battlefield: the keys are the stick, and the plane stays the way it is when you let go. To turn, roll to the side and pull. Keep an enemy in front of you until the box says LOCK, then launch. For the gun, shoot at the orange ring, not at the plane. No mouse is needed, not even in the menu.
+
+| | |
+|---|---|
+| Down, up | pull the nose up, push it down. The menu can swap them |
+| Left, right, or A, D | roll |
+| Q, E | nose left and right with the rudder, to aim the gun |
+| W | gas |
+| Shift | afterburner |
+| S, Ctrl | airbrake, for tighter turns |
+| Space | gun |
+| Enter, F, R | missile |
+| X, C, G | flares, against a missile behind you |
+| V | cockpit |
+| T | next target |
+| Tab | scores |
+| M | music |
+| -, + | volume, also a slider in the menu |
+| Esc | another plane, settings |
+
+With "Flying: Easy" in the menu, left and right turn at the same height and the plane banks and levels out by itself. On a phone the left thumb flies, and the right one has the buttons.
+
+- A missile loses you if you turn hard at the last moment, or use flares.
+- Fly over your carrier or the airfield to be repaired and get new missiles and flares faster.
+- Hard turns cost speed. Diving brings it back.
+- The first player chooses teams or everybody alone, the number of planes, how good the bots are, and the length of a round.
+- Carriers shoot at planes of the other team. That is only for show and never hurts anybody.
+- The menu also has the quality of the graphics, turns the shaking of the camera down or off, and silences the voices.
+
+## Build it
+
+You need Rust and the target for the sandbox, plus Mumina's packing tool. Take the tool from the commit of Mumina that `Cargo.toml` names:
+
+```sh
+rustup target add wasm32-wasip1
+cargo install --locked --git https://github.com/Swamper420/mumina --rev <commit> mumina-arcade-tool
+./build.sh
+```
+
+`cargo test --workspace` runs the tests. Try the game without a server or a window:
+
+```sh
+mumina-arcade try dogfight.mgame --seconds 10 --do 0.5:Enter --picture out.png
+```
+
+With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead.
+
+## What is where
+
+- `rules/`: planes, flight, missiles, the island's shape and the messages. Both halves use it.
+- `server/`: the half that runs on the server: bots, missiles, damage, rounds and scores. It checks what the players' apps tell it.
+- `client/`: the half that runs in the players' apps. It draws straight on the graphics card with [wgpu](https://wgpu.rs); the shaders are in `client/src/gfx/wgsl/`.
+- `tools/`: makes the island, its light and the clouds (`cargo run --release -p dogfight-tools`), and turned the models and fonts into files for the game. `surfaces.py` cuts out the rudders, flaps and ailerons that move.
+- `assets/`: what `tools/` made, sounds and ground textures. See [CREDITS.md](CREDITS.md).

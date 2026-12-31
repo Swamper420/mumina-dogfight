@@ -1,0 +1,312 @@
+//! What goes on around the pilot, only to be seen, heard and felt: shells over the carriers, burning
+//! towns, planes that rush past, and who says what about it.
+
+use std::collections::HashMap;
+
+use dogfight_rules::flight::STALL;
+use dogfight_rules::land::Land;
+use dogfight_rules::message::{Mode, Stage, Winner, doing};
+use dogfight_rules::{BASES, EDGE, Random, gun, lead, smooth};
+use glam::{Vec3, vec3};
+
+use crate::desk::Near;
+use crate::game::{Doing, Game};
+use crate::scenery;
+use crate::sound::{Cue, Say};
+use crate::sync::Seen;
+
+/// A carrier shoots at planes this close.
+const FLAK: f32 = 2600.;
+
+pub struct Battle {
+    dice: Random,
+    /// Something burns there the whole time.
+    fires: Vec<Vec3>,
+    /// How far away others were, and whether they came closer. Missiles count from 1000.
+    passing: HashMap<u32, (f32, bool)>,
+    shells: f32,
+    whiz: f32,
+    /// From 0 to 1: the ears after a bang, water on the lens, light in the eyes, broken screens.
+    pub deaf: f32,
+    pub wet: f32,
+    pub flash: f32,
+    pub glitch: f32,
+    /// What was true the last time, to speak up when it changes.
+    health: f32,
+    jammed: bool,
+    warned: bool,
+}
+
+impl Battle {
+    pub fn new(land: &Land) -> Self {
+        let burns = |town: Vec3| {
+            let at = town + vec3(66., 0., 52.);
+            at.with_y(land.ground(at.x, at.z).max(0.) + 2.)
+        };
+        Self {
+            dice: Random(0x00F1_AC00_57A7),
+            fires: scenery::towns(land).into_iter().step_by(2).map(burns).collect(),
+            passing: HashMap::new(),
+            shells: 0.,
+            whiz: 0.,
+            deaf: 0.,
+            wet: 0.,
+            flash: 0.,
+            glitch: 0.,
+            health: 100.,
+            jammed: false,
+            warned: false,
+        }
+    }
+
+    pub fn hurt(&mut self, hard: f32) {
+        self.glitch = (self.glitch + 0.35 + hard * 0.03).min(1.);
+        self.deaf = self.deaf.max((hard * 0.02).min(0.6));
+    }
+
+    pub fn calm(&mut self) {
+        (self.deaf, self.wet, self.flash, self.glitch) = (0., 0., 0., 0.);
+        self.health = 100.;
+        self.passing.clear();
+    }
+}
+
+impl Game {
+    /// An explosion pushes, dazzles and deafens those who are close.
+    pub fn felt(&mut self, at: Vec3, size: f32) {
+        let far = at.distance(self.camera.view.eye);
+        let near = smooth(620. * size, 25., far);
+        self.camera.shake.shock(near * 0.95);
+        self.battle.flash = self.battle.flash.max(near * near * 0.9);
+        self.battle.deaf = self.battle.deaf.max(smooth(0.35, 1., near));
+        if near > 0.1 {
+            self.sounds.play(Cue::Deep, near);
+        }
+    }
+
+    pub fn round_ends(&mut self, stage: Stage) {
+        let Stage::Over { winner, .. } = stage else {
+            return;
+        };
+        let team = self.pilot(self.me).map(|p| p.team);
+        let (won, lost) = match winner {
+            Winner::Team(t) => (Some(t) == team, Some(t) != team),
+            Winner::Pilot(slot) => (slot == self.me, slot != self.me),
+            Winner::Nobody => (false, false),
+        };
+        if won || lost {
+            self.sounds.say(if won { Say::Won } else { Say::Lost }, self.now);
+        }
+    }
+
+    pub fn happen(&mut self, seconds: f32) {
+        let flying = self.doing == Doing::Fly;
+        for (at, size) in std::mem::take(&mut self.effects.bangs) {
+            self.sounds.play_at(Cue::Crack, 1.7 * size, at, &self.camera.view);
+            self.felt(at, size * 0.7);
+        }
+        self.sounds.voices = self.prefs.voices;
+        self.burn();
+        self.shell(seconds);
+        self.pass(seconds);
+        if flying {
+            self.feel(seconds);
+            self.talk();
+        } else {
+            self.sounds.body(0., 0., 0., self.battle.deaf);
+        }
+        let battle = &mut self.battle;
+        battle.deaf *= (-0.7 * seconds).exp();
+        battle.wet *= (-0.45 * seconds).exp();
+        battle.flash *= (-7. * seconds).exp();
+        battle.glitch = (battle.glitch - 1.6 * seconds).max(0.);
+    }
+
+    /// Keep the fires near the eye going.
+    fn burn(&mut self) {
+        let eye = self.camera.view.eye;
+        for at in &self.battle.fires {
+            if at.distance(eye) < 9000. && !self.effects.burns_at(*at) {
+                self.effects.blaze(*at, 2.4, 30.);
+            }
+        }
+    }
+
+    /// Carriers fire at the planes of the other team. It never hits, missiles and guns do that.
+    fn shell(&mut self, seconds: f32) {
+        let fighting = self.settings.mode == Mode::Teams && matches!(self.stage, Stage::Fight { .. });
+        let battle = &mut self.battle;
+        battle.shells += seconds;
+        if !fighting || battle.shells < 0.17 {
+            return;
+        }
+        battle.shells = 0.;
+        let eye = self.camera.view.eye;
+        for p in &self.planes {
+            let Some(team) = self.pilots.iter().find(|q| q.slot == p.slot).map(|q| q.team) else {
+                continue;
+            };
+            // Where it really is, not where the server saw it.
+            let (at, velocity) =
+                if p.slot == self.me { (self.flight.at, self.flight.velocity) } else { (p.at, p.velocity) };
+            let base = BASES[usize::from(team == 0)];
+            let far = at.distance(base);
+            if far > FLAK || at.distance(eye) > 7000. || self.battle.dice.roll() > 0.75 {
+                continue;
+            }
+            let dice = &mut self.battle.dice;
+            if dice.roll() < 0.45 {
+                let way = dice.ball().normalize_or(Vec3::Y);
+                let burst = at + velocity * (0.9 + dice.roll() * 1.6) + way * (60. + dice.roll() * 130.);
+                if burst.y > 40. {
+                    self.effects.flak(burst);
+                    self.sounds.play_at(Cue::Crack, 0.55, burst, &self.camera.view);
+                    self.camera.shake.shock(smooth(170., 40., burst.distance(eye)) * 0.4);
+                }
+            } else {
+                let from = base + vec3(dice.both() * 12., 24., dice.both() * 90.);
+                let to = lead(from, Vec3::ZERO, at, velocity, gun::SPEED) + dice.ball() * far * 0.05;
+                let way = (to - from).normalize_or(Vec3::Y);
+                for k in 0..4 {
+                    self.effects.shoot(from + way * k as f32 * 38., way * gun::SPEED, false, true);
+                }
+                self.effects.glow(from, Vec3::ZERO, 9., 0.08, vec3(9., 5.5, 2.4));
+            }
+        }
+    }
+
+    /// Others that come close can be heard, most of all when they rush past.
+    fn pass(&mut self, seconds: f32) {
+        let view = self.camera.view;
+        let own = if self.doing == Doing::Fly { self.flight.velocity } else { Vec3::ZERO };
+        let missiles = self.sync.missiles(self.now);
+        let planes = self.planes.iter().filter(|p| p.slot != self.me);
+        let planes = planes.map(|p| (u32::from(p.slot), p.at, p.velocity, p.doing & doing::BOOST != 0));
+        let missiles = missiles.iter().filter(|m| m.from != self.me);
+        let missiles = missiles.map(|m| (u32::from(m.id) + 1000, m.at, m.velocity, true));
+        let mut nears = [Near { rate: 1., ..Near::default() }; 2];
+        let mut now = HashMap::new();
+        let mut rush = Vec::new();
+        for (key, at, velocity, loud) in planes.chain(missiles) {
+            let apart = at - view.eye;
+            let far = apart.length().max(1.);
+            let (before, closing) = self.battle.passing.get(&key).copied().unwrap_or((far, false));
+            // One frame may be too short to tell.
+            let closer = if (far - before).abs() < 0.02 { closing } else { far < before };
+            now.insert(key, (far, closer));
+            let relative = velocity - own;
+            let pan = apart.dot(view.right()) / far;
+            if closing && !closer && far < 130. && relative.length() > 90. {
+                rush.push((pan, smooth(130., 15., far)));
+            }
+            let near = &mut nears[usize::from(key >= 1000)];
+            let hears = if loud { 1. } else { 0.6 } / (1. + (far / 70.).powf(1.6));
+            if hears > near.loud {
+                let away = relative.dot(apart) / far;
+                *near = Near { loud: hears, pan: pan * 0.8, rate: (343. / (343. + away).max(120.)).clamp(0.5, 2.2) };
+            }
+        }
+        self.battle.passing = now;
+        self.sounds.near(nears);
+        for (pan, near) in rush {
+            self.sounds.play_from(Cue::Whoosh, 0.45 + 0.9 * near, pan * 0.7);
+            self.camera.shake.shock(0.18 + 0.35 * near);
+            self.camera.shake.kick(vec3(-pan.signum() * 1.6 * near, 0.5 * near, 0.));
+        }
+
+        // Rounds that miss by little.
+        self.battle.whiz -= seconds;
+        if self.doing == Doing::Fly && self.battle.whiz <= 0. {
+            let at = self.flight.at;
+            let close = self.effects.bullets.iter().filter(|b| !b.mine && b.age > 0.05);
+            let close = close.map(|b| b.at - at).find(|apart| apart.length() < 24.);
+            if let Some(apart) = close {
+                self.battle.whiz = 0.09;
+                let pan = apart.normalize_or(Vec3::X).dot(view.right());
+                self.sounds.whiz(0.5, pan);
+                self.camera.shake.shock(0.16);
+            }
+        }
+    }
+
+    /// Water on the lens, and what the body says about the flight.
+    fn feel(&mut self, seconds: f32) {
+        let land = &self.gfx.land;
+        let at = self.flight.at;
+        let speed = self.flight.speed();
+        if land.ground(at.x, at.z) < -0.5 {
+            let spray = smooth(24., 7., at.y) * smooth(90., 180., speed);
+            self.battle.wet = (self.battle.wet + spray * seconds * 1.6).min(1.);
+        }
+        let rough = self.camera.shake.rumble();
+        let strain = smooth(5.5, 9.5, self.flight.load());
+        let wound = smooth(38., 12., self.health);
+        self.sounds.body(rough, strain, wound, self.battle.deaf.max(self.grey * 0.8));
+    }
+
+    /// The ground comes closer too quickly.
+    pub fn pull_up(&self) -> bool {
+        let above = |at: Vec3| at.y - self.gfx.land.surface(at);
+        let later = above(self.flight.at + self.flight.velocity * 2.4);
+        // Flying low is fine as long as it stays the same height.
+        later < 25. && later < above(self.flight.at) - 6.
+    }
+
+    pub fn stalls(&self) -> bool {
+        self.flight.speed() < STALL + 10.
+    }
+
+    pub fn leaving(&self) -> bool {
+        self.flight.at.x.abs().max(self.flight.at.z.abs()) > EDGE - 300.
+    }
+
+    /// Say what the pilot has to know.
+    fn talk(&mut self) {
+        let now = self.now;
+        let flight = &self.flight;
+        if self.pull_up() {
+            self.sounds.say(Say::PullUp, now);
+        }
+        if self.threat().is_some() {
+            self.sounds.say(Say::Missile, now);
+        }
+        if self.stalls() {
+            self.sounds.say(Say::Stall, now);
+        }
+        let behind = |p: &&Seen| {
+            let apart = p.at - flight.at;
+            let far = apart.length();
+            self.foe(p.slot)
+                && far < 850.
+                && flight.forward().dot(apart) < -0.75 * far
+                && p.forward().dot(apart) < -0.94 * far
+        };
+        if self.planes.iter().any(|p| behind(&p)) {
+            self.sounds.say(Say::Six, now);
+        }
+        if self.stick.boost && self.fuel < 2. {
+            self.sounds.say(Say::FuelLow, now);
+        }
+        if self.leaving() {
+            self.sounds.say(Say::Border, now);
+        }
+        if self.jammed && !self.battle.jammed {
+            self.sounds.say(Say::GunHot, now);
+        }
+        if self.health < 35. && self.battle.health >= 35. {
+            self.sounds.say(Say::Damage, now);
+        } else if self.health >= 100. && self.battle.health < 100. {
+            self.sounds.say(Say::Fixed, now);
+        }
+        self.battle.jammed = self.jammed;
+        self.battle.health = self.health;
+        if let Stage::Fight { until_ms } = self.stage {
+            let left = f64::from(until_ms) - self.sync.server_now(now);
+            let last = (0. ..60_000.).contains(&left);
+            if last && !self.battle.warned {
+                self.sounds.say(Say::Minute, now);
+            }
+            self.battle.warned = last;
+        }
+    }
+}

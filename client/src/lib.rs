@@ -1,0 +1,20 @@
+//! The half of Dogfight that runs in the players' apps.
+
+mod battlefield;
+mod camera;
+mod controls;
+mod desk;
+mod effects;
+mod game;
+mod gfx;
+mod hud;
+mod menu;
+mod news;
+mod prefs;
+mod scenery;
+mod shake;
+mod sound;
+mod surfaces;
+mod sync;
+
+mumina_arcade_sdk::client_game!(game::Game);

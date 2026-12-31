@@ -1,0 +1,662 @@
+//! Pipelines, buffers and textures that stay for the whole game.
+
+use dogfight_rules::land::Land;
+use mumina_arcade_sdk::gpu::Canvas;
+use mumina_arcade_sdk::wgpu;
+
+use super::assets::{self, Corner, Model, Picture};
+use super::{Beam, Dot, MOST_BEAMS, MOST_DOTS, MOST_INK, MOST_THINGS, Scene, Thing, text, ui};
+
+pub const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const DUST: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const SAMPLES: u32 = 4;
+/// The same number is in `model.wgsl`.
+const SHADOW_SIDE: u32 = 1536;
+const MOST_PIECES: usize = 2048;
+pub const MOST_WOODS: usize = 1024;
+
+pub struct Pipes {
+    pub scene: wgpu::Buffer,
+    pub page: wgpu::Buffer,
+    pub corners: wgpu::Buffer,
+    pub grid: wgpu::Buffer,
+    pub grid_order: wgpu::Buffer,
+    pub pieces: wgpu::Buffer,
+    pub woods: wgpu::Buffer,
+    pub things: wgpu::Buffer,
+    pub dots: wgpu::Buffer,
+    pub beams: wgpu::Buffer,
+    pub ink: wgpu::Buffer,
+    pub shadow_view: wgpu::TextureView,
+    pub scene_group: wgpu::BindGroup,
+    pub shade_group: wgpu::BindGroup,
+    pub page_group: wgpu::BindGroup,
+    pub depth_layout: wgpu::BindGroupLayout,
+    pub cloud_layout: wgpu::BindGroupLayout,
+    pub post_layout: wgpu::BindGroupLayout,
+    pub shade: wgpu::RenderPipeline,
+    pub model: wgpu::RenderPipeline,
+    pub land: wgpu::RenderPipeline,
+    pub trees: wgpu::RenderPipeline,
+    pub sea: wgpu::RenderPipeline,
+    pub sky: wgpu::RenderPipeline,
+    pub clouds: wgpu::RenderPipeline,
+    pub melt: wgpu::RenderPipeline,
+    pub lay: wgpu::RenderPipeline,
+    pub dot: wgpu::RenderPipeline,
+    pub beam: wgpu::RenderPipeline,
+    pub bright: wgpu::RenderPipeline,
+    pub down: wgpu::RenderPipeline,
+    pub up: wgpu::RenderPipeline,
+    pub streak: wgpu::RenderPipeline,
+    pub dirt: wgpu::RenderPipeline,
+    pub develop: wgpu::RenderPipeline,
+    pub write: wgpu::RenderPipeline,
+}
+
+fn buffer(device: &wgpu::Device, size: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: size as u64,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+struct Flat<'a> {
+    size: [u32; 3],
+    dimension: wgpu::TextureDimension,
+    format: wgpu::TextureFormat,
+    /// Bytes of a pixel.
+    pixel: u32,
+    /// For each layer all levels. Slices of a volume count as one layer.
+    layers: Vec<Vec<&'a [u8]>>,
+    view: wgpu::TextureViewDimension,
+}
+
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, flat: &Flat<'_>) -> wgpu::TextureView {
+    let volume = flat.dimension == wgpu::TextureDimension::D3;
+    let [width, height, deep] = flat.size;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: deep },
+        mip_level_count: flat.layers[0].len() as u32,
+        sample_count: 1,
+        dimension: flat.dimension,
+        format: flat.format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for (z, levels) in (0..).zip(&flat.layers) {
+        for (level, bytes) in (0..).zip(levels) {
+            let (width, height) = ((width >> level).max(1), (height >> level).max(1));
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * flat.pixel),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: if volume { deep } else { 1 } },
+            );
+        }
+    }
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(flat.view), ..Default::default() })
+}
+
+fn pictures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    all: &[Picture],
+    format: wgpu::TextureFormat,
+    view: wgpu::TextureViewDimension,
+) -> wgpu::TextureView {
+    let side = all[0].side;
+    let flat = Flat {
+        size: [side, side, all.len() as u32],
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        pixel: 4,
+        layers: all.iter().map(|p| p.levels.iter().map(Vec::as_slice).collect()).collect(),
+        view,
+    };
+    upload(device, queue, &flat)
+}
+
+fn texture_type(
+    sample_type: wgpu::TextureSampleType,
+    view_dimension: wgpu::TextureViewDimension,
+    multisampled: bool,
+) -> wgpu::BindingType {
+    wgpu::BindingType::Texture { sample_type, view_dimension, multisampled }
+}
+
+fn layout(device: &wgpu::Device, types: &[wgpu::BindingType]) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = (0..)
+        .zip(types)
+        .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: *ty,
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries })
+}
+
+pub fn texture_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    views: &[&wgpu::TextureView],
+) -> wgpu::BindGroup {
+    let views: Vec<_> = views.iter().map(|view| wgpu::BindingResource::TextureView(view)).collect();
+    group(device, layout, views)
+}
+
+fn group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    resources: Vec<wgpu::BindingResource<'_>>,
+) -> wgpu::BindGroup {
+    let entries: Vec<_> =
+        (0..).zip(resources).map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+}
+
+/// A pipeline in few words.
+struct Pipe<'a> {
+    module: &'a wgpu::ShaderModule,
+    vertex: &'a str,
+    fragment: Option<&'a str>,
+    layouts: &'a [&'a wgpu::BindGroupLayout],
+    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    strip: bool,
+    target: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    samples: u32,
+    /// Compare, and whether to write.
+    depth: Option<(wgpu::CompareFunction, bool)>,
+}
+
+fn pipeline(device: &wgpu::Device, pipe: &Pipe<'_>) -> wgpu::RenderPipeline {
+    let layouts: Vec<_> = pipe.layouts.iter().map(|layout| Some(*layout)).collect();
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &layouts,
+        immediate_size: 0,
+    });
+    let targets =
+        [Some(wgpu::ColorTargetState { format: pipe.target, blend: pipe.blend, write_mask: wgpu::ColorWrites::ALL })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: pipe.module,
+            entry_point: Some(pipe.vertex),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: pipe.buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: if pipe.strip {
+                wgpu::PrimitiveTopology::TriangleStrip
+            } else {
+                wgpu::PrimitiveTopology::TriangleList
+            },
+            ..Default::default()
+        },
+        depth_stencil: pipe.depth.map(|(compare, write)| wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: pipe.samples, ..Default::default() },
+        fragment: pipe.fragment.map(|entry| wgpu::FragmentState {
+            module: pipe.module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn stride<T>(
+    step_mode: wgpu::VertexStepMode,
+    attributes: &[wgpu::VertexAttribute],
+) -> Option<wgpu::VertexBufferLayout<'_>> {
+    Some(wgpu::VertexBufferLayout { array_stride: size_of::<T>() as u64, step_mode, attributes })
+}
+
+struct Grounds {
+    layout: wgpu::BindGroupLayout,
+    group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+}
+
+/// Everything the shaders of the scene look things up in.
+fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, land: &Land) -> Grounds {
+    use wgpu::TextureFormat as Format;
+    use wgpu::TextureViewDimension as View;
+    let sampler = |address, compare| {
+        device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: address,
+            address_mode_v: address,
+            address_mode_w: address,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: if address == wgpu::AddressMode::Repeat { 8 } else { 1 },
+            compare,
+            ..Default::default()
+        })
+    };
+    let tiles = sampler(wgpu::AddressMode::Repeat, None);
+    let once = sampler(wgpu::AddressMode::ClampToEdge, None);
+    let compares = sampler(wgpu::AddressMode::ClampToEdge, Some(wgpu::CompareFunction::LessEqual));
+    let flat = |side, format, pixel, bytes| Flat {
+        size: [side, side, 1],
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        pixel,
+        layers: vec![vec![bytes]],
+        view: View::D2,
+    };
+    let n = land.points as u32;
+    let heights = upload(device, queue, &flat(n, Format::R32Float, 4, bytemuck::cast_slice(&land.heights)));
+    let relief = pictures(device, queue, &[assets::relief(land)], Format::Rgba8Unorm, View::D2);
+    let light = include_bytes!("../../../assets/light.bin");
+    let (sun, open) = light.split_at(light.len() / 2);
+    let light: Vec<u8> = sun.iter().zip(open).flat_map(|(a, b)| [*a, *b]).collect();
+    let light = upload(device, queue, &flat(n / 2, Format::Rg8Unorm, 2, &light));
+    let puffs = upload(
+        device,
+        queue,
+        &Flat {
+            size: [96; 3],
+            dimension: wgpu::TextureDimension::D3,
+            format: Format::R8Unorm,
+            pixel: 1,
+            layers: vec![vec![include_bytes!("../../../assets/clouds.bin")]],
+            view: View::D3,
+        },
+    );
+    let (colors, bumps) = assets::ground();
+    let colors = pictures(device, queue, &colors, Format::Rgba8UnormSrgb, View::D2Array);
+    let bumps = pictures(device, queue, &bumps, Format::Rgba8Unorm, View::D2Array);
+    let shadow = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: SHADOW_SIDE, height: SHADOW_SIDE, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let shadow_view = shadow.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let soft = wgpu::TextureSampleType::Float { filterable: true };
+    let hard = wgpu::TextureSampleType::Float { filterable: false };
+    let filtering = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+    let layout = layout(
+        device,
+        &[
+            UNIFORM,
+            filtering,
+            filtering,
+            texture_type(hard, View::D2, false),
+            texture_type(soft, View::D2, false),
+            texture_type(soft, View::D2, false),
+            texture_type(soft, View::D3, false),
+            texture_type(soft, View::D2Array, false),
+            texture_type(soft, View::D2Array, false),
+            texture_type(wgpu::TextureSampleType::Depth, View::D2, false),
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+        ],
+    );
+    let view = wgpu::BindingResource::TextureView;
+    let group = group(
+        device,
+        &layout,
+        vec![
+            scene.as_entire_binding(),
+            wgpu::BindingResource::Sampler(&tiles),
+            wgpu::BindingResource::Sampler(&once),
+            view(&heights),
+            view(&relief),
+            view(&light),
+            view(&puffs),
+            view(&colors),
+            view(&bumps),
+            view(&shadow_view),
+            wgpu::BindingResource::Sampler(&compares),
+        ],
+    );
+    Grounds { layout, group, shadow_view }
+}
+
+const UNIFORM: wgpu::BindingType = wgpu::BindingType::Buffer {
+    ty: wgpu::BufferBindingType::Uniform,
+    has_dynamic_offset: false,
+    min_binding_size: None,
+};
+
+/// The squares of a piece of land.
+fn grid() -> (Vec<[f32; 2]>, Vec<u16>) {
+    let points = (0..33 * 33).map(|k| [(k % 33) as f32, (k / 33) as f32]);
+    let order = (0..32 * 32_u16).flat_map(|k| {
+        let a = k / 32 * 33 + k % 32;
+        [a, a + 33, a + 1, a + 1, a + 33, a + 34]
+    });
+    (points.collect(), order.collect())
+}
+
+impl Pipes {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, land: &Land) -> (Self, Vec<Model>) {
+        use wgpu::BufferUsages as Usage;
+        use wgpu::VertexStepMode::{Instance, Vertex};
+        use wgpu::vertex_attr_array as attributes;
+
+        let filled = |bytes: &[u8], usage| {
+            let buffer = buffer(device, bytes.len(), usage);
+            queue.write_buffer(&buffer, 0, bytes);
+            buffer
+        };
+        let scene = buffer(device, size_of::<Scene>(), Usage::UNIFORM);
+        let grounds = grounds(device, queue, &scene, land);
+        let (corners, models) = assets::models();
+        let (points, order) = grid();
+
+        // ---- Shaders ----
+        let shader = |wgsl: String| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        };
+        let with_common = |wgsl: &str| shader([include_str!("wgsl/common.wgsl"), wgsl].concat());
+        let land_shader = with_common(include_str!("wgsl/land.wgsl"));
+        let tree_shader = with_common(include_str!("wgsl/trees.wgsl"));
+        let model_shader = with_common(include_str!("wgsl/model.wgsl"));
+        let sky_shader = with_common(include_str!("wgsl/sky.wgsl"));
+        let sea_shader = with_common(include_str!("wgsl/sea.wgsl"));
+        let cloud_shader = with_common(include_str!("wgsl/clouds.wgsl"));
+        let effect_shader = with_common(include_str!("wgsl/effects.wgsl"));
+        let post_shader = with_common(include_str!("wgsl/post.wgsl"));
+        let ui_shader = shader(include_str!("wgsl/ui.wgsl").into());
+
+        // ---- Layouts ----
+        let soft = wgpu::TextureSampleType::Float { filterable: true };
+        let flat = wgpu::TextureViewDimension::D2;
+        let depths = texture_type(wgpu::TextureSampleType::Depth, flat, true);
+        let picture = texture_type(soft, flat, false);
+        let shade_layout = layout(device, &[UNIFORM]);
+        let depth_layout = layout(device, &[depths]);
+        let cloud_layout = layout(device, &[depths, picture]);
+        let post_layout = layout(device, &[picture; 4]);
+        let filtering = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+        let page_layout = layout(device, &[UNIFORM, picture, filtering]);
+
+        // ---- Buffers with one entry for each corner or copy ----
+        let corner = attributes![0 => Snorm16x4, 1 => Snorm8x4, 9 => Snorm16x4, 10 => Snorm8x4, 11 => Snorm8x4];
+        let thing =
+            attributes![3 => Float32x3, 4 => Float32x4, 5 => Float32x3, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
+        let model_buffers = [stride::<Corner>(Vertex, &corner), stride::<Thing>(Instance, &thing)];
+        let point = attributes![0 => Float32x2];
+        let piece = attributes![1 => Float32x4];
+        let land_buffers = [stride::<[f32; 2]>(Vertex, &point), stride::<[f32; 4]>(Instance, &piece)];
+        let dot = attributes![0 => Float32x3, 1 => Float32, 2 => Float32x4, 3 => Float32x4];
+        let beam = attributes![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+        let ink = attributes![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Float32x2];
+
+        // ---- Pipelines ----
+        let nearer = Some((wgpu::CompareFunction::Greater, true));
+        let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let solid = Pipe {
+            module: &model_shader,
+            vertex: "place",
+            fragment: Some("skin"),
+            layouts: &[&grounds.layout],
+            buffers: &model_buffers,
+            strip: false,
+            target: HDR,
+            blend: None,
+            samples: SAMPLES,
+            depth: nearer,
+        };
+        let shade = pipeline(
+            device,
+            &Pipe {
+                vertex: "shade",
+                fragment: None,
+                layouts: &[&shade_layout],
+                samples: 1,
+                depth: Some((wgpu::CompareFunction::Less, true)),
+                ..solid
+            },
+        );
+        let model = pipeline(device, &solid);
+        let land_pipe = pipeline(
+            device,
+            &Pipe { module: &land_shader, vertex: "shape", fragment: Some("surface"), buffers: &land_buffers, ..solid },
+        );
+        let block = attributes![0 => Float32x4];
+        let tree_buffers = [stride::<[f32; 4]>(Instance, &block)];
+        let trees = pipeline(
+            device,
+            &Pipe { module: &tree_shader, vertex: "grow", fragment: Some("leaves"), buffers: &tree_buffers, ..solid },
+        );
+        let sea = pipeline(
+            device,
+            &Pipe { module: &sea_shader, vertex: "plain", fragment: Some("sea"), buffers: &[], ..solid },
+        );
+        let sky = pipeline(
+            device,
+            &Pipe {
+                module: &sky_shader,
+                vertex: "everywhere",
+                fragment: Some("above"),
+                buffers: &[],
+                depth: Some((wgpu::CompareFunction::GreaterEqual, true)),
+                ..solid
+            },
+        );
+        let screen = Pipe {
+            module: &post_shader,
+            vertex: "everywhere",
+            layouts: &[&grounds.layout, &post_layout],
+            buffers: &[],
+            samples: 1,
+            depth: None,
+            ..solid
+        };
+        let post =
+            |fragment, blend, target| pipeline(device, &Pipe { fragment: Some(fragment), blend, target, ..screen });
+        let add = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        });
+        let clouds = pipeline(
+            device,
+            &Pipe {
+                module: &cloud_shader,
+                fragment: Some("march"),
+                layouts: &[&grounds.layout, &depth_layout],
+                ..screen
+            },
+        );
+        let melt = pipeline(
+            device,
+            &Pipe {
+                module: &cloud_shader,
+                fragment: Some("melt"),
+                layouts: &[&grounds.layout, &cloud_layout],
+                ..screen
+            },
+        );
+        let read = Some((wgpu::CompareFunction::Always, false));
+        let lay = pipeline(
+            device,
+            &Pipe {
+                module: &cloud_shader,
+                fragment: Some("lay"),
+                layouts: &[&grounds.layout, &cloud_layout],
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::SrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
+                samples: SAMPLES,
+                depth: read,
+                ..screen
+            },
+        );
+        let effect = |vertex, fragment, buffers| {
+            pipeline(
+                device,
+                &Pipe {
+                    module: &effect_shader,
+                    vertex,
+                    fragment: Some(fragment),
+                    buffers,
+                    strip: true,
+                    blend: over,
+                    depth: Some((wgpu::CompareFunction::Greater, false)),
+                    ..solid
+                },
+            )
+        };
+        let dot_buffers = [stride::<Dot>(Instance, &dot)];
+        let beam_buffers = [stride::<Beam>(Instance, &beam)];
+        let dot_pipe = effect("sprite", "cloudlet", &dot_buffers);
+        let beam_pipe = effect("beam", "streak", &beam_buffers);
+        let write = pipeline(
+            device,
+            &Pipe {
+                module: &ui_shader,
+                vertex: "put",
+                fragment: Some("ink"),
+                layouts: &[&page_layout],
+                buffers: &[stride::<ui::Ink>(Vertex, &ink)],
+                target: Canvas::FORMAT,
+                blend: over,
+                ..screen
+            },
+        );
+
+        // ---- The page for text ----
+        let page = buffer(device, 16, Usage::UNIFORM);
+        let font = text::Fonts::read();
+        let letters = upload(
+            device,
+            queue,
+            &Flat {
+                size: [font.width, font.height, 1],
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                pixel: 1,
+                layers: vec![vec![font.atlas]],
+                view: flat,
+            },
+        );
+        let once = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let page_group = group(
+            device,
+            &page_layout,
+            vec![
+                page.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&letters),
+                wgpu::BindingResource::Sampler(&once),
+            ],
+        );
+        let pipes = Self {
+            corners: filled(bytemuck::cast_slice(&corners), Usage::VERTEX),
+            grid: filled(bytemuck::cast_slice(&points), Usage::VERTEX),
+            grid_order: filled(bytemuck::cast_slice(&order), Usage::INDEX),
+            woods: buffer(device, MOST_WOODS * 16, Usage::VERTEX),
+            pieces: buffer(device, MOST_PIECES * 16, Usage::VERTEX),
+            things: buffer(device, MOST_THINGS * size_of::<Thing>(), Usage::VERTEX),
+            dots: buffer(device, MOST_DOTS * size_of::<Dot>(), Usage::VERTEX),
+            beams: buffer(device, MOST_BEAMS * size_of::<Beam>(), Usage::VERTEX),
+            ink: buffer(device, MOST_INK * size_of::<ui::Ink>(), Usage::VERTEX),
+            shade_group: group(device, &shade_layout, vec![scene.as_entire_binding()]),
+            scene,
+            page,
+            page_group,
+            shadow_view: grounds.shadow_view,
+            scene_group: grounds.group,
+            depth_layout,
+            cloud_layout,
+            bright: post("bright", None, HDR),
+            down: post("down", None, HDR),
+            up: post("up", add, HDR),
+            streak: post("streak", None, HDR),
+            dirt: post("dirt", None, DUST),
+            develop: post("develop", None, Canvas::FORMAT),
+            post_layout,
+            shade,
+            model,
+            land: land_pipe,
+            trees,
+            sea,
+            sky,
+            clouds,
+            melt,
+            lay,
+            dot: dot_pipe,
+            beam: beam_pipe,
+            write,
+        };
+        (pipes, models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_shader_is_sound() {
+        let common = include_str!("wgsl/common.wgsl");
+        let scene = [
+            ("land", include_str!("wgsl/land.wgsl")),
+            ("trees", include_str!("wgsl/trees.wgsl")),
+            ("model", include_str!("wgsl/model.wgsl")),
+            ("sea", include_str!("wgsl/sea.wgsl")),
+            ("sky", include_str!("wgsl/sky.wgsl")),
+            ("clouds", include_str!("wgsl/clouds.wgsl")),
+            ("effects", include_str!("wgsl/effects.wgsl")),
+            ("post", include_str!("wgsl/post.wgsl")),
+        ];
+        let all = scene.map(|(name, wgsl)| (name, [common, wgsl].concat()));
+        for (name, wgsl) in all.into_iter().chain([("ui", include_str!("wgsl/ui.wgsl").into())]) {
+            let module =
+                naga::front::wgsl::parse_str(&wgsl).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&wgsl)));
+            let flags = naga::valid::ValidationFlags::all();
+            naga::valid::Validator::new(flags, naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&wgsl)));
+        }
+    }
+}

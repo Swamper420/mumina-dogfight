@@ -1,0 +1,462 @@
+//! Draws the battle: shadows, land, sea and sky, then clouds, smoke and fire, and finally what a
+//! camera makes of it.
+
+pub mod assets;
+mod land;
+mod pipes;
+mod targets;
+pub mod text;
+pub mod ui;
+
+use bytemuck::{Pod, Zeroable};
+use dogfight_rules::land::Land;
+use dogfight_rules::{SUN, smooth};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4, vec2};
+use mumina_arcade_sdk::gpu::{self, Canvas};
+use mumina_arcade_sdk::{ClientStart, Screen, wgpu};
+
+use assets::Model;
+use land::Pieces;
+use pipes::{MOST_WOODS, Pipes};
+use targets::Targets;
+
+const NEAR: f32 = 0.6;
+const MOST_THINGS: usize = 1024;
+const MOST_DOTS: usize = 8192;
+const MOST_BEAMS: usize = 6144;
+const MOST_INK: usize = 120_000;
+
+/// Where the camera is and looks.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub up: Vec3,
+    /// From the bottom to the top, in radians.
+    pub fov: f32,
+    /// Width by height.
+    pub wide: f32,
+}
+
+impl View {
+    pub fn right(&self) -> Vec3 {
+        self.forward.cross(self.up)
+    }
+
+    /// From near the eye to the screen.
+    fn matrix(&self) -> Mat4 {
+        Mat4::perspective_infinite_reverse_rh(self.fov, self.wide, NEAR)
+            * Mat4::look_to_rh(Vec3::ZERO, self.forward, self.up)
+    }
+
+    /// Where a point is on the screen, from 0 to 1, and how far ahead.
+    pub fn project(&self, at: Vec3) -> (Vec2, f32) {
+        let near = at - self.eye;
+        let deep = near.dot(self.forward);
+        let tall = (self.fov / 2.).tan() * deep.abs().max(0.01);
+        let on = vec2(near.dot(self.right()) / (tall * self.wide), -near.dot(self.up) / tall);
+        (on * 0.5 + 0.5, deep)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Scene {
+    view: Mat4,
+    back: Mat4,
+    shade: Mat4,
+    eye: Vec4,
+    forward: Vec4,
+    size: Vec4,
+    quality: Vec4,
+    mood: Vec4,
+    lens: Vec4,
+    blasts: [Vec4; 4],
+    lamps: [Vec4; 8],
+    extra: Vec4,
+    heat: Vec4,
+}
+
+/// One copy of a model.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Thing {
+    /// In the world. Made relative to the eye when drawn.
+    pub at: Vec3,
+    pub turn: [f32; 4],
+    pub stretch: Vec3,
+    /// Colour, and for planes the height of the fins.
+    pub paint: [f32; 4],
+    /// Heat, damage, camouflage, and half the wing span or a seed.
+    pub state: [f32; 4],
+    /// Nose up, right wing down, nose right, and airbrake or swept wings.
+    pub controls: [f32; 4],
+}
+
+impl Thing {
+    pub fn new(at: Vec3, turn: Quat, stretch: Vec3, paint: Vec3) -> Self {
+        Self {
+            at,
+            turn: turn.to_array(),
+            stretch,
+            paint: paint.extend(1.).to_array(),
+            state: [0.; 4],
+            controls: [0.; 4],
+        }
+    }
+}
+
+/// A puff of smoke, fire or light.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Dot {
+    pub at: Vec3,
+    pub size: f32,
+    pub color: [f32; 4],
+    /// Turn, seed, kind and age.
+    pub more: [f32; 4],
+}
+
+/// A line of light or vapour.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Beam {
+    /// With half the width.
+    pub a: Vec4,
+    pub b: Vec4,
+    pub color_a: [f32; 4],
+    pub color_b: [f32; 4],
+    /// Kind and seed.
+    pub more: [f32; 4],
+}
+
+/// What is not a thing but how it feels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mood {
+    pub grey: f32,
+    pub red: f32,
+    pub rush: f32,
+    pub jolt: f32,
+    /// Water on the lens.
+    pub wet: f32,
+    /// Too bright for the eyes.
+    pub flash: f32,
+    /// Disturbs what the screens in the cockpit show.
+    pub glitch: f32,
+}
+
+/// Something bright that lights up its surroundings.
+#[derive(Clone, Copy, Debug)]
+pub struct Lamp {
+    pub at: Vec3,
+    pub reach: f32,
+    pub color: Vec3,
+}
+
+impl Lamp {
+    /// How much it matters for the picture.
+    fn weight(&self, eye: Vec3) -> f32 {
+        let far = (self.at.distance(eye) - self.reach).max(0.) + 30.;
+        self.color.element_sum() * self.reach / far
+    }
+}
+
+/// Air that bends light: where, how far around and how strongly.
+#[derive(Clone, Copy, Debug)]
+pub struct Bend {
+    pub at: Vec3,
+    pub radius: f32,
+    pub strength: f32,
+}
+
+/// Everything in one picture.
+pub struct Shot<'a> {
+    pub view: View,
+    pub seconds: f32,
+    /// Model and copy.
+    pub things: &'a mut Vec<(usize, Thing)>,
+    /// Shadows fall sharply around here.
+    pub focus: Vec3,
+    pub dots: &'a mut Vec<Dot>,
+    pub beams: &'a [Beam],
+    pub mood: Mood,
+    pub sun_shows: f32,
+    pub lamps: &'a mut Vec<Lamp>,
+    /// Shock waves.
+    pub blasts: &'a [Bend],
+    /// Behind the nozzles.
+    pub heat: Option<Bend>,
+    pub ink: &'a [ui::Ink],
+}
+
+/// How much the graphics card has to do, from 0 to 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality(pub u8);
+
+impl Quality {
+    fn pick<T: Copy>(self, all: [T; 4]) -> T {
+        all[usize::from(self.0.min(3))]
+    }
+
+    /// Pixels of the scene for one of the screen.
+    fn scale(self, touch: bool) -> f32 {
+        self.pick(if touch { [0.45, 0.6, 0.8, 1.] } else { [0.6, 0.8, 1., 1.] })
+    }
+}
+
+pub struct Gfx {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    canvas: Canvas,
+    screen: Screen,
+    quality: Quality,
+    pipes: Pipes,
+    targets: Targets,
+    pieces: Pieces,
+    pub land: Land,
+    pub models: Vec<Model>,
+    /// The first town and from where to look at it, for pictures.
+    #[cfg(feature = "demo")]
+    pub town: (Vec3, Vec3),
+}
+
+impl Gfx {
+    pub fn new(start: &ClientStart, quality: Quality) -> Self {
+        let (device, queue) = gpu::open(start).expect("`gpu = true` in game.toml asks for one");
+        let land = Land::unpack(include_bytes!("../../../assets/land.bin"));
+        let canvas = Canvas::new(&device, start.screen);
+        let (pipes, models) = Pipes::new(&device, &queue, &land);
+        let targets = Targets::new(&device, &pipes, &canvas, quality.scale(start.screen.touch));
+        Self {
+            pieces: Pieces::new(&land),
+            device,
+            queue,
+            canvas,
+            screen: start.screen,
+            quality,
+            pipes,
+            targets,
+            land,
+            models,
+            #[cfg(feature = "demo")]
+            town: (Vec3::ZERO, Vec3::X),
+        }
+    }
+
+    pub fn size(&self) -> Vec2 {
+        let (width, height) = self.canvas.size();
+        vec2(width as f32, height as f32)
+    }
+
+    pub fn set_quality(&mut self, quality: Quality) {
+        if self.quality != quality {
+            self.quality = quality;
+            self.resize(self.screen);
+        }
+    }
+
+    pub fn resize(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.canvas = Canvas::new(&self.device, screen);
+        let scale = self.quality.scale(screen.touch);
+        self.targets = Targets::new(&self.device, &self.pipes, &self.canvas, scale);
+    }
+
+    fn scene(&self, shot: &Shot<'_>) -> Scene {
+        let view = shot.view;
+        let on_screen = |bend: &Bend| {
+            let (at, ahead) = view.project(bend.at);
+            let radius = bend.radius / (2. * ahead * (view.fov / 2.).tan());
+            // What is all around bends nothing.
+            let strength = bend.strength * smooth(1.6, 0.7, radius);
+            if ahead > 1. { Vec4::new(at.x, at.y, radius, strength) } else { Vec4::ZERO }
+        };
+        let mut blasts = [Vec4::ZERO; 4];
+        for (to, blast) in blasts.iter_mut().zip(shot.blasts.iter().rev()) {
+            *to = on_screen(blast);
+        }
+        let mut lamps = [Vec4::ZERO; 8];
+        for (to, lamp) in lamps.as_chunks_mut::<2>().0.iter_mut().zip(shot.lamps.iter()) {
+            *to = [(lamp.at - view.eye).extend(lamp.reach), lamp.color.extend(0.)];
+        }
+        let matrix = view.matrix();
+        // The sun looks at the plane from the side.
+        let reach = 17.;
+        let middle = shot.focus - view.eye;
+        let shade = Mat4::orthographic_rh(-reach, reach, -reach, reach, 0., reach * 4.)
+            * Mat4::look_to_rh(middle + SUN.normalize() * reach * 2., -SUN.normalize(), Vec3::Y);
+        let size = self.size();
+        let inner = self.targets.size;
+        let (sun, ahead) = view.project(view.eye + SUN * 1e5);
+        let edge = (sun - 0.5).abs().max_element();
+        let shows = if ahead > 0. { shot.sun_shows * (1. - (edge - 0.5).max(0.) * 4.).max(0.) } else { 0. };
+        // Beams also reach into the picture when the sun is a little outside of it.
+        let beams = if ahead > 0. { shot.sun_shows.max(0.25) * (1. - (edge - 0.5).max(0.) * 2.8).max(0.) } else { 0. };
+        let touch = self.screen.touch;
+        let quality = self.quality;
+        let steps = quality.pick([18., 26., 36., 64.]);
+        let trees = quality.pick([500., 900., 1500., 2100.]) * if touch { 0.6 } else { 1. };
+        Scene {
+            view: matrix,
+            back: matrix.inverse(),
+            shade,
+            eye: view.eye.extend(shot.seconds),
+            forward: view.forward.extend(NEAR),
+            size: Vec4::new(inner.x, inner.y, size.x, size.y),
+            quality: Vec4::new(steps, quality.pick([0.5, 1., 1., 1.]), trees, f32::from(u8::from(touch))),
+            mood: Vec4::new(shot.mood.grey, shot.mood.red, shot.mood.rush, shot.mood.jolt),
+            lens: Vec4::new(sun.x, sun.y, shows, view.fov / inner.y),
+            blasts,
+            lamps,
+            extra: Vec4::new(shot.mood.wet, shot.lamps.len().min(4) as f32, beams, shot.mood.flash),
+            heat: shot.heat.as_ref().map_or(Vec4::ZERO, on_screen),
+        }
+    }
+
+    pub fn draw(&mut self, shot: &mut Shot<'_>) {
+        let eye = shot.view.eye;
+        shot.lamps.sort_by(|a, b| b.weight(eye).total_cmp(&a.weight(eye)));
+        let scene = self.scene(shot);
+        self.pieces.reach = self.quality.pick([520., 750., 1000., 1300.]);
+        let pieces = self.pieces.choose(&shot.view);
+        let (mut woods, mut near) = if eye.y - self.land.surface(eye) < scene.quality.z {
+            self.pieces.woods(&shot.view, scene.quality.z)
+        } else {
+            (Vec::new(), 0)
+        };
+        woods.truncate(MOST_WOODS);
+        near = near.min(woods.len());
+
+        // Copies of the same model behind each other.
+        shot.things.retain(|(_, t)| shot.view.sees(t.at, t.stretch.length()));
+        shot.things.sort_by_key(|(model, _)| *model);
+        shot.things.truncate(MOST_THINGS);
+        let mut runs: Vec<(usize, u32, u32)> = Vec::new();
+        for (i, (model, thing)) in (0_u32..).zip(shot.things.iter_mut()) {
+            thing.at -= eye;
+            match runs.last_mut() {
+                Some(run) if run.0 == *model => run.2 = i + 1,
+                _ => runs.push((*model, i, i + 1)),
+            }
+        }
+        let things: Vec<Thing> = shot.things.iter().map(|(_, thing)| *thing).collect();
+        // Smoke covers what is behind it.
+        shot.dots.sort_by(|a, b| b.at.distance_squared(eye).total_cmp(&a.at.distance_squared(eye)));
+        let skip = shot.dots.len().saturating_sub(MOST_DOTS);
+        let dots = &shot.dots[skip..];
+        let beams = &shot.beams[..shot.beams.len().min(MOST_BEAMS)];
+        let ink = &shot.ink[..shot.ink.len().min(MOST_INK) / 3 * 3];
+
+        let pipes = &self.pipes;
+        let fill = |buffer: &wgpu::Buffer, bytes: &[u8]| {
+            if !bytes.is_empty() {
+                self.queue.write_buffer(buffer, 0, bytes);
+            }
+        };
+        fill(&pipes.scene, bytemuck::bytes_of(&scene));
+        fill(&pipes.woods, bytemuck::cast_slice(&woods));
+        fill(&pipes.pieces, bytemuck::cast_slice(&pieces));
+        fill(&pipes.things, bytemuck::cast_slice(&things));
+        fill(&pipes.dots, bytemuck::cast_slice(dots));
+        fill(&pipes.beams, bytemuck::cast_slice(beams));
+        fill(&pipes.ink, bytemuck::cast_slice(ink));
+        let page = self.size().extend(shot.mood.glitch).extend((shot.seconds * 24.).floor() % 512.);
+        fill(&pipes.page, bytemuck::bytes_of(&page));
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let models = |pass: &mut wgpu::RenderPass<'_>| {
+            pass.set_vertex_buffer(0, pipes.corners.slice(..));
+            pass.set_vertex_buffer(1, pipes.things.slice(..));
+            for (model, from, to) in &runs {
+                let model = &self.models[*model];
+                pass.draw(model.first..model.first + model.count, *from..*to);
+            }
+        };
+        let targets = &mut self.targets;
+        {
+            let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.shadow_view, Some(1.))));
+            pass.set_pipeline(&pipes.shade);
+            pass.set_bind_group(0, &pipes.shade_group, &[]);
+            models(&mut pass);
+        }
+        {
+            let color = (&targets.color, None, Some(wgpu::Color::BLACK));
+            let mut pass = targets::pass(&mut encoder, &[color], Some((&targets.depth, Some(0.))));
+            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_pipeline(&pipes.model);
+            models(&mut pass);
+            pass.set_pipeline(&pipes.land);
+            pass.set_vertex_buffer(0, pipes.grid.slice(..));
+            pass.set_vertex_buffer(1, pipes.pieces.slice(..));
+            pass.set_index_buffer(pipes.grid_order.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..32 * 32 * 6, 0, 0..pieces.len() as u32);
+            if !woods.is_empty() {
+                const TREES: u32 = 16 * 16;
+                pass.set_pipeline(&pipes.trees);
+                pass.set_vertex_buffer(0, pipes.woods.slice(..));
+                pass.draw(0..45 * TREES, 0..near as u32);
+                pass.draw(0..15 * TREES, near as u32..woods.len() as u32);
+            }
+            pass.set_pipeline(&pipes.sea);
+            pass.draw(0..12, 0..1);
+            pass.set_pipeline(&pipes.sky);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let color = (&targets.small, None, Some(wgpu::Color { r: 0., g: 0., b: 0., a: 1. }));
+            let mut pass = targets::pass(&mut encoder, &[color], None);
+            pass.set_pipeline(&pipes.clouds);
+            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_bind_group(1, &targets.depth_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let color = (&targets.melted, None, Some(wgpu::Color::BLACK));
+            let mut pass = targets::pass(&mut encoder, &[color], None);
+            pass.set_pipeline(&pipes.melt);
+            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_bind_group(1, &targets.march_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let color = (&targets.color, Some(&targets.scene), None);
+            let mut pass = targets::pass(&mut encoder, &[color], Some((&targets.depth, None)));
+            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_pipeline(&pipes.lay);
+            pass.set_bind_group(1, &targets.cloud_group, &[]);
+            pass.draw(0..3, 0..1);
+            if !beams.is_empty() {
+                pass.set_pipeline(&pipes.beam);
+                pass.set_vertex_buffer(0, pipes.beams.slice(..));
+                pass.draw(0..4, 0..beams.len() as u32);
+            }
+            if !dots.is_empty() {
+                pass.set_pipeline(&pipes.dot);
+                pass.set_vertex_buffer(0, pipes.dots.slice(..));
+                pass.draw(0..4, 0..dots.len() as u32);
+            }
+        }
+        targets.bloom(&mut encoder, pipes);
+        {
+            let color = (self.canvas.view(), None, Some(wgpu::Color::BLACK));
+            let mut pass = targets::pass(&mut encoder, &[color], None);
+            pass.set_pipeline(&pipes.develop);
+            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_bind_group(1, &targets.develop_group, &[]);
+            pass.draw(0..3, 0..1);
+            if !ink.is_empty() {
+                pass.set_pipeline(&pipes.write);
+                pass.set_bind_group(0, &pipes.page_group, &[]);
+                pass.set_vertex_buffer(0, pipes.ink.slice(..));
+                pass.draw(0..ink.len() as u32, 0..1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.canvas.present();
+    }
+}
+
+/// A turn that brings `-z` to `towards`.
+pub fn towards(direction: Vec3) -> Quat {
+    dogfight_rules::flight::look(direction, if direction.y.abs() > 0.99 { Vec3::X } else { Vec3::Y })
+}

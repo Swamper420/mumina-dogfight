@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["rules", "server", "client", "tools"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+dogfight-rules = { path = "rules" }
+mumina-arcade-sdk = { git = "https://github.com/Swamper420/mumina", rev = "2ee085f32d159f0ebfc6a30af715098c1578ab9e" }
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The land takes ages to build and to test without this.
+[profile.dev.package.dogfight-tools]
+opt-level = 3
+[profile.dev.package.dogfight-rules]
+opt-level = 2
