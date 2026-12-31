@@ -1,16 +1,16 @@
-//! Which pieces of the island to draw, and how finely.
+//! Which pieces of the terrain to draw, and how finely.
 
-use dogfight_rules::land::{Land, SIZE};
+use dogfight_rules::land::Land;
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 
 use super::View;
 
-/// Metres along the smallest pieces, which have 32 squares along each side.
-const PIECE: f32 = 384.;
 const LEVELS: usize = 7;
 
 /// Lowest and highest point of every piece, smallest pieces first.
 pub struct Pieces {
+    size: f32,
+    piece: f32,
     levels: Vec<Vec<(f32, f32)>>,
     /// How far the smallest pieces reach.
     pub reach: f32,
@@ -26,6 +26,7 @@ impl Pieces {
             *piece = (piece.0.min(*h), piece.1.max(*h));
         }
         let mut levels = vec![first];
+        let piece = land.map.layout().size / n as f32;
         let mut n = n;
         while n > 1 {
             let from = levels.last().expect("there is a first one");
@@ -39,7 +40,7 @@ impl Pieces {
             levels.push(next);
             n = half;
         }
-        Self { levels, reach: 1000. }
+        Self { levels, reach: 1000., size: land.map.layout().size, piece }
     }
 
     /// Blocks of trees in sight: corner in cells, nothing, and whether they are far away. The far
@@ -47,7 +48,7 @@ impl Pieces {
     pub fn woods(&self, view: &View, reach: f32) -> (Vec<[f32; 4]>, usize) {
         const CELLS: f32 = 16.;
         const BLOCK: f32 = 13. * CELLS;
-        let n = (SIZE / PIECE) as usize;
+        let n = (self.size / self.piece) as usize;
         let around = (reach / BLOCK).ceil() as i32;
         let middle = (vec2(view.eye.x, view.eye.z) / BLOCK).floor();
         let (mut near, mut far) = (Vec::new(), Vec::new());
@@ -56,7 +57,7 @@ impl Pieces {
             let block = middle + vec2(i as f32, j as f32);
             let center = (block + 0.5) * BLOCK;
             let away = center.distance(vec2(view.eye.x, view.eye.z)) - BLOCK * 0.71;
-            let cell = (center + SIZE / 2.) / PIECE;
+            let cell = (center + self.size / 2.) / self.piece;
             if away > reach || cell.min_element() < 0. || cell.max_element() >= n as f32 {
                 continue;
             }
@@ -90,9 +91,9 @@ impl Pieces {
 
     /// False when it is too far away for this level.
     fn look(&self, view: &View, level: usize, i: usize, j: usize, out: &mut Vec<[f32; 4]>) -> bool {
-        let size = PIECE * (1 << level) as f32;
-        let corner = vec2(i as f32, j as f32) * size - Vec2::splat(SIZE / 2.);
-        let n = (SIZE / size) as usize;
+        let size = self.piece * (1 << level) as f32;
+        let corner = vec2(i as f32, j as f32) * size - Vec2::splat(self.size / 2.);
+        let n = (self.size / size) as usize;
         let (low, high) = self.levels[level][j * n + i];
         let least = vec3(corner.x, low, corner.y);
         let most = vec3(corner.x + size, high, corner.y + size);

@@ -71,7 +71,7 @@ fn caustic(at: vec2f) -> f32 {
 }
 
 fn rock_at(p: vec2f) -> f32 {
-    let q = clamp((p / LAND + 0.5) * 2048., vec2f(0.), vec2f(2047.));
+    let q = clamp((p / s.field.w + 0.5) * 2048., vec2f(0.), vec2f(2047.));
     return textureLoad(heights, vec2i(q), 0).r;
 }
 
@@ -133,7 +133,8 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     let p = s.eye.xyz + d * far;
     let rich = s.quality.x > 30.;
 
-    let inside = max(abs(p.x), abs(p.z)) < LAND * 0.5 - 20.;
+    let inside = max(abs(p.x), abs(p.z)) < s.field.w * 0.5 - 20.;
+    if valley() && !inside { return vec4f(haze(vec3f(0.), d, far), 1.); }
     let map = on_land(p.xz);
     // What one pixel covers, longer the flatter it is looked at.
     let ahead = normalize(d.xz + vec2f(0.00001));
@@ -145,9 +146,9 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     let gust = 0.55 + 0.75 * s.rim.w + 0.95 * smoothstep(0.30, 0.72, puff(vec3f(p.xz / 2700. - s.eye.w * vec2f(0.004, 0.003), 0.41)) * 0.65
         + puff(vec3f(p.zx / 760., s.eye.w * 0.003)) * 0.35);
     var shallow = 40.;
-    if inside { shallow = clamp((0.5 - textureSampleLevel(relief, once, map, 0.).b) * 64., 0., 40.); }
+    if !valley() && inside { shallow = clamp((0.5 - textureSampleLevel(relief, once, map, 0.).b) * 64., 0., 40.); }
     // The coast calms the waves.
-    let calm = 0.45 + 0.55 * smoothstep(1., 22., shallow);
+    let calm = select(0.45 + 0.55 * smoothstep(1., 22., shallow), 0.25, valley());
     // Nothing in nature lies in rows.
     let bend = vec2f(puff(vec3f(p.xz / 1300., 0.11)), puff(vec3f(p.zx / 1130., 0.57))) * 130.
         + vec2f(puff(vec3f(p.xz / 310., 0.21)), puff(vec3f(p.zx / 270., 0.87))) * 26.;
@@ -168,7 +169,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     // ---- What is under the water ----
     var under = clamp(shallow - w.high * 0.4, 0., 40.);
     let bent = refract(d, n, 0.75);
-    if inside && shallow < 25. {
+    if !valley() && inside && shallow < 25. {
         let there = on_land(p.xz + bent.xz / max(-bent.y, 0.3) * under * 0.8);
         under = clamp((0.5 - textureSampleLevel(relief, once, there, 0.).b) * 64., 0., 40.);
     }
@@ -178,7 +179,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     let weed = smoothstep(0.45, 0.66, puff(vec3f(p.xz / 210., 0.9))) * smoothstep(1.5, 5., under);
     bottom = mix(bottom, vec3f(0.10, 0.13, 0.07), weed * 0.75);
     var light = vec3f(0.30, 0.36, 0.42) * s.dim.rgb + s.sunlight.rgb * sun * 0.30;
-    if rich && under < 14. && pixel < 1.6 {
+    if !valley() && rich && under < 14. && pixel < 1.6 {
         light += s.sunlight.rgb * sun * caustic(p.xz + slope * under) * 0.32 * smoothstep(0., 1.2, under) * (1. - smoothstep(0.4, 1.6, pixel));
     }
     // Light from inside the water, most of all through the crests in front of the sun.
@@ -187,6 +188,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     var inner = vec3f(0.0055, 0.040, 0.074) * (0.40 * s.dim.rgb + 0.75 * sun * day);
     inner += vec3f(0.010, 0.120, 0.105) * sun * day * lift * (0.16 + 0.55 * through) * (1. - 0.7 * smoothstep(300., 5000., far));
     var c = mix(inner, bottom * light, clear);
+    if valley() { c = vec3f(0.012, 0.047, 0.049) * (s.dim.rgb * 0.6 + sun * day * 0.65); }
 
     // ---- What it mirrors ----
     var m = reflect(d, normalize(vec3f(n.x, n.y * 1.25, n.z)));
@@ -195,7 +197,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     var up = sky(m);
     let over = p.xz + m.xz / max(m.y, 0.05) * 2000.;
     up = mix(up, weathered(mix(vec3f(0.62, 0.66, 0.74), vec3f(1.5, 1.25, 1.0), 0.45)), cloud_cover(over) * smoothstep(0.04, 0.2, m.y) * 0.55);
-    if rich && shine > 0.03 && max(abs(p.x), abs(p.z)) < LAND * 0.62 {
+    if rich && shine > 0.03 && max(abs(p.x), abs(p.z)) < s.field.w * 0.62 {
         let island = mirrored(p, m, far, select(17, 34, s.quality.x > 50.));
         up = mix(up, island.rgb, island.a * 0.92);
     }
@@ -229,7 +231,7 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     // White horses where the wind is strong.
     let breaks = smoothstep(0.30, 0.62, w.crests * calm + (gust - 1.) * 0.22 + (lace - 0.5) * 0.45);
     foam = breaks * smoothstep(0.35, 0.8, fine * 0.7 + lace * 0.4) * (1. - smoothstep(1.2, 5., length(dy)));
-    if shallow < 9. {
+    if !valley() && shallow < 9. {
         // Surf rolls in and leaves lace behind.
         let edge = puff(vec3f(p.xz / 130., 0.6));
         let roll = fract(shallow * 0.17 + s.eye.w * 0.085 + edge * 1.3);
@@ -238,7 +240,9 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
         foam = max(foam, smoothstep(9., 1.5, shallow) * wash * holes);
         foam = max(foam, smoothstep(1.3, 0.1, shallow) * (0.35 + 0.65 * holes));
     }
-    foam = max(foam, max(wake(p.xz, vec2f(-8600., 2500.), 0.4), wake(p.xz, vec2f(6500., -1700.), 2.7)));
+    if carriers() {
+        foam = max(foam, max(wake(p.xz, s.bases[0].xy, s.bases[0].z), wake(p.xz, s.bases[1].xy, s.bases[1].z)));
+    }
     c = mix(c, vec3f(0.80, 0.84, 0.86) * (vec3f(0.30, 0.36, 0.44) * s.dim.rgb + BOLT * s.core.w + s.sunlight.rgb * sun * 0.34), clamp(foam, 0., 1.) * 0.9);
     return vec4f(haze(c, d, far), 1.);
 }

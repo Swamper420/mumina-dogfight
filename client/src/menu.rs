@@ -1,5 +1,6 @@
 //! Before take-off: pick a plane, and for the host, a battle.
 
+use dogfight_rules::land::Map;
 use dogfight_rules::message::{Mode, Settings, Sky};
 use dogfight_rules::planes::PLANES;
 use glam::{Vec2, vec2};
@@ -51,7 +52,7 @@ impl Game {
         page.text(at + vec2(0., 20.), 16., Left, Color::DIM, Title, name);
         let right = at.x + wide;
         let color = if on { Color::WHITE } else { Color::DIM };
-        page.text(vec2(right - 85., at.y + 20.), 17., Middle, color, Title, value);
+        page.text_in(vec2(right - 85., at.y + 20.), 17., 114., Middle, color, Title, value);
         if !on {
             return 0;
         }
@@ -136,7 +137,7 @@ impl Game {
         page.fill(vec2(430., 0.), vec2(3., size.y), Color::ORANGE.fade(0.8));
         page.text(vec2(left, 74.), 62., Left, Color::WHITE, Title, "DOGFIGHT");
         let below = match self.settings.mode {
-            Mode::Teams => "Two wings over one island",
+            Mode::Teams => "Two teams",
             Mode::Alone => "Everybody for themselves",
         };
         page.text(vec2(left + 2., 98.), 18., Left, Color::ORANGE, Title, below);
@@ -191,6 +192,18 @@ impl Game {
             self.sounds.play(Cue::Kill, 0.8);
             self.fly();
         }
+        if self.settings.map != Map::Island {
+            let at = vec2(left, size.y - if self.touch { 15. } else { 34. });
+            page.text_in(
+                at,
+                13.,
+                362.,
+                Left,
+                Color::DIM,
+                Title,
+                "Copernicus DEM  /  ESA WorldCover  /  © OpenStreetMap contributors",
+            );
+        }
         if !self.touch {
             page.text(
                 vec2(left, size.y - 14.),
@@ -218,7 +231,7 @@ impl Game {
         let at = vec2(size.x - wide - 26., 24.);
         let host = self.me == self.host;
         let before = (self.settings, self.prefs);
-        let high = if self.touch { 432. } else { 500. };
+        let high = if self.touch { 466. } else { 534. };
         page.panel(at, vec2(wide, high), Color(0.008, 0.02, 0.032, 0.74));
         let x = at.x + 18.;
         let inner = wide - 36.;
@@ -229,6 +242,10 @@ impl Game {
         }
         let mut new = self.settings;
         let mut y = at.y + 43.;
+        let now = Map::ALL.iter().position(|map| *map == new.map).unwrap_or(0);
+        let step = self.choice(page, vec2(x, y), inner, "Map", new.map.layout().name, host);
+        new.map = Map::ALL[(now as i32 + step).rem_euclid(Map::ALL.len() as i32) as usize];
+        y += 34.;
         let mode = if new.mode == Mode::Teams { "Two teams" } else { "Alone" };
         if self.choice(page, vec2(x, y), inner, "Mode", mode, host) != 0 {
             new.mode = if new.mode == Mode::Teams { Mode::Alone } else { Mode::Teams };

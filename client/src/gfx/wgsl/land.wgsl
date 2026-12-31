@@ -11,7 +11,10 @@ struct Ground {
     let far = length(vec3f(at.x, h, at.y) - s.eye.xyz);
     let slide = clamp((far / piece.w - 0.72) / 0.25, 0., 1.);
     at -= fract(grid * 0.5) * 2. * slide * piece.z / 32.;
-    let near = vec3f(at.x - s.eye.x, land_height(at) - s.eye.y, at.y - s.eye.z);
+    // Keep the banks above water even when the mesh is coarse. Cut the river
+    // out with the full land-cover mask below, so its bends survive at distance.
+    let height = max(land_height(at), select(-200., 0.15, valley()));
+    let near = vec3f(at.x - s.eye.x, height - s.eye.y, at.y - s.eye.z);
     return Ground(s.view * vec4f(near, 1.), near);
 }
 
@@ -34,8 +37,8 @@ fn bump(uv: vec2f, dx: vec2f, dy: vec2f, which: i32) -> vec2f {
 
 // The airfield: concrete, asphalt and paint, by metres across and along the runway.
 fn airfield(p: vec2f, color: vec3f) -> vec3f {
-    let turn = 0.35;
-    let q = p - vec2f(3300., 5200.);
+    let turn = s.field.z;
+    let q = p - s.field.xy;
     let across = q.x * cos(turn) - q.y * sin(turn);
     let along = q.x * sin(turn) + q.y * cos(turn);
     if abs(across) > 330. || abs(along) > 1500. { return color; }
@@ -67,7 +70,12 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     if p.y < -2.5 { return vec4f(vec3f(0.10, 0.16, 0.16) * s.dim.rgb, 1.); }
 
     let map = on_land(p.xz);
-    let baked = textureSampleGrad(relief, once, map, dpx.xz / LAND, dpy.xz / LAND);
+    let baked = textureSampleGrad(relief, once, map, dpx.xz / s.field.w, dpy.xz / s.field.w);
+    if valley() && p.y < 11. && baked.b < 0.45 {
+        // Blend in the next coarser mask to round off steps along narrow bends.
+        let bank = mix(baked.b, textureSampleLevel(relief, once, map, 1.).b, 0.56);
+        if bank < 0.25 { discard; }
+    }
     let slope = baked.xy * 2. - 1.;
     var n = normalize(vec3f(slope.x, sqrt(max(1. - dot(slope, slope), 0.02)), slope.y));
     let patchy = puff(vec3f(p.xz / 1900., 0.13));
@@ -81,7 +89,7 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
 
     let snowy = smoothstep(960., 1230., p.y + (patchy - 0.5) * 420. + (speckle - 0.5) * 160.) * smoothstep(0.52, 0.76, n.y);
     let steep = 1. - smoothstep(0.66, 0.83, n.y + (speckle - 0.5) * 0.16);
-    let sandy = 1. - smoothstep(1.6, 6.5, p.y + (speckle - 0.5) * 5.);
+    let sandy = select(1. - smoothstep(1.6, 6.5, p.y + (speckle - 0.5) * 5.), 0., valley());
     let dry = smoothstep(180., 760., p.y + (patchy - 0.5) * 500.);
 
     var c = layer(flat_uv, fx, fy, GRASS, blend) * vec3f(0.92, 1.0, 0.72);
@@ -114,7 +122,35 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     // Woods too far away for single trees.
     let wood = baked.a * smoothstep(0.55, 1.05, far / s.quality.z) * (1. - steep);
     c = mix(c, vec3f(0.030, 0.056, 0.020) * (0.6 + speckle * 1.2), clamp(wood * 1.5, 0., 0.92));
+    var lake = 0.;
+    if valley() {
+        let road = smoothstep(0.52, 0.83, baked.b);
+        lake = 1. - smoothstep(0.16, 0.31, baked.b);
+        let farm = 1. - smoothstep(0.385, 0.49, baked.b);
+        // Mapped parcels vary from green pasture to grain. 98 is the
+        // default crop value where only satellite land cover is available.
+        let crop = mix(vec3f(1.20, 1.71, 0.78), vec3f(2.93, 1.93, 0.90), smoothstep(0.33, 0.43, baked.b));
+        c *= mix(vec3f(1.08, 1.16, 0.94), crop, farm);
+        c = mix(c, vec3f(0.155, 0.148, 0.135), road);
+        c = mix(c, vec3f(0.012, 0.042, 0.048), lake);
+        tilt *= 1. - max(road, lake);
+    }
     c = airfield(p.xz, c);
+    if !carriers() {
+        // Short paved strips and aprons at the two inland service bases.
+        for (var i = 0; i < 2; i++) {
+            let base = s.bases[i];
+            let q = p.xz - base.xy;
+            if dot(q, q) > 400. * 400. { continue; }
+            let x = q.x * cos(base.z) - q.y * sin(base.z);
+            let z = q.x * sin(base.z) + q.y * cos(base.z);
+            if abs(x - 63.) < 80. && abs(z) < 185. { c = vec3f(0.19); }
+            if abs(x) < 23. && abs(z) < 350. {
+                let dash = step(abs(x), 0.7) * step(0.5, fract(z / 32.));
+                c = vec3f(0.062 + 0.47 * max(dash, step(21.8, abs(x))));
+            }
+        }
+    }
     // Burnt where something fell.
     var embers = 0.;
     for (var i = 0; i < 8; i++) {
@@ -137,7 +173,7 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     // Light that comes back from the sunny side of the valley.
     light += weathered(vec3f(0.20, 0.17, 0.10)) * (1. - lit.g) * 0.6;
     // Wet sand mirrors the sky, snow and rock shine a little.
-    let wet = max(sandy * (1. - smoothstep(0.1, 1.9, p.y)), s.rim.w * 0.55 * smoothstep(0.75, 0.95, n.y));
+    let wet = max(max(lake, sandy * (1. - smoothstep(0.1, 1.9, p.y))), s.rim.w * 0.55 * smoothstep(0.75, 0.95, n.y));
     let grain = dot(c, vec3f(0.33));
     let rough = mix(mix(mix(0.95, 0.62 - grain * 0.5, steep), 0.50, snowy), 0.20, wet);
     let facing = max(dot(n, -d), 0.03);

@@ -12,7 +12,7 @@ use dogfight_rules::land::Land;
 use dogfight_rules::message::{
     Mode, Now, Pilot, Pose, Settings, Slot, Stage, ToClient, ToServer, Weapon, Winner, World, doing, pack, unpack,
 };
-use dogfight_rules::{BASES, EDGE, HEALTH, MOST_PLANES, Random, gun, missile, repairs};
+use dogfight_rules::{EDGE, HEALTH, MOST_PLANES, Random, gun, missile};
 use glam::{Vec3, vec3};
 use mumina_arcade_sdk::{Player, PlayerId, ServerEvent, ServerGame, To, server, server_game};
 
@@ -48,7 +48,7 @@ pub struct Dogfight {
 impl ServerGame for Dogfight {
     fn start(_room: Option<String>) -> Self {
         Self {
-            land: Land::unpack(include_bytes!("../../assets/land-small.bin")),
+            land: dogfight_rules::land::Map::default().coarse(),
             seats: Vec::new(),
             shots: Vec::new(),
             next_shot: 0,
@@ -287,10 +287,23 @@ impl Dogfight {
             ToServer::Set(settings) => {
                 if self.seats[i].slot == self.host && settings.valid() && settings != self.settings {
                     let again = (settings.mode, settings.minutes) != (self.settings.mode, self.settings.minutes);
+                    let changed_map = settings.map != self.settings.map;
+                    if changed_map {
+                        self.land = settings.map.coarse();
+                    }
                     self.settings = settings;
                     self.fill_up();
-                    if again {
+                    if again || changed_map {
                         self.restart();
+                    }
+                    if changed_map {
+                        // A host can press Fly immediately after selecting the map.
+                        for seat in &mut self.seats {
+                            if seat.player.is_some() {
+                                seat.respawn_at = self.now;
+                            }
+                        }
+                        self.tell_roster();
                     }
                 }
             }
@@ -299,14 +312,15 @@ impl Dogfight {
 
     fn take_off(&mut self, i: usize) {
         let mode = self.settings.mode;
+        let layout = self.settings.map.layout();
         let shift = vec3(self.dice.both(), self.dice.both() * 0.25, self.dice.both()) * 1300.;
         let (at, to) = if mode == Mode::Teams {
             let team = usize::from(self.seats[i].team);
-            let start = BASES[team] * 0.72 + vec3(0., 1700., 0.) + shift;
-            (start, BASES[1 - team] * 0.3)
+            let start = layout.bases[team] * 0.72 + vec3(0., layout.altitude, 0.) + shift;
+            (start, layout.bases[1 - team] * 0.3)
         } else {
             let turn = self.dice.roll() * std::f32::consts::TAU;
-            (vec3(turn.cos() * 4800., 2100., turn.sin() * 4800.) + shift, Vec3::ZERO)
+            (vec3(turn.cos() * 4800., layout.altitude + 400., turn.sin() * 4800.) + shift, Vec3::ZERO)
         };
         let at = at.with_y(at.y.max(self.land.surface(at) + 500.));
         let seat = &mut self.seats[i];
@@ -471,7 +485,7 @@ impl Dogfight {
                 continue;
             }
             let plane = dogfight_rules::planes::plane(seat.plane);
-            let at_base = repairs(seat.flight.at, teams.then_some(seat.team));
+            let at_base = self.settings.map.layout().repairs(seat.flight.at, teams.then_some(seat.team));
             let faster = if at_base { 4. } else { 1. };
             let more = |have: f32, most: u8, each: f32| (have + seconds * faster / each).min(f32::from(most));
             seat.missiles = more(seat.missiles, plane.missiles, missile::RELOAD);

@@ -1,7 +1,7 @@
 //! Reads what `tools` packed.
 
-use dogfight_rules::land::{Land, SIZE};
-use dogfight_rules::{FIELD, FIELD_TURN, smooth};
+use dogfight_rules::land::{Land, Layout, Map};
+use dogfight_rules::smooth;
 use glam::vec2;
 use zune_jpeg::JpegDecoder;
 
@@ -34,6 +34,9 @@ pub const CARRIER: usize = 8;
 pub const MISSILE: usize = 9;
 pub const SHARD: usize = 10;
 pub const BOX: usize = 11;
+pub const HOUSE: usize = 12;
+pub const MAST: usize = 13;
+pub const ROTOR: usize = 14;
 
 fn number<const N: usize>(bytes: &mut &[u8]) -> [u8; N] {
     let (head, tail) = bytes.split_at(N);
@@ -133,6 +136,42 @@ pub fn models() -> (Vec<Corner>, Vec<Model>) {
     }
     m.quad(at(-1., 1., 1.), at(1., 1., 1.), at(1., 1., -1.), at(-1., 1., -1.), 12);
     models.push(m.done());
+    // A pitched roof along the longest wall, in the same instance as the house.
+    let first = corners.len();
+    let mut m = Maker { corners: &mut corners, first, scale: 1. };
+    for side in [-1., 1.] {
+        let a = at(-side, 0.72, side);
+        let b = at(side, 0.72, side);
+        let c = at(side, 0.72, -side);
+        let peak = at(side, 1., 0.);
+        m.quad(at(-side, -0.3, side), at(side, -0.3, side), b, a, 11);
+        m.quad(at(side, -0.3, side), at(side, -0.3, -side), c, b, 11);
+        m.triangle([b, c, peak], 11);
+        m.quad(a, b, peak, at(-side, 1., 0.), 13);
+    }
+    models.push(m.done());
+    // A tapered mast and a separate rotor. One rotor instance turns all three blades.
+    let first = corners.len();
+    let mut m = Maker { corners: &mut corners, first, scale: 1. };
+    let rim = |i: i32, y: f32, radius: f32| {
+        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        vec3(cos * radius, y, sin * radius)
+    };
+    for i in 0..8 {
+        m.quad(rim(i, -0.07, 0.024), rim(i, 1., 0.013), rim(i + 1, 1., 0.013), rim(i + 1, -0.07, 0.024), 14);
+    }
+    models.push(m.done());
+    let first = corners.len();
+    let mut m = Maker { corners: &mut corners, first, scale: 1. };
+    for i in 0..3 {
+        let turn = glam::Quat::from_rotation_z(i as f32 * std::f32::consts::TAU / 3.);
+        let at = |x, y| turn * vec3(x, y, 0.);
+        let a = at(-0.035, 0.21);
+        let b = at(0.036, 0.21);
+        m.quad(at(-0.016, 0.), at(0.016, 0.), b, a, 14);
+        m.quad(a, b, at(0.004, 1.), at(-0.012, 1.), 14);
+    }
+    models.push(m.done());
     (corners, models)
 }
 
@@ -209,9 +248,9 @@ pub fn noise(x: f32, y: f32) -> f32 {
 }
 
 /// How likely a tree grows here, from 0 to 1.
-fn woods(x: f32, z: f32, height: f32, up: f32) -> f32 {
-    let at = vec2(x - FIELD.x, z - FIELD.z);
-    let (sin, cos) = FIELD_TURN.sin_cos();
+fn woods(layout: &Layout, x: f32, z: f32, height: f32, up: f32) -> f32 {
+    let at = vec2(x - layout.field.x, z - layout.field.z);
+    let (sin, cos) = layout.field_turn.sin_cos();
     let q = vec2((at.x * cos - at.y * sin).abs() - 340., (at.x * sin + at.y * cos).abs() - 1560.);
     if q.max_element() < 0. {
         return 0.;
@@ -224,11 +263,52 @@ fn woods(x: f32, z: f32, height: f32, up: f32) -> f32 {
     low * smooth(0.80, 0.90, up) * smooth(0.40, 0.58, patches)
 }
 
-/// Normals, the height around the shore and trees.
+/// The land-cover grid and sparse overlays built by tools/valley.py.
+struct Survey {
+    cover: &'static [u8],
+    roads: &'static [u8],
+    fields: &'static [u8],
+}
+
+impl Survey {
+    fn of(map: Map) -> Option<Self> {
+        match map {
+            Map::Island => None,
+            Map::Aavasaksa => Some(Self {
+                cover: include_bytes!("../../../assets/aavasaksa/cover.bin"),
+                roads: include_bytes!("../../../assets/aavasaksa/roads.bin"),
+                fields: &[],
+            }),
+            Map::Toholampi => Some(Self {
+                cover: include_bytes!("../../../assets/toholampi/cover.bin"),
+                roads: include_bytes!("../../../assets/toholampi/roads.bin"),
+                fields: include_bytes!("../../../assets/toholampi/fields.bin"),
+            }),
+        }
+    }
+
+    fn overlay(&self, rgba: &mut [u8]) {
+        // Roads take precedence over fields. Leave water under the bridges.
+        for (records, road) in [(self.fields, false), (self.roads, true)] {
+            let mut cell = 0;
+            for &record in records.as_chunks::<4>().0 {
+                cell += (u32::from_le_bytes(record) & 0x00ff_ffff) as usize;
+                if rgba[cell * 4 + 2] != 0 {
+                    rgba[cell * 4 + 2] = if road { 128 + record[3] / 2 } else { record[3] };
+                    rgba[cell * 4 + 3] = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Normals, shore height or land use, and trees.
 pub fn relief(land: &Land) -> Picture {
     let n = land.points;
-    let cell = SIZE / n as f32;
+    let layout = land.map.layout();
+    let cell = layout.size / n as f32;
     let h = &land.heights;
+    let survey = Survey::of(land.map);
     let towns = crate::scenery::towns(land);
     let mut rgba = Vec::with_capacity(n * n * 4);
     for j in 0..n {
@@ -239,17 +319,31 @@ pub fn relief(land: &Land) -> Picture {
             let dz = (h[above + i] - h[below + i]) / (2. * cell);
             let up = 1. / (dx * dx + dz * dz + 1.).sqrt();
             let here = h[j * n + i];
+            let byte = |v: f32| (v.clamp(0., 1.) * 255. + 0.5) as u8;
+            let normal = [byte(dx * up * 0.5 + 0.5), byte(dz * up * 0.5 + 0.5)];
+            if let Some(survey) = &survey {
+                // In the valley blue encodes water and crops below 128 and roads above it.
+                let k = j * n + i;
+                let cover = survey.cover;
+                let kind = (cover[k / 4] >> (2 * (k % 4))) & 3;
+                let blue = [128, 128, 0, 98][usize::from(kind)];
+                let trees = if kind == 1 && here > 0. { 207 } else { 0 };
+                rgba.extend([normal[0], normal[1], blue, trees]);
+                continue;
+            }
             let trees = if here > 7. && up > 0.8 {
-                let (x, z) = (i as f32 * cell - SIZE / 2., j as f32 * cell - SIZE / 2.);
+                let (x, z) = (i as f32 * cell - layout.size / 2., j as f32 * cell - layout.size / 2.);
                 // Nobody lives between the trees.
                 let away = towns.iter().map(|t| vec2(t.x - x, t.z - z).length()).fold(f32::MAX, f32::min);
-                woods(x, z, here, up) * smooth(200., 290., away)
+                woods(layout, x, z, here, up) * smooth(200., 290., away)
             } else {
                 0.
             };
-            let byte = |v: f32| (v.clamp(0., 1.) * 255. + 0.5) as u8;
-            rgba.extend([byte(dx * up * 0.5 + 0.5), byte(dz * up * 0.5 + 0.5), byte(here / 64. + 0.5), byte(trees)]);
+            rgba.extend([normal[0], normal[1], byte(here / 64. + 0.5), byte(trees)]);
         }
+    }
+    if let Some(survey) = survey {
+        survey.overlay(&mut rgba);
     }
     Picture::new(n as u32, rgba)
 }
@@ -262,7 +356,7 @@ mod tests {
     #[test]
     fn models_are_whole_and_as_long_as_the_rules_say() {
         let (corners, models) = models();
-        assert_eq!(models.len(), BOX + 1);
+        assert_eq!(models.len(), ROTOR + 1);
         let end = models.last().unwrap();
         assert_eq!(corners.len() as u32, end.first + end.count);
         for (plane, model) in PLANES.iter().zip(&models) {

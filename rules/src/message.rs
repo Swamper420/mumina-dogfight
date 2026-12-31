@@ -75,6 +75,7 @@ impl Sky {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub mode: Mode,
+    pub map: crate::land::Map,
     /// Fill up with bots to this many planes.
     pub planes: u8,
     /// From 0 to 2.
@@ -85,7 +86,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { mode: Mode::Teams, planes: 10, skill: 1, minutes: 8, sky: Sky::Varied }
+        Self { mode: Mode::Teams, map: crate::land::Map::default(), planes: 10, skill: 1, minutes: 8, sky: Sky::Varied }
     }
 }
 

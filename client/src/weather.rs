@@ -2,7 +2,7 @@
 //! towers that show the way when it is dark.
 
 use dogfight_rules::land::Land;
-use dogfight_rules::{BASE_TURNS, BASES, FIELD, FIELD_TURN, Random, smooth};
+use dogfight_rules::{Random, smooth};
 use glam::{Quat, Vec3, Vec4, vec3};
 
 use crate::effects::{GLOW, LINE};
@@ -161,13 +161,14 @@ pub fn beacons(land: &Land, eye: Vec3, dark: f32, seconds: f32, dots: &mut Vec<D
         return;
     }
     let (white, green, red) = (vec3(3.2, 2.6, 1.8) * dark, vec3(0.4, 4.2, 1.6) * dark, vec3(6., 0.35, 0.2) * dark);
-    if eye.distance(FIELD) < REACH + 1500. {
-        let field = Quat::from_rotation_y(FIELD_TURN);
+    let layout = land.map.layout();
+    if eye.distance(layout.field) < REACH + 1500. {
+        let field = Quat::from_rotation_y(layout.field_turn);
         let on = |across: f32, along: f32| {
-            let at = FIELD + field * vec3(across, 0., along);
+            let at = layout.field + field * vec3(across, 0., along);
             at.with_y(land.surface(at) + 0.9)
         };
-        let along = (field.inverse() * (eye - FIELD)).z;
+        let along = (field.inverse() * (eye - layout.field)).z;
         for side in [-1., 1.] {
             for k in -21..=21 {
                 lamp(dots, eye, on(side * 31.5, k as f32 * 60.), white, 0.8, REACH);
@@ -184,14 +185,24 @@ pub fn beacons(land: &Land, eye: Vec3, dark: f32, seconds: f32, dots: &mut Vec<D
                 lamp(dots, eye, on(0., side * (1360. + k as f32 * 45.)), vec3(3.5, 4., 5.) * lit * dark, 1.3, REACH);
             }
         }
-        let tower = FIELD + field * vec3(150., 39., -560.);
+        let tower = layout.field + field * vec3(150., 39., -560.);
         lamp(dots, eye, tower, red * blink(seconds, 0.), 1.6, REACH);
     }
-    for (i, (base, turn)) in BASES.iter().zip(BASE_TURNS).enumerate() {
+    for (i, (base, turn)) in layout.bases.iter().zip(layout.turns).enumerate() {
         if base.distance(eye) > REACH {
             continue;
         }
         let ship = Quat::from_rotation_y(turn);
+        if !layout.carriers {
+            for side in [-1., 1.] {
+                for k in -7..=7 {
+                    let at = *base + ship * vec3(24. * side, 1., k as f32 * 50.);
+                    lamp(dots, eye, at, white, 0.8, REACH);
+                }
+            }
+            lamp(dots, eye, *base + ship * vec3(112., 32., -195.), red * blink(seconds, 0.), 1.6, REACH);
+            continue;
+        }
         for (x, y, z) in DECK {
             for side in [-1., 1.] {
                 lamp(dots, eye, *base + ship * vec3(x * side, y, z), vec3(1.2, 2.6, 4.4) * dark, 0.45, REACH);
@@ -253,7 +264,7 @@ mod tests {
 
     #[test]
     fn lightning_reaches_the_ground_and_goes_out() {
-        let land = Land::unpack(include_bytes!("../../assets/land.bin"));
+        let land = dogfight_rules::land::Map::Island.detailed();
         let mut weather = Weather::new();
         let view = View { eye: Vec3::Y * 500., forward: Vec3::X, up: Vec3::Y, fov: 1., wide: 1.8 };
         weather.strike(&view, &land);

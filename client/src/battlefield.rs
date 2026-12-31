@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use dogfight_rules::flight::STALL;
 use dogfight_rules::land::Land;
 use dogfight_rules::message::{Mode, Stage, Winner, doing};
-use dogfight_rules::{BASES, EDGE, Random, gun, lead, smooth};
+use dogfight_rules::{EDGE, Random, gun, lead, smooth};
 use glam::{Vec3, vec3};
 
 use crate::desk::Near;
@@ -149,7 +149,7 @@ impl Game {
             // Where it really is, not where the server saw it.
             let (at, velocity) =
                 if p.slot == self.me { (self.flight.at, self.flight.velocity) } else { (p.at, p.velocity) };
-            let base = BASES[usize::from(team == 0)];
+            let base = self.gfx.land.map.layout().bases[usize::from(team == 0)];
             let far = at.distance(base);
             if far > FLAK || at.distance(eye) > 7000. || self.battle.dice.roll() > 0.75 {
                 continue;

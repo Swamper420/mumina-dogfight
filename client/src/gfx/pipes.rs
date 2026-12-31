@@ -1,6 +1,6 @@
 //! Pipelines, buffers and textures that stay for the whole game.
 
-use dogfight_rules::land::Land;
+use dogfight_rules::land::{Land, Map};
 use dogfight_rules::message::Sky;
 use glam::Vec3;
 use mumina_arcade_sdk::gpu::Canvas;
@@ -38,6 +38,8 @@ pub struct Pipes {
     pub ink: wgpu::Buffer,
     pub shadow_view: wgpu::TextureView,
     pub wide_shadow_view: wgpu::TextureView,
+    heights: wgpu::Texture,
+    relief: wgpu::Texture,
     daylight: wgpu::Texture,
     pub scene_group: wgpu::BindGroup,
     pub shade_group: wgpu::BindGroup,
@@ -84,11 +86,6 @@ struct Flat<'a> {
     pixel: u32,
     /// For each layer all levels. Slices of a volume count as one layer.
     layers: Vec<Vec<&'a [u8]>>,
-    view: wgpu::TextureViewDimension,
-}
-
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, flat: &Flat<'_>) -> wgpu::TextureView {
-    view_of(&texture(device, queue, flat), flat.view)
 }
 
 fn view_of(texture: &wgpu::Texture, dimension: wgpu::TextureViewDimension) -> wgpu::TextureView {
@@ -132,13 +129,7 @@ fn texture(device: &wgpu::Device, queue: &wgpu::Queue, flat: &Flat<'_>) -> wgpu:
     texture
 }
 
-fn pictures(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    all: &[Picture],
-    format: wgpu::TextureFormat,
-    view: wgpu::TextureViewDimension,
-) -> wgpu::TextureView {
+fn pictures(device: &wgpu::Device, queue: &wgpu::Queue, all: &[Picture], format: wgpu::TextureFormat) -> wgpu::Texture {
     let side = all[0].side;
     let flat = Flat {
         size: [side, side, all.len() as u32],
@@ -146,9 +137,8 @@ fn pictures(
         format,
         pixel: 4,
         layers: all.iter().map(|p| p.levels.iter().map(Vec::as_slice).collect()).collect(),
-        view,
     };
-    upload(device, queue, &flat)
+    texture(device, queue, &flat)
 }
 
 fn texture_type(
@@ -263,6 +253,8 @@ struct Grounds {
     group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     wide_shadow_view: wgpu::TextureView,
+    heights: wgpu::Texture,
+    relief: wgpu::Texture,
     daylight: wgpu::Texture,
 }
 
@@ -299,29 +291,30 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
         format,
         pixel,
         layers: vec![vec![bytes]],
-        view: View::D2,
     };
     let n = land.points as u32;
-    let heights = upload(device, queue, &flat(n, Format::R32Float, 4, bytemuck::cast_slice(&land.heights)));
-    let relief = pictures(device, queue, &[assets::relief(land)], Format::Rgba8Unorm, View::D2);
+    let heights = texture(device, queue, &flat(n, Format::R32Float, 4, bytemuck::cast_slice(&land.heights)));
+    let relief = pictures(device, queue, &[assets::relief(land)], Format::Rgba8Unorm);
     let daylight = texture(device, queue, &flat(n / 2, Format::Rg8Unorm, 2, &light_of(None)));
     let light = view_of(&daylight, View::D2);
-    let puffs = upload(
-        device,
-        queue,
-        &Flat {
-            size: [96; 3],
-            dimension: wgpu::TextureDimension::D3,
-            format: Format::R8Unorm,
-            pixel: 1,
-            layers: vec![vec![include_bytes!("../../../assets/clouds.bin")]],
-            view: View::D3,
-        },
+    let puffs = view_of(
+        &texture(
+            device,
+            queue,
+            &Flat {
+                size: [96; 3],
+                dimension: wgpu::TextureDimension::D3,
+                format: Format::R8Unorm,
+                pixel: 1,
+                layers: vec![vec![include_bytes!("../../../assets/clouds.bin")]],
+            },
+        ),
+        View::D3,
     );
     let (colors, bumps) = assets::ground();
-    let colors = pictures(device, queue, &colors, Format::Rgba8UnormSrgb, View::D2Array);
-    let bumps = pictures(device, queue, &bumps, Format::Rgba8Unorm, View::D2Array);
-    let plates = pictures(device, queue, &super::plating::plates(), Format::Rgba8Unorm, View::D2Array);
+    let colors = pictures(device, queue, &colors, Format::Rgba8UnormSrgb);
+    let bumps = pictures(device, queue, &bumps, Format::Rgba8Unorm);
+    let plates = pictures(device, queue, &super::plating::plates(), Format::Rgba8Unorm);
     let shadow_map = |side| {
         let shadow = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -367,19 +360,19 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             scene.as_entire_binding(),
             wgpu::BindingResource::Sampler(&tiles),
             wgpu::BindingResource::Sampler(&once),
-            view(&heights),
-            view(&relief),
+            view(&view_of(&heights, View::D2)),
+            view(&view_of(&relief, View::D2)),
             view(&light),
             view(&puffs),
-            view(&colors),
-            view(&bumps),
+            view(&view_of(&colors, View::D2Array)),
+            view(&view_of(&bumps, View::D2Array)),
             view(&shadow_view),
             wgpu::BindingResource::Sampler(&compares),
-            view(&plates),
+            view(&view_of(&plates, View::D2Array)),
             view(&wide_shadow_view),
         ],
     );
-    Grounds { layout, group, shadow_view, wide_shadow_view, daylight }
+    Grounds { layout, group, shadow_view, wide_shadow_view, heights, relief, daylight }
 }
 
 const UNIFORM: wgpu::BindingType = wgpu::BindingType::Buffer {
@@ -608,17 +601,19 @@ impl Pipes {
         // ---- The page for text ----
         let page = buffer(device, 16, Usage::UNIFORM);
         let font = text::Fonts::read();
-        let letters = upload(
-            device,
-            queue,
-            &Flat {
-                size: [font.width, font.height, 1],
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                pixel: 1,
-                layers: vec![vec![font.atlas]],
-                view: flat,
-            },
+        let letters = view_of(
+            &texture(
+                device,
+                queue,
+                &Flat {
+                    size: [font.width, font.height, 1],
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    pixel: 1,
+                    layers: vec![vec![font.atlas]],
+                },
+            ),
+            flat,
         );
         let once = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -652,6 +647,8 @@ impl Pipes {
             page_group,
             shadow_view: grounds.shadow_view,
             wide_shadow_view: grounds.wide_shadow_view,
+            heights: grounds.heights,
+            relief: grounds.relief,
             daylight: grounds.daylight,
             scene_group: grounds.group,
             depth_layout,
@@ -683,10 +680,31 @@ impl Pipes {
 }
 
 impl Pipes {
+    pub fn replace_land(&self, queue: &wgpu::Queue, land: &Land) {
+        let write = |texture: &wgpu::Texture, mip_level: u32, bytes: &[u8]| {
+            let side = texture.width() >> mip_level;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { mip_level, ..texture.as_image_copy() },
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+        };
+        write(&self.heights, 0, bytemuck::cast_slice(&land.heights));
+        for (level, bytes) in (0..).zip(assets::relief(land).levels) {
+            write(&self.relief, level, &bytes);
+        }
+    }
+
     /// The sun moved, and with it the shadows of the mountains.
     pub fn shine(&self, queue: &wgpu::Queue, land: &Land, sky: Sky, sun: Vec3) {
         let side = self.daylight.width();
-        let light = light_of((sky != Sky::Day).then(|| air::shadows(land, sun, side as usize)));
+        let shadows = || air::shadows(land, sun, side as usize);
+        let light = match land.map {
+            Map::Island => light_of((sky != Sky::Day).then(shadows)),
+            // The low fells leave nearly the whole sky open.
+            Map::Aavasaksa | Map::Toholampi => shadows().into_iter().flat_map(|sun| [sun, 248]).collect(),
+        };
         queue.write_texture(
             self.daylight.as_image_copy(),
             &light,

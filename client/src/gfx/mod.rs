@@ -11,7 +11,7 @@ pub mod text;
 pub mod ui;
 
 use bytemuck::{Pod, Zeroable};
-use dogfight_rules::land::Land;
+use dogfight_rules::land::{Land, Map};
 use dogfight_rules::message::Sky;
 use dogfight_rules::smooth;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
@@ -83,6 +83,8 @@ struct Scene {
     air: Air,
     wide: Mat4,
     scorch: [Vec4; 8],
+    field: Vec4,
+    bases: [Vec4; 2],
 }
 
 /// One copy of a model.
@@ -252,7 +254,7 @@ pub struct Gfx {
 impl Gfx {
     pub fn new(start: &ClientStart, quality: Quality) -> Self {
         let (device, queue) = gpu::open(start).expect("`gpu = true` in game.toml asks for one");
-        let land = Land::unpack(include_bytes!("../../../assets/land.bin"));
+        let land = Map::default().detailed();
         let canvas = Canvas::new(&device, start.screen);
         let (pipes, models) = Pipes::new(&device, &queue, &land);
         let targets = Targets::new(&device, &pipes, &canvas, quality.scale(start.screen.touch));
@@ -284,6 +286,16 @@ impl Gfx {
             self.quality = quality;
             self.resize(self.screen);
         }
+    }
+
+    /// Only the terrain textures change. Reuse the pipelines, render targets and models.
+    pub fn set_map(&mut self, map: Map, sky: Sky) {
+        self.land = map.detailed();
+        self.pieces = Pieces::new(&self.land);
+        self.sky = sky;
+        self.air = Air::of(sky);
+        self.pipes.replace_land(&self.queue, &self.land);
+        self.pipes.shine(&self.queue, &self.land, sky, self.air.sun.truncate());
     }
 
     /// Another time of day, or other weather.
@@ -350,7 +362,17 @@ impl Gfx {
         let quality = self.quality;
         let steps = quality.pick([18., 26., 36., 64.]);
         let trees = quality.pick([500., 900., 1500., 2100.]) * if touch { 0.6 } else { 1. };
+        let layout = self.land.map.layout();
         Scene {
+            field: Vec4::new(layout.field.x, layout.field.z, layout.field_turn, layout.size),
+            bases: [0, 1].map(|i| {
+                Vec4::new(
+                    layout.bases[i].x,
+                    layout.bases[i].z,
+                    layout.turns[i],
+                    f32::from(u8::from(if i == 0 { self.land.map != Map::Island } else { layout.carriers })),
+                )
+            }),
             view: matrix,
             back: matrix.inverse(),
             shade,

@@ -33,3 +33,9 @@ Made with the speech synthesis [Piper](https://github.com/OHF-Voice/piper1-gpl).
 
 - Rajdhani by the Indian Type Foundry, [licence](licences/Rajdhani-OFL.txt)
 - B612 Mono by the B612 Project Authors, [licence](licences/B612-OFL.txt)
+
+## Ylitornio-Aavasaksa and Toholampi
+
+- Elevation is [Copernicus DEM GLO-30](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM), tiles N66 E023, N63 E023 and N63 E024. The terrain is resampled, shifted to the river level and graded for the runways. Produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+- Forests, fields and water are adapted from Zanaga et al., [ESA WorldCover 10 m 2021 v200](https://doi.org/10.5281/zenodo.7254221), tiles N66E021, N63E021 and N63E024, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium.
+- Roads, rail, bridges, building footprints, field boundaries, turbine sites and the course of the Lestijoki are based on © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), via Overpass, 31 December 2026. The derived OpenStreetMap data in [assets/aavasaksa](assets/aavasaksa) and [assets/toholampi](assets/toholampi) are available under the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The queries and conversions are in [tools/aavasaksa.py](tools/aavasaksa.py), [tools/toholampi.py](tools/toholampi.py) and [tools/valley.py](tools/valley.py). Tracks and roads share a raster layer. Buildings use simplified footprints and estimated heights where needed. Narrow river sections are widened and field colours are illustrative.

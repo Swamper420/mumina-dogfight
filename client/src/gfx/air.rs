@@ -90,7 +90,7 @@ impl Air {
 /// over the land, away from the sun: what was high enough before still shades what comes now.
 pub fn shadows(land: &land::Land, sun: Vec3, side: usize) -> Vec<u8> {
     let step = land.points / side;
-    let cell = land::SIZE / side as f32;
+    let cell = land.map.layout().size / side as f32;
     let ground = |i: usize, j: usize| land.heights[j * step * land.points + i * step].max(0.);
     // The walk goes along x or z, whichever the sun is closer to.
     let turned = sun.z.abs() > sun.x.abs();
@@ -123,13 +123,11 @@ pub fn shadows(land: &land::Land, sun: Vec3, side: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use dogfight_rules::land::Land;
-
     use super::*;
 
     #[test]
     fn shadows_are_like_those_that_were_made_with_care() {
-        let land = Land::unpack(include_bytes!("../../../assets/land.bin"));
+        let land = dogfight_rules::land::Map::Island.detailed();
         let light = include_bytes!("../../../assets/light.bin");
         let quick = shadows(&land, SUN, 1024);
         let off: f64 = quick.iter().zip(light).map(|(a, b)| f64::from(a.abs_diff(*b))).sum();

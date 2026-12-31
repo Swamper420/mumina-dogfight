@@ -250,7 +250,7 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
             // Houses with windows.
             let wall = select(p.xy, p.zy, side.x > side.z);
             let pane = fract(wall / vec2f(3.4, 3.3));
-            let window = step(0.22, pane.x) * step(pane.x, 0.78) * step(0.3, pane.y) * step(pane.y, 0.8) * step(side.y, 0.5);
+            let window = step(0., in.state.w) * step(0.22, pane.x) * step(pane.x, 0.78) * step(0.3, pane.y) * step(pane.y, 0.8) * step(side.y, 0.5);
             let soft = 1. - smoothstep(0.5, 1.6, length(fwidth(wall)));
             color = mix(in.paint.rgb, vec3f(0.05, 0.06, 0.08), window * mix(0.45, 1., soft) * 0.9);
             rough = mix(0.85, 0.07, window * soft);
@@ -263,6 +263,11 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
             glow = vec3f(1.6, 0.95, 0.42) * window * on * mix(0.35, 1., soft) * 0.8;
         }
         case 12: { color = in.paint.rgb * max(1. + plate.tone * 1.5, 0.1); rough = 0.5 + plate.rough * 0.4; metal = smoothstep(0.3, 0.42, plate.tone); }
+        case 13: {
+            // Painted roofs, from dark slate to iron red.
+            color = mix(vec3f(0.048, 0.054, 0.06), vec3f(0.23, 0.043, 0.024), step(0.66, fract(in.state.w)));
+            rough = 0.76;
+        }
         default: { color = in.paint.rgb; rough = 0.9; glow = in.paint.rgb * in.state.x; }
     }
     // Soot and bare metal where it was hit.
@@ -289,8 +294,8 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
     let world = in.near + s.eye.xyz;
     var sun = shadow(in.near, n) * cloud_shadow(world);
     // Ships and houses stand in each other's shadow, and in their own.
-    if in.material >= 5 && in.material <= 11 && in.material != 7 { sun *= wide_shadow(in.near, n); }
-    if world.y < 1200. && max(abs(world.x), abs(world.z)) < LAND * 0.49 {
+    if (in.material >= 5 && in.material <= 11 && in.material != 7) || in.material == 13 { sun *= wide_shadow(in.near, n); }
+    if world.y < 1200. && max(abs(world.x), abs(world.z)) < s.field.w * 0.49 {
         let lit = textureSampleLevel(daylight, once, on_land(world.xz), 0.).r;
         sun *= mix(1., lit, smoothstep(320., 60., world.y - land_height(world.xz)));
     }

@@ -30,21 +30,7 @@ pub mod gun {
     pub const HEAT: f32 = 3.2;
 }
 
-/// One carrier for each team. Their own planes get repaired and rearmed around them.
-pub const BASES: [Vec3; 2] = [vec3(-8600., 0., 2500.), vec3(6500., 0., -1700.)];
-/// Which way the carriers point, as a turn around y.
-pub const BASE_TURNS: [f32; 2] = [0.4, 2.7];
 pub const BASE_REACH: f32 = 1100.;
-/// The airfield helps everybody.
-pub const FIELD: Vec3 = vec3(3300., 16., 5200.);
-pub const FIELD_TURN: f32 = 0.35;
-
-/// Does a plane at `at` get repaired there?
-#[must_use]
-pub fn repairs(at: Vec3, team: Option<u8>) -> bool {
-    let near = |base: Vec3| at.y < 900. && at.with_y(0.).distance(base.with_y(0.)) < BASE_REACH;
-    near(FIELD) || BASES.iter().enumerate().any(|(i, base)| near(*base) && team.is_none_or(|t| usize::from(t) == i))
-}
 
 /// Where something at `at` moving with `velocity` is once a round from `from` gets there.
 #[must_use]

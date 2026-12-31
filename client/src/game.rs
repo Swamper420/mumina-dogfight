@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use dogfight_rules::flight::{Flight, Stick, steer};
+use dogfight_rules::land::Map;
 use dogfight_rules::message::{Ace, Mode, Pilot, Pose, Settings, Slot, Stage, ToClient, ToServer, doing, pack, unpack};
 use dogfight_rules::planes::{Plane, plane};
 use dogfight_rules::{EDGE, gun, lead, missile, smooth};
@@ -318,7 +319,29 @@ impl Game {
         match message {
             ToClient::Welcome { you, .. } => self.me = you,
             ToClient::Roster { pilots, settings, host, stage, sky } => {
-                self.gfx.set_sky(sky);
+                if self.gfx.land.map != settings.map {
+                    self.gfx.set_map(settings.map, sky);
+                    self.still = scenery::stand(&self.gfx.land, &self.gfx.models);
+                    self.battle = Battle::new(&self.gfx.land);
+                    self.sync = Sync::default();
+                    self.planes.clear();
+                    self.replay.forget();
+                    self.ride = None;
+                    self.weather = Weather::new();
+                    self.effects = Effects::new();
+                    self.missile_ids.clear();
+                    self.hits.clear();
+                    self.target = None;
+                    self.lock = 0.;
+                    self.news = News::default();
+                    if self.doing != Doing::Menu {
+                        // The old position may now be inside a hill. Wait for a fresh spawn.
+                        self.doing = Doing::Menu;
+                        self.fly();
+                    }
+                } else {
+                    self.gfx.set_sky(sky);
+                }
                 self.pilots = pilots;
                 self.settings = settings;
                 self.host = host;
@@ -460,7 +483,7 @@ impl Game {
         self.others_shoot(seconds);
         self.move_bullets();
         self.effects.step(&self.gfx.land, WIND, seconds);
-        self.effects.catapults(self.camera.view.eye, seconds);
+        self.effects.catapults(self.gfx.land.map.layout(), self.camera.view.eye, seconds);
         self.move_camera(seconds);
         self.news.step(seconds);
         self.happen(seconds);
@@ -505,17 +528,34 @@ impl Game {
             self.bare = !self.bare;
         }
         #[cfg(feature = "demo")]
-        for (i, (at, way)) in [
-            (vec3(6300., 90., -1100.), vec3(0.25, -0.12, -1.)),
-            (vec3(3920., 150., 6900.), vec3(-0.343, -0.07, -0.94)),
-            (vec3(-3000., 330., -5200.), vec3(0.5, -0.1, 1.)),
-            (vec3(-4300., 2050., 4000.), vec3(0.7, 0., -0.7)),
-            (self.gfx.town.0 + self.gfx.town.1 * 1100. + Vec3::Y * 330., -self.gfx.town.1 - Vec3::Y * 0.24),
-            (vec3(6300., 13., 500.), vec3(0.25, 0., -1.)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let views = match self.gfx.land.map {
+            Map::Toholampi => [
+                (vec3(4550., 180., 6650.), vec3(1., -0.12, 0.58)),
+                (vec3(-8000., 235., 2040.), vec3(0.72, -0.09, 0.70)),
+                (vec3(-1350., 610., -2450.), vec3(1., -0.24, 0.56)),
+                (vec3(3650., 780., 4120.), vec3(-0.4, -0.25, -1.)),
+                (vec3(1410., 155., 610.), vec3(0.1, -0.16, -1.)),
+                (vec3(2720., 230., -10300.), vec3(-0.23, -0.07, -1.)),
+            ],
+            Map::Aavasaksa => [
+                (vec3(2080., 175., 7170.), vec3(0., -0.07, 1.)),
+                (vec3(-4080., 200., 4210.), vec3(0.98, -0.09, 0.22)),
+                (vec3(2200., 550., -2900.), vec3(0.25, -0.16, -1.)),
+                (vec3(5850., 960., -8900.), vec3(-0.74, -0.29, 1.)),
+                (vec3(1050., 360., 3200.), vec3(0.36, -0.19, -1.)),
+                (vec3(2780., 80., -3970.), vec3(0., -0.05, -1.)),
+            ],
+            Map::Island => [
+                (vec3(6300., 90., -1100.), vec3(0.25, -0.12, -1.)),
+                (vec3(3920., 150., 6900.), vec3(-0.343, -0.07, -0.94)),
+                (vec3(-3000., 330., -5200.), vec3(0.5, -0.1, 1.)),
+                (vec3(-4300., 2050., 4000.), vec3(0.7, 0., -0.7)),
+                (self.gfx.town.0 + self.gfx.town.1 * 1100. + Vec3::Y * 330., -self.gfx.town.1 - Vec3::Y * 0.24),
+                (vec3(6300., 13., 500.), vec3(0.25, 0., -1.)),
+            ],
+        };
+        #[cfg(feature = "demo")]
+        for (i, (at, way)) in views.into_iter().enumerate() {
             if hit(&[&format!("F{}", i + 1)], None) {
                 self.flight = Flight::new(at, way, 230.);
                 self.camera.jump(&self.flight);
@@ -744,7 +784,7 @@ impl Game {
             self.sounds.play(Cue::Flare, 0.9);
         }
         let team = (self.settings.mode == Mode::Teams).then(|| self.pilot(self.me).map_or(0, |p| p.team));
-        let faster = if dogfight_rules::repairs(self.flight.at, team) { 4. } else { 1. };
+        let faster = if self.gfx.land.map.layout().repairs(self.flight.at, team) { 4. } else { 1. };
         self.missiles = (self.missiles + seconds * faster / missile::RELOAD).min(f32::from(plane.missiles));
         self.flares = (self.flares + seconds * faster / missile::FLARE_RELOAD).min(f32::from(plane.flares));
 
@@ -994,7 +1034,11 @@ impl Game {
     /// Where the plane in the menu flies.
     pub fn show_place(&self) -> (Vec3, Quat) {
         let angle = (self.now / 1000. * 0.016) as f32 + 2.2;
-        let at = vec3(angle.cos() * 7400., 430., angle.sin() * 7400.);
+        let at = match self.gfx.land.map {
+            Map::Island => vec3(angle.cos() * 7400., 430., angle.sin() * 7400.),
+            Map::Toholampi => vec3(630. + angle.cos() * 1650., 385., -940. + angle.sin() * 1650.),
+            Map::Aavasaksa => vec3(3350. + angle.cos() * 2400., 510., -5700. + angle.sin() * 2400.),
+        };
         let way = vec3(-angle.sin(), 0.02, angle.cos());
         let at = at.with_y(at.y.max(self.gfx.land.surface(at) + 220.));
         (at, gfx::towards(way) * Quat::from_rotation_z(-0.14))
@@ -1038,9 +1082,8 @@ impl Game {
     }
 
     fn draw(&mut self, seconds: f32) {
-        let mut things = self.still.clone();
         let eye = self.camera.view.eye;
-        things.retain(|(_, t)| t.at.distance_squared(eye) < 9000. * 9000.);
+        let mut things = scenery::nearby(&self.still, eye, (self.now / 1000.) as f32);
         let (mut dots, mut beams) = (Vec::new(), Vec::new());
         self.puff_clock += seconds;
         let puff = self.puff_clock > 0.035;

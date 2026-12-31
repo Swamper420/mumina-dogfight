@@ -3,7 +3,7 @@
 use std::f32::consts::{PI, TAU};
 
 use dogfight_rules::message::{Mode, Pilot, Stage, Weapon, Winner, doing};
-use dogfight_rules::{BASES, FIELD, missile, smooth};
+use dogfight_rules::{missile, smooth};
 use glam::{Vec2, Vec3, Vec3Swizzles, vec2};
 
 use crate::controls::{PADS, Pad, STICK, pad_at};
@@ -395,12 +395,13 @@ impl Game {
         };
         let teams = self.settings.mode == Mode::Teams;
         let mine = self.pilot(self.me).map_or(0, |p| usize::from(p.team));
-        for (i, base) in BASES.iter().enumerate() {
+        let layout = self.gfx.land.map.layout();
+        for (i, base) in layout.bases.iter().enumerate() {
             let (p, _) = place(*base);
             let color = if teams && i != mine { Color::RED } else { Color::BLUE };
             page.frame(p - 4., vec2(8., 8.), 1.3, color.fade(0.85));
         }
-        page.frame(place(FIELD).0 - 4., vec2(8., 8.), 1.3, Color::DIM);
+        page.frame(place(layout.field).0 - 4., vec2(8., 8.), 1.3, Color::DIM);
         for p in self.planes.iter().filter(|p| p.slot != self.me) {
             let (on, near) = place(p.at);
             let color = if self.foe(p.slot) { Color::RED } else { Color::BLUE };

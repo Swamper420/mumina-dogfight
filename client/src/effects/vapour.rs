@@ -1,7 +1,7 @@
 //! Water that comes out of the air: over the wings, around planes near the speed of sound, over the
 //! sea, on the decks of carriers and in clouds.
 
-use dogfight_rules::{BASE_TURNS, BASES, Random, smooth};
+use dogfight_rules::{Random, smooth};
 use glam::{Quat, Vec3, Vec4, vec3, vec4};
 
 use super::{Effects, RING, SMOKE, Wave};
@@ -121,8 +121,11 @@ impl Effects {
     }
 
     /// Steam from the catapults of the carriers.
-    pub fn catapults(&mut self, eye: Vec3, seconds: f32) {
-        for (base, turn) in BASES.iter().zip(BASE_TURNS) {
+    pub fn catapults(&mut self, layout: &dogfight_rules::land::Layout, eye: Vec3, seconds: f32) {
+        if !layout.carriers {
+            return;
+        }
+        for (base, turn) in layout.bases.iter().zip(layout.turns) {
             if base.distance(eye) > 2600. || self.dice.roll() > seconds * 40. {
                 continue;
             }

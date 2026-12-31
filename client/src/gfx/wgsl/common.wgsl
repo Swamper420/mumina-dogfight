@@ -28,12 +28,14 @@ struct Scene {
     // From near the eye to the wide shadow map.
     wide: mat4x4f,
     scorch: array<vec4f, 8>, // burnt ground: near x and z, radius, and how much still glows
+    field: vec4f, // runway x, z, angle and width of the map in metres
+    bases: array<vec4f, 2>, // x, z, angle. The w flags mean inland map and carrier bases, respectively.
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 @group(0) @binding(1) var tiles: sampler;
 @group(0) @binding(2) var once: sampler;
 @group(0) @binding(3) var heights: texture_2d<f32>;
-@group(0) @binding(4) var relief: texture_2d<f32>;    // normal x and z, height around the shore, trees
+@group(0) @binding(4) var relief: texture_2d<f32>;    // normal x and z, shore height or land use, trees
 @group(0) @binding(5) var daylight: texture_2d<f32>;  // sun and open sky
 @group(0) @binding(6) var puffs: texture_3d<f32>;
 @group(0) @binding(7) var ground: texture_2d_array<f32>;
@@ -48,7 +50,8 @@ struct Scene {
 const DAYLIGHT = vec3f(4.3, 3.35, 2.35);
 // Colour of lightning.
 const BOLT = vec3f(0.62, 0.70, 1.05);
-const LAND = 24576.;
+fn valley() -> bool { return s.bases[0].w > 0.5; }
+fn carriers() -> bool { return s.bases[1].w > 0.5; }
 const PI = 3.14159265;
 
 fn sky(d: vec3f) -> vec3f {
@@ -83,7 +86,13 @@ fn air(d: vec3f, far: f32) -> f32 {
 
 fn haze(color: vec3f, d: vec3f, far: f32) -> vec3f {
     let away = sky(normalize(vec3f(d.x, max(d.y, 0.03), d.z)));
-    return mix(color, away, air(d, far));
+    var mist = air(d, far);
+    // Fade the distant valley to the horizon before the surveyed area ends.
+    if valley() {
+        let p = abs(s.eye.xz + d.xz * far);
+        mist = max(mist, smoothstep(13800., s.field.w * 0.5 - 32., max(p.x, p.y)));
+    }
+    return mix(color, away, mist);
 }
 
 fn puff(p: vec3f) -> f32 {
@@ -125,11 +134,11 @@ fn cloud_shadow(p: vec3f) -> f32 {
 }
 
 fn on_land(p: vec2f) -> vec2f {
-    return p / LAND + 0.5 + 0.5 / 2048.;
+    return p / s.field.w + 0.5 + 0.5 / 2048.;
 }
 
 fn land_height(p: vec2f) -> f32 {
-    let q = clamp((p / LAND + 0.5) * 2048., vec2f(0.), vec2f(2046.99));
+    let q = clamp((p / s.field.w + 0.5) * 2048., vec2f(0.), vec2f(2046.99));
     let i = vec2i(q);
     let f = fract(q);
     let a = textureLoad(heights, i, 0).r;

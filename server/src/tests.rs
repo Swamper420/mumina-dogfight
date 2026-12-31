@@ -49,7 +49,15 @@ fn duel() -> Dogfight {
 
 #[test]
 fn bots_fight_a_whole_round_without_flying_into_the_ground() {
+    for map in dogfight_rules::land::Map::ALL {
+        bot_round(map);
+    }
+}
+
+fn bot_round(map: dogfight_rules::land::Map) {
     let mut game = Dogfight::start(None);
+    game.settings.map = map;
+    game.land = map.coarse();
     game.settings.planes = 12;
     game.event(ServerEvent::Join(player(1)));
     assert_eq!(game.seats.len(), 12);
@@ -195,4 +203,37 @@ fn bots_in_numbers() {
             high / n
         );
     }
+}
+
+#[test]
+fn only_the_host_can_move_the_battle_and_late_joiners_get_the_map() {
+    use dogfight_rules::land::Map;
+
+    let mut game = duel();
+    let valley = Settings { map: Map::Aavasaksa, ..game.settings };
+    say(&mut game, 2, &ToServer::Set(valley));
+    assert_eq!(game.land.map, Map::Island);
+    say(&mut game, 1, &ToServer::Missile { at: Some(1) });
+    assert_eq!(game.shots.len(), 1);
+    game.seats[0].kills = 3;
+    say(&mut game, 1, &ToServer::Set(valley));
+    assert_eq!(game.land.map, Map::Aavasaksa);
+    assert!(game.shots.is_empty());
+    assert!(game.seats.iter().all(|s| !s.alive && s.kills == 0));
+    let announced = || heard().iter().any(|m| matches!(m, ToClient::Roster { settings, .. } if *settings == valley));
+    assert!(announced());
+    say(&mut game, 1, &ToServer::Fly { plane: 0 });
+    let seat = &game.seats[0];
+    assert!(seat.alive);
+    let at = seat.flight.at;
+    assert!(at.y >= game.land.surface(at) + 500.);
+    assert!(at.z > 4000.);
+    game.event(ServerEvent::Join(player(3)));
+    assert!(announced());
+    let inland = Settings { map: Map::Toholampi, ..valley };
+    say(&mut game, 1, &ToServer::Set(inland));
+    assert_eq!(game.land.map, Map::Toholampi);
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { settings, .. } if *settings == inland)));
+    say(&mut game, 1, &ToServer::Set(Settings { map: Map::Island, ..valley }));
+    assert_eq!(game.land.map, Map::Island);
 }
