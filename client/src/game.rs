@@ -117,6 +117,9 @@ pub struct Game {
     puff_clock: f32,
     #[cfg(feature = "demo")]
     demo: bool,
+    /// No instruments in the picture.
+    #[cfg(feature = "demo")]
+    bare: bool,
 }
 
 /// Where the arrow keys or a thumb point the plane when it flies by itself. Never so steeply that it
@@ -228,6 +231,8 @@ impl ClientGame for Game {
             puff_clock: 0.,
             #[cfg(feature = "demo")]
             demo: false,
+            #[cfg(feature = "demo")]
+            bare: false,
         };
         game.measure();
         game
@@ -494,6 +499,10 @@ impl Game {
         #[cfg(feature = "demo")]
         if hit(&["F9"], None) {
             self.demo = !self.demo;
+        }
+        #[cfg(feature = "demo")]
+        if hit(&["0"], None) {
+            self.bare = !self.bare;
         }
         #[cfg(feature = "demo")]
         for (i, (at, way)) in [
@@ -1134,6 +1143,8 @@ impl Game {
         page.clear(self.gfx.size(), self.controls.scale);
         match self.doing {
             Doing::Menu => self.menu(&mut page, seconds),
+            #[cfg(feature = "demo")]
+            _ if self.bare => {}
             _ => self.hud(&mut page),
         }
         let speed = self.flight.speed();

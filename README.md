@@ -63,7 +63,7 @@ cargo install --locked --git https://github.com/Swamper420/mumina --rev <commit>
 mumina-arcade try dogfight.mgame --seconds 10 --do 0.5:Enter --picture out.png
 ```
 
-With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead. F10 is nearly as fast as sound, F11 is in the clouds, 1 to 4 change the sky, and 5 shows the last kill again.
+With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead. F10 is nearly as fast as sound, F11 is in the clouds, 1 to 4 change the sky, 5 shows the last kill again, and 0 hides the instruments.
 
 ## What is where
 
