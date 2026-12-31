@@ -16,7 +16,7 @@ The code and the island are made for this game. Everything below comes from othe
 - "Wind whoosh loop" by sketchman3
 - Music: "Gravity Turn" by vitalezzz
 
-The gun, the warnings, the clicks and everything about the pilot and the cockpit are made by the game itself.
+The game synthesizes the sonic boom, gun, warnings, clicks and cockpit sounds. The [Mach 1 preview](docs/sonic-boom.ogg) mixes the boom with the engine and wind.
 
 ## Voices
 

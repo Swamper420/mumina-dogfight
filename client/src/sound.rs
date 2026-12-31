@@ -29,6 +29,31 @@ fn made(seconds: f32, mut f: impl FnMut(f32) -> f32) -> Clip {
     Clip::new((0..n).map(|i| f(i as f32 / RATE)).collect())
 }
 
+/// Two pressure fronts, from the nose and the tail. Each starts with a sharp
+/// crack and leaves a much slower wash of turbulent air, without a pitched note.
+fn sonic_boom() -> Clip {
+    let mut dice = Random(0x5EED_B00F);
+    let (mut air, mut body, mut bass, mut drift) = (0., 0., 0., 0.);
+    made(1.05, |t| {
+        let noise = dice.both();
+        air += (noise - air) * 0.49;
+        body += (air - body) * 0.074;
+        bass += (body - bass) * 0.014;
+        drift += (bass - drift) * 0.0035;
+        let front = |age: f32| {
+            if age < 0. {
+                return 0.;
+            }
+            let pressure = (1. - age * 205.) * (-age * 205.).exp();
+            let crack = (air - body) * (-age * 87.).exp();
+            let slam = (body - bass) * (-age * 22.).exp();
+            let roll = (bass - drift) * (-age * 5.8).exp();
+            (pressure * 1.65 + crack * 1.35 + slam * 2.8 + roll * 5.7) * (age * 5500.).min(1.)
+        };
+        (front(t) + 0.82 * front(t - 0.112)).tanh() * ((1.05 - t) * 10.).min(1.)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
     Boom,
@@ -48,6 +73,7 @@ pub enum Cue {
     Static,
     /// Felt more than heard.
     Deep,
+    Sonic,
 }
 
 impl Cue {
@@ -56,6 +82,7 @@ impl Cue {
         match self {
             Self::Boom | Self::Crack | Self::Far => 0.55,
             Self::Launch => 0.25,
+            Self::Sonic => 0.30,
             _ => 0.,
         }
     }
@@ -110,7 +137,7 @@ pub struct Sounds {
     mixer: Mixer,
     knobs: Rc<Cell<Knobs>>,
     inbox: Rc<RefCell<Vec<Voice>>>,
-    clips: [Clip; 13],
+    clips: [Clip; 14],
     words: [Clip; Say::ALL],
     /// When each was said last, in ms.
     said: [f64; Say::ALL],
@@ -193,6 +220,7 @@ impl Sounds {
                 thud,
                 noise,
                 deep,
+                sonic_boom(),
             ],
             words: [
                 file!("missile"),
@@ -321,6 +349,35 @@ impl Sounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_sonic_cracks_cut_through_the_engine_and_decay() {
+        use mumina_arcade_sdk::sound::Source;
+        let mut sounds = Sounds::new();
+        let mut desk = Desk::new(
+            Rc::clone(&sounds.knobs),
+            Rc::clone(&sounds.inbox),
+            clip(include_bytes!("../../assets/sound/engine.ogg")),
+            clip(include_bytes!("../../assets/sound/wind.ogg")),
+        );
+        sounds.volume(10);
+        sounds.engine(1.6, 0.75, 0.42);
+        sounds.body(0.55, 0., 0., 0.);
+        let mut mix = vec![0_f32; 96_000 * 2];
+        let (before, after) = mix.split_at_mut(48_000);
+        desk.mix(before);
+        sounds.play(Cue::Sonic, 0.96);
+        desk.mix(after);
+        let rms = |samples: &[f32]| (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+        let engine = rms(&before[24000..]);
+        let peak = after.iter().fold(0_f32, |a, b| a.max(b.abs()));
+        let ms = RATE as usize * 2 / 1000;
+        assert!(peak < 1., "clipped at {peak}");
+        for start in [0, 112 * ms] {
+            assert!(rms(&after[start..start + 18 * ms]) > engine * 2.);
+        }
+        assert!(rms(&after[1000 * ms..]) < engine * 1.25);
+    }
 
     #[test]
     fn every_clip_makes_a_sound_and_none_is_broken() {

@@ -133,14 +133,13 @@ impl Game {
             self.effects.slap(p.at.with_y(0.5), p.velocity, smooth(90., 25., p.at.y));
         }
         if p.slot == self.me && self.aboard() {
-            self.sounds.play(Cue::Far, 0.9);
-            self.sounds.play(Cue::Deep, 0.7);
+            self.sounds.play(Cue::Sonic, 0.96);
             self.camera.shake.shock(0.5);
             self.camera.shake.kick(vec3(0., 0.4, 3.2));
             // The plane leaves its own cloud, and the camera flies through it.
             self.battle.wet = self.battle.wet.max(0.22);
         } else {
-            self.sounds.play_at(Cue::Far, 0.8, p.at, &self.camera.view);
+            self.sounds.play_at(Cue::Sonic, 1., p.at, &self.camera.view);
         }
     }
 }

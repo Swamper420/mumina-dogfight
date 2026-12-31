@@ -8,7 +8,7 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 
 - Eight planes with guns, guided missiles and flares
 - Teams or everybody alone, with bots that fill the empty seats
-- Day, sunset, night and storm, with clouds to hide in
+- Day, sunset, night, storm and winter, with clouds to hide in
 - A camera that rides along with your missile
 - The last kill of every round again, in slow motion
 - Three maps, each with two team bases and a shared airfield for repairs
@@ -50,6 +50,12 @@ The game uses a single water level, so the terrain follows the river's fall and 
 
 Follow the Torne north from Ylitornio. At the bridge, Övertorneå is on your left and Aavasaksa rises on your right. The landscape covers about 33 km on each side, including scenery beyond the usual 25 km battle area. The river is at zero on the altimeter. The two carriers on the river and the runway west of it are fictional. The buildings and bridge are simplified scenery.
 
+### Winter
+
+![Snow falling above the frozen Torne and the border bridge at Aavasaksa](docs/winter.webp)
+
+The host can choose **Battle → Sky → Winter** on any map. From **Varied**, press **Left** once. Leave it on **Varied** to cycle through day, sunset, storm, night and winter. Snow falls below the clouds, the rivers freeze around the open water by the carriers, and the runways stay clear.
+
 ## How to play
 
 ![Behind an enemy at 11 g, with the lock on and the orange ring ahead of it](docs/fight.jpg)
@@ -82,9 +88,9 @@ On a phone the left thumb flies, and the right one has the buttons. CHASE at the
 - A missile loses you if you turn hard at the last moment, or use flares.
 - Fly over your team's carrier or landing strip, or the shared airfield, for repairs and faster refills of missiles and flares.
 - Hard turns cost speed. Diving brings it back.
-- The first player chooses teams or everybody alone, the number of planes, how good the bots are, the length of a round, and the sky: day, sunset, night, storm, or another one each round.
+- The first player chooses the map, teams or everybody alone, the number of planes, how good the bots are, the length of a round and the sky.
 - Every round ends with its last kill in slow motion. Esc skips it.
-- The number below the speed lights up once you are faster than sound.
+- When you break the sound barrier, the number below the speed lights up and you hear a [double boom](docs/sonic-boom.ogg).
 - Team bases shoot at enemy planes. That is only for show and never hurts anybody.
 - The menu also has the quality of the graphics, turns the shaking of the camera down or off, and silences the voices.
 
@@ -104,7 +110,7 @@ cargo install --locked --git https://github.com/Swamper420/mumina --rev <commit>
 mumina-arcade try dogfight.mgame --seconds 10 --do 0.5:Enter --picture out.png
 ```
 
-With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead. F10 is nearly as fast as sound, F11 is in the clouds, 1 to 4 change the sky, 5 shows the last kill again, and 0 hides the instruments.
+With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead. F10 is nearly as fast as sound, F11 is in the clouds, 1 to 4 change the sky, 5 shows the last kill again, 6 selects winter, and 0 hides the instruments.
 
 ## What is where
 
