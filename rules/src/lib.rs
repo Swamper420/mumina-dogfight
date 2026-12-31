@@ -3,6 +3,7 @@
 
 pub mod flight;
 pub mod land;
+pub mod maneuver;
 pub mod message;
 pub mod missile;
 pub mod planes;

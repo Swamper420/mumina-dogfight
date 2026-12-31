@@ -2,7 +2,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use dogfight_rules::message::{Mode, Pilot, Stage, Weapon, Winner, doing};
+use dogfight_rules::flight::sound_speed;
+use dogfight_rules::maneuver::Status;
+use dogfight_rules::message::{Mode, Pilot, RADAR_HITS, RADAR_SITE, Stage, Weapon, Winner, doing};
 use dogfight_rules::{missile, smooth};
 use glam::{Vec2, Vec3, Vec3Swizzles, vec2};
 
@@ -11,7 +13,6 @@ use crate::game::{Doing, FUEL, Game};
 use crate::gfx::text::Font::{Mono, Title};
 use crate::gfx::ui::Align::{Left, Middle, Right};
 use crate::gfx::ui::{Color, Page};
-use crate::shake::SOUND;
 
 const RADAR: f32 = 5200.;
 
@@ -27,9 +28,21 @@ impl Game {
             self.film_page(page);
             return;
         }
+        if let Stage::Over { winner, until_ms } = self.stage
+            && self.strike.is_none_or(|s| s.finished())
+        {
+            self.report(page, winner, until_ms);
+            return;
+        }
         let flying = self.doing == Doing::Fly;
         let scores = self.show_scores || matches!(self.stage, Stage::Over { .. });
-        if !scores && self.ride.is_none() {
+        if self.settings.no_hud && !scores && flying {
+            if self.touch {
+                self.pads(page);
+            }
+            return;
+        }
+        if !scores && self.ride.is_none() && !self.settings.no_hud {
             self.names(page);
         }
         if flying && !scores && self.ride.is_some() {
@@ -56,11 +69,27 @@ impl Game {
             page.fill(at + vec2(16., 28.), vec2(168., 6.), Color::WHITE.fade(0.14));
             page.fill(at + vec2(16., 28.), vec2(16.8 * f32::from(self.prefs.volume), 6.), Color::ORANGE);
         }
-        self.feed(page);
-        self.shouts(page);
-        if let Doing::Dead { since, .. } = self.doing {
+        if !scores && !self.settings.no_hud {
+            self.feed(page);
+            self.shouts(page);
+            if let Some((line, until)) = self.news.tower
+                && self.now < until
+                && self.prefs.voices
+            {
+                let w = (page.fonts.width(Title, line) * 16. + 102.).min(page.size.x - 30.);
+                let at = vec2((page.size.x - w) * 0.5, 110.);
+                page.panel(at, vec2(w, 30.), Color::GLASS);
+                page.text(at + vec2(12., 21.), 16., Left, Color::ORANGE, Title, "TOWER");
+                page.text_in(at + vec2(82., 21.), 16., w - 92., Left, Color::WHITE, Title, line);
+            }
+        }
+        if let Doing::Dead { since, .. } = self.doing
+            && !scores
+        {
             let left = 3.5 - (self.now - since) / 1000.;
-            let text = if left > 0. {
+            let text = if self.strike.is_some() {
+                "Spectating    /    Flying next round".into()
+            } else if left > 0. {
                 format!("Back in the air in {:.0}", left.ceil())
             } else if self.touch {
                 "Tap to fly".into()
@@ -100,6 +129,29 @@ impl Game {
 
     /// Boxes around the others, and arrows to those outside.
     fn names(&self, page: &mut Page) {
+        if self.strike.is_some() {
+            let site = self.settings.map.layout().radar();
+            let color = Color::ORANGE;
+            if let Some(at) = self
+                .on_page(page.size, site)
+                .filter(|at| at.cmpge(Vec2::splat(22.)).all() && at.cmplt(page.size - 22.).all())
+            {
+                let dx = Vec2::X * 13.;
+                let dy = Vec2::Y * 13.;
+                for x in [-dx, dx] {
+                    for y in [-dy, dy] {
+                        page.line(at + x, at + y, 2.4, color);
+                    }
+                }
+                let km = site.distance(self.camera.view.eye) / 1000.;
+                let caption = format!("RADAR  {km:.1} km");
+                let label = at + vec2(if at.x < page.size.x - 164. { 32. } else { -152. }, -8.);
+                page.panel(label, vec2(120., 22.), Color::GLASS);
+                page.text(label + vec2(60., 16.), 14., Middle, color, Title, &caption);
+            } else {
+                self.arrow(page, site, color, true);
+            }
+        }
         for p in &self.planes {
             if p.slot == self.me {
                 continue;
@@ -207,10 +259,14 @@ impl Game {
                 page.line(from + way * 12., at - way * 10., 1., color.fade(0.45));
             }
         }
+        let aim = if self.target == Some(RADAR_SITE) {
+            Some(self.settings.map.layout().radar())
+        } else {
+            self.planes.iter().find(|p| Some(p.slot) == self.target).map(|p| p.at)
+        };
         if self.lock > 0.
             && self.missiles >= 1.
-            && let Some(target) = self.planes.iter().find(|p| Some(p.slot) == self.target)
-            && let Some(at) = self.on_page(page.size, target.at)
+            && let Some(at) = aim.and_then(|at| self.on_page(page.size, at))
         {
             let part = (self.lock / missile::LOCK_SECONDS).min(1.);
             let locked = self.locked();
@@ -291,7 +347,7 @@ impl Game {
         let hard = if load > 7.5 { Color::ORANGE } else { color.fade(0.8) };
         page.text(vec2(middle.x - away - 42., middle.y + 34.), 13., Left, hard, Mono, &format!("G {load:.1}"));
         // Lights up beyond the speed of sound.
-        let mach = self.flight.speed() / SOUND;
+        let mach = self.flight.speed() / sound_speed(height);
         let at = vec2(middle.x - away - 42., middle.y + 40.);
         let text = format!("MACH {mach:.2}");
         let through = self.ahead.get(&self.me).is_some_and(|ahead| *ahead);
@@ -302,13 +358,20 @@ impl Game {
             let close = if mach > 0.93 { Color::ORANGE } else { color.fade(0.8) };
             page.text(at + vec2(0., 13.5), 13., Left, close, Mono, &text);
         }
+        // The fastest instantaneous level turn is at corner speed.
+        let corner = self.plane().corner_speed(height) * 3.6;
+        let near = (kmh / corner - 1.).abs() < 0.06;
+        let tint = if near { Color::ORANGE } else { color.fade(0.8) };
+        page.text(at + vec2(0., 33.), 13., Left, tint, Mono, &format!("CORNER {corner:.0}"));
+        let rate = self.flight.rates.truncate().length().to_degrees();
+        page.text(at + vec2(0., 52.), 13., Left, color, Mono, &format!("{rate:.1} DEG/S"));
         let ground = self.flight.at.y - self.gfx.land.surface(self.flight.at);
         if ground < 600. {
             let low = if ground < 120. { Color::ORANGE } else { color.fade(0.8) };
             page.text(vec2(middle.x + away + 42., middle.y + 34.), 13., Right, low, Mono, &format!("R {ground:.0}"));
         }
-        // Compass.
-        let forward = self.flight.forward();
+        // Keep the compass on the ground track during a Cobra.
+        let forward = self.flight.velocity;
         let heading = forward.x.atan2(-forward.z).to_degrees().rem_euclid(360.);
         let y = 74.;
         for k in -4..=4 {
@@ -375,6 +438,21 @@ impl Game {
         };
         rack(page, bottom - 52., self.missiles, plane.missiles, "MISSILE", vec2(15., 13.));
         rack(page, bottom - 74., self.flares, plane.flares, "FLARE", vec2(15., 13.));
+        let key = if self.touch { "" } else { "J   " };
+        let (state, color) = match self.maneuver_status() {
+            Status::Ready => ("READY".to_string(), Color::HUD),
+            Status::Active if self.flight.alpha() > 0.01 => {
+                (format!("AOA {:.0} DEG", self.flight.alpha().to_degrees()), Color::ORANGE)
+            }
+            Status::Active => ("ACTIVE".to_string(), Color::ORANGE),
+            Status::Cooling(left) => (format!("{:.0} S", left.ceil()), Color::DIM),
+            Status::Blocked(why) => (why.to_string(), Color::DIM),
+        };
+        let label = format!("{key}{}", plane.maneuver.name());
+        let at = vec2(left, bottom - 119.);
+        page.panel(at - vec2(6., 0.), vec2(wide + 12., 23.), Color::GLASS);
+        page.text(at + vec2(0., 16.), 14., Left, Color::WHITE, Title, &label);
+        page.text(at + vec2(wide, 16.), 14., Right, color, Title, &state);
         if !self.touch && self.own_missile().is_some() {
             page.text(vec2(left, bottom - 86.), 13., Left, Color::ORANGE, Title, "HOLD Z  to see it hit");
         }
@@ -386,14 +464,14 @@ impl Game {
         page.disc(at, radius, Color::GLASS);
         page.circle(at, radius, 1.4, Color::HUD.fade(0.55));
         page.circle(at, radius / 2., 1., Color::HUD.fade(0.22));
-        let forward = self.flight.forward().xz().normalize_or(Vec2::NEG_Y);
+        let forward = self.flight.velocity.xz().normalize_or(Vec2::NEG_Y);
         let right = vec2(-forward.y, forward.x);
         let place = |world: Vec3| {
             let apart = (world - self.flight.at).xz();
             let on = vec2(apart.dot(right), -apart.dot(forward)) / RADAR;
             (at + on.clamp_length_max(0.97) * radius, on.length() < 1.)
         };
-        let teams = self.settings.mode == Mode::Teams;
+        let teams = self.settings.mode != Mode::Alone;
         let mine = self.pilot(self.me).map_or(0, |p| usize::from(p.team));
         let layout = self.gfx.land.map.layout();
         for (i, base) in layout.bases.iter().enumerate() {
@@ -401,7 +479,13 @@ impl Game {
             let color = if teams && i != mine { Color::RED } else { Color::BLUE };
             page.frame(p - 4., vec2(8., 8.), 1.3, color.fade(0.85));
         }
-        page.frame(place(layout.field).0 - 4., vec2(8., 8.), 1.3, Color::DIM);
+        if self.strike.is_some() {
+            let p = place(layout.radar()).0;
+            page.circle(p, 6., 2., Color::ORANGE);
+            page.disc(p, 2.5, Color::ORANGE);
+        } else {
+            page.frame(place(layout.field).0 - 4., vec2(8., 8.), 1.3, Color::DIM);
+        }
         for p in self.planes.iter().filter(|p| p.slot != self.me) {
             let (on, near) = place(p.at);
             let color = if self.foe(p.slot) { Color::RED } else { Color::BLUE };
@@ -471,24 +555,31 @@ impl Game {
     fn pads(&self, page: &mut Page) {
         for (pad, place, radius, name) in PADS {
             let at = pad_at(place, page.size);
+            let name = if pad == Pad::Maneuver { self.plane().maneuver.name() } else { name };
             let on = self.controls.pad(pad);
             let ready = match pad {
                 Pad::Missile => self.missiles >= 1.,
                 Pad::Flare => self.flares >= 1.,
                 Pad::Boost => self.fuel > 1.,
+                Pad::Maneuver => matches!(self.maneuver_status(), Status::Ready | Status::Active),
                 Pad::Gun => !self.jammed,
                 Pad::Ride => self.own_missile().is_some(),
                 _ => true,
             };
-            let color = match pad {
-                Pad::Missile if ready && self.locked() => Color::RED,
-                Pad::Flare if self.threat().is_some() => Color::ORANGE,
-                _ if ready => Color::WHITE,
-                _ => Color::DIM.fade(0.4),
+            let color = if self.settings.no_hud {
+                Color::WHITE
+            } else {
+                match pad {
+                    Pad::Maneuver if ready => Color::ORANGE,
+                    Pad::Missile if ready && self.locked() => Color::RED,
+                    Pad::Flare if self.threat().is_some() => Color::ORANGE,
+                    _ if ready => Color::WHITE,
+                    _ => Color::DIM.fade(0.4),
+                }
             };
             page.disc(at, radius, if on { color.fade(0.4) } else { Color::GLASS.fade(0.75) });
             page.circle(at, radius, 2., color.fade(0.85));
-            page.text(at + vec2(0., 5.), (radius * 0.36).clamp(11., 18.), Middle, color, Title, name);
+            page.text_in(at + vec2(0., 5.), (radius * 0.36).clamp(11., 18.), 1.8 * radius, Middle, color, Title, name);
         }
         if let Some((from, to)) = self.controls.stick() {
             page.circle(from, STICK, 2., Color::WHITE.fade(0.4));
@@ -502,20 +593,51 @@ impl Game {
 
     fn score_bar(&self, page: &mut Page) {
         let middle = page.size.x / 2.;
-        let (until, _) = match self.stage {
-            Stage::Fight { until_ms } => (until_ms, false),
-            Stage::Over { until_ms, .. } => (until_ms, true),
+        let (time, hurry) = match self.stage {
+            Stage::Ready { .. } => return,
+            Stage::Strike => {
+                let number = self.strike.map_or(1, |s| s.wins.iter().sum::<u8>() + 1);
+                (format!("R{number} / 5"), Color::WHITE)
+            }
+            Stage::Fight { until_ms } | Stage::Over { until_ms, .. } => {
+                let left = ((f64::from(until_ms) - self.sync.server_now(self.now)) / 1000.).max(0.).ceil() as u32;
+                (format!("{}:{:02}", left / 60, left % 60), if left < 30 { Color::ORANGE } else { Color::WHITE })
+            }
         };
-        let left = ((f64::from(until) - self.sync.server_now(self.now)) / 1000.).max(0.) as u32;
-        let time = format!("{}:{:02}", left / 60, left % 60);
         page.panel(vec2(middle - 46., 12.), vec2(92., 36.), Color::GLASS);
-        let hurry = if left < 30 { Color::ORANGE } else { Color::WHITE };
         page.text(vec2(middle, 38.), 24., Middle, hurry, Title, &time);
         let side = |page: &mut Page, x: f32, points: u32, color: Color| {
             page.panel(vec2(x - 36., 12.), vec2(72., 36.), color.fade(0.55));
             page.text(vec2(x, 39.), 28., Middle, Color::WHITE, Title, &points.to_string());
         };
-        let (ours, theirs) = if self.settings.mode == Mode::Teams {
+        let (ours, theirs) = if let Some(strike) = self.strike {
+            let mine = self.pilot(self.me).map_or(0, |p| usize::from(p.team));
+            let left = vec2(middle - 310., 12.);
+            let right = vec2(middle + 130., 12.);
+            page.panel(left, vec2(180., 36.), Color::GLASS);
+            page.panel(right, vec2(180., 36.), Color::GLASS);
+            let role = if self.attacking() { "ATTACK" } else { "DEFEND" };
+            if matches!(self.stage, Stage::Over { .. }) {
+                let result = if strike.remaining == 0 { "RADAR DESTROYED" } else { "TEAM ELIMINATED" };
+                page.text(left + vec2(90., 24.), 17., Middle, Color::ORANGE, Title, result);
+            } else {
+                let mut alive = [0, 0];
+                if let Some(world) = self.sync.latest() {
+                    for p in &world.planes {
+                        alive[usize::from(self.foe(p.slot))] += 1;
+                    }
+                }
+                page.text(left + vec2(49., 24.), 17., Middle, Color::ORANGE, Title, role);
+                let count = format!("{} vs {}", alive[0], alive[1]);
+                page.text(left + vec2(133., 24.), 17., Middle, Color::WHITE, Title, &count);
+            }
+            page.text(right + vec2(12., 24.), 16., Left, Color::WHITE, Title, "RADAR");
+            for i in 0..RADAR_HITS {
+                let tint = if i < strike.remaining { Color::ORANGE } else { Color::WHITE.fade(0.18) };
+                page.fill(right + vec2(78. + f32::from(i) * 31., 11.), vec2(26., 14.), tint);
+            }
+            (u32::from(strike.wins[mine]), u32::from(strike.wins[1 - mine]))
+        } else if self.settings.mode == Mode::Teams {
             let mine = self.pilot(self.me).map_or(0, |p| p.team);
             let sum = |own: bool| {
                 let on = self.pilots.iter().filter(|p| (p.team == mine) == own);
@@ -532,17 +654,12 @@ impl Game {
     }
 
     fn feed(&self, page: &mut Page) {
-        let mut y = 34.;
+        let mut y = if self.strike.is_some() { 70. } else { 34. };
         for line in &self.news.lines {
             let faint = (line.left * 1.5).min(1.);
             let size = 15.;
             let mut x = page.size.x - 24.;
-            let word = match (&line.by, line.weapon) {
-                (None, _) => "crashed",
-                (_, Weapon::Gun) => "gunned down",
-                (_, Weapon::Missile) => "blew up",
-                (_, Weapon::Ground) => "drove into the ground",
-            };
+            let word = line.phrase;
             let who = &line.who;
             let parts: Vec<(&str, Color)> = match &line.by {
                 Some(by) => vec![(&who.0, who.1), (word, Color::DIM), (&by.0, by.1)],
@@ -572,7 +689,7 @@ impl Game {
     }
 
     pub fn scores(&self, page: &mut Page) {
-        let teams = self.settings.mode == Mode::Teams;
+        let teams = self.settings.mode != Mode::Alone;
         let mine = self.pilot(self.me).map_or(0, |p| p.team);
         let rows = |team: Option<bool>| {
             let on = |p: &&Pilot| team.is_none_or(|own| (p.team == mine) == own);
@@ -600,6 +717,12 @@ impl Game {
                 Winner::Pilot(slot) => (format!("{} WINS", self.name_of(slot).to_uppercase()), Color::ORANGE),
                 Winner::Nobody => ("DRAW".into(), Color::WHITE),
             };
+            let text = if let Some(s) = self.strike {
+                let kind = if s.finished() { "MATCH" } else { "ROUND" };
+                format!("{kind} {text}")
+            } else {
+                text
+            };
             y = y.max(150.);
             page.text(vec2(page.size.x / 2., y - 28.), 58., Middle, color, Title, &text);
         }
@@ -624,6 +747,9 @@ impl Game {
                 } else {
                     Color::WHITE
                 };
+                let active = self.strike.is_none()
+                    || self.sync.latest().is_some_and(|w| w.planes.iter().any(|a| a.slot == p.slot));
+                let color = if active { color } else { color.fade(0.5) };
                 page.text_in(vec2(x + 16., row), 16., wide - 210., Left, color, Title, &p.name);
                 let values = [p.kills.into(), p.deaths.into(), p.assists.into(), p.score];
                 for ((_, from), value) in columns.iter().zip(values) {

@@ -46,6 +46,7 @@ struct Scene {
 @group(0) @binding(11) var plates: texture_2d_array<f32>;   // slope, how rough, how bright; see plating.rs
 
 @group(0) @binding(12) var wide_shadows: texture_depth_2d;  // of houses, ships and all planes
+@group(0) @binding(13) var miku: texture_2d_array<f32>;   // clothes, boots, hair, face
 
 // Light of the sun on a clear day.
 const DAYLIGHT = vec3f(4.3, 3.35, 2.35);

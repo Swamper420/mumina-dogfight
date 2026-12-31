@@ -5,12 +5,14 @@ mod aces;
 mod bot;
 mod missiles;
 mod seat;
+mod strike;
 #[cfg(test)]
 mod tests;
 
 use dogfight_rules::land::Land;
 use dogfight_rules::message::{
-    Mode, Now, Pilot, Pose, Settings, Slot, Stage, ToClient, ToServer, Weapon, Winner, World, doing, pack, unpack,
+    Mode, Now, Pilot, Pose, Settings, Slot, Stage, Strike, ToClient, ToServer, Weapon, Winner, World, doing, pack,
+    unpack,
 };
 use dogfight_rules::{EDGE, HEALTH, MOST_PLANES, Random, gun, missile};
 use glam::{Vec3, vec3};
@@ -34,6 +36,7 @@ pub struct Dogfight {
     settings: Settings,
     host: Slot,
     stage: Stage,
+    strike: Option<Strike>,
     /// How many were played, for the weather.
     round: usize,
     now: u32,
@@ -54,6 +57,7 @@ impl ServerGame for Dogfight {
             next_shot: 0,
             settings: Settings::default(),
             host: 0,
+            strike: None,
             stage: Stage::Fight { until_ms: 0 },
             round: 0,
             now: 0,
@@ -81,7 +85,7 @@ impl ServerGame for Dogfight {
                 }
             }
             ServerEvent::Tick { now_ms } => self.tick(now_ms),
-            ServerEvent::Stop => self.seats.iter().for_each(aces::save),
+            ServerEvent::Stop if !matches!(self.stage, Stage::Over { .. }) => self.seats.iter().for_each(aces::save),
             _ => {}
         }
     }
@@ -99,7 +103,7 @@ impl Dogfight {
     }
 
     fn free_slot(&self) -> Option<Slot> {
-        (0..MOST_PLANES as Slot).find(|slot| self.seat(*slot).is_none())
+        (0..(2 * MOST_PLANES) as Slot).find(|slot| self.seat(*slot).is_none())
     }
 
     fn team_size(&self, team: u8, bots: bool) -> usize {
@@ -110,7 +114,12 @@ impl Dogfight {
     fn join(&mut self, player: Player) {
         let first = self.seats.iter().all(|s| s.brain.is_some());
         let team = u8::from(self.team_size(0, false) > self.team_size(1, false));
-        if self.seats.len() >= MOST_PLANES {
+        let full = self.seats.iter().filter(|s| s.player.is_some()).count() >= MOST_PLANES;
+        if full {
+            server::kick(player.id, "There is no free plane");
+            return;
+        }
+        if self.seats.len() >= MOST_PLANES && !self.strike_roster_locked() {
             let bot = self.seats.iter().rposition(|s| s.brain.is_some() && s.team == team);
             let bot = bot.or_else(|| self.seats.iter().rposition(|s| s.brain.is_some()));
             if let Some(i) = bot {
@@ -126,11 +135,12 @@ impl Dogfight {
             self.host = slot;
             self.restart();
             server::tick_every(Some(TICK_MS));
+        } else {
+            self.fill_up();
         }
         let welcome = ToClient::Welcome { you: slot, now_ms: self.now };
         send(To::One(player.id), &welcome);
         send(To::One(player.id), &ToClient::Aces(aces::best()));
-        self.fill_up();
         self.tell_roster();
     }
 
@@ -138,7 +148,9 @@ impl Dogfight {
         let Some(i) = self.seats.iter().position(|s| s.player == Some(id)) else {
             return;
         };
-        aces::save(&self.seats[i]);
+        if !matches!(self.stage, Stage::Over { .. }) {
+            aces::save(&self.seats[i]);
+        }
         let seat = self.seats.remove(i);
         self.shots.retain(|s| s.from != seat.slot);
         for shot in &mut self.shots {
@@ -161,6 +173,11 @@ impl Dogfight {
 
     /// As many bots as the settings want, on the smaller team.
     fn fill_up(&mut self) {
+        // A late join must never replace a live pilot or change a bot's side.
+        if self.strike_roster_locked() {
+            self.news = true;
+            return;
+        }
         let wanted = usize::from(self.settings.planes);
         while self.seats.len() > wanted {
             let more = u8::from(self.team_size(1, true) > self.team_size(0, true));
@@ -189,11 +206,28 @@ impl Dogfight {
         self.news = true;
     }
 
+    fn strike_roster_locked(&self) -> bool {
+        self.strike.is_some() && !matches!(self.stage, Stage::Ready { .. })
+    }
+
     fn restart(&mut self) {
-        self.stage = Stage::Fight { until_ms: self.now + u32::from(self.settings.minutes) * 60_000 };
+        self.reset_seats(true);
+        self.strike = None;
+        if self.settings.mode == Mode::Strike {
+            self.ready_strike(None);
+        } else {
+            self.stage = Stage::Fight { until_ms: self.now + u32::from(self.settings.minutes) * 60_000 };
+            self.fill_up();
+        }
+    }
+
+    fn reset_seats(&mut self, fresh_match: bool) {
         self.shots.clear();
         for seat in &mut self.seats {
             seat.new_round(self.now);
+            if fresh_match {
+                seat.stats = Default::default();
+            }
         }
         self.news = true;
     }
@@ -204,25 +238,28 @@ impl Dogfight {
             slot: s.slot,
             name: s.name.clone(),
             bot: s.brain.is_some(),
+            ready: s.ready,
             team: s.team,
             plane: s.plane,
             kills: s.kills,
             deaths: s.deaths,
             assists: s.assists,
             score: s.score,
+            stats: s.stats,
         });
         let roster = ToClient::Roster {
             pilots: pilots.collect(),
             settings: self.settings,
             host: self.host,
             stage: self.stage,
+            strike: self.strike,
             sky: self.settings.sky.in_round(self.round),
         };
         send(To::Everyone, &roster);
     }
 
     fn fighting(&self) -> bool {
-        matches!(self.stage, Stage::Fight { .. })
+        self.stage.fighting()
     }
 
     fn enemies(&self, a: &Seat, b: &Seat) -> bool {
@@ -231,11 +268,30 @@ impl Dogfight {
 
     fn hear(&mut self, i: usize, message: ToServer) {
         let now = self.now;
+        if !self.fighting() && matches!(message, ToServer::Missile { .. } | ToServer::Flare) {
+            return;
+        }
+        if self.strike.is_some()
+            && !self.fighting()
+            && !matches!(message, ToServer::Set(_) | ToServer::Fly { .. } | ToServer::StandDown)
+        {
+            return;
+        }
         match message {
+            ToServer::StandDown => {
+                self.seats[i].ready = false;
+                if self.seats[i].alive && self.fighting() {
+                    self.crash(i);
+                }
+                self.news = true;
+            }
             ToServer::Fly { plane } => {
                 let seat = &mut self.seats[i];
                 seat.next_plane = plane.min(dogfight_rules::planes::PLANES.len() as u8 - 1);
-                if !seat.alive && now >= seat.respawn_at && self.fighting() {
+                if self.strike.is_some() {
+                    seat.ready = true;
+                    self.news = true;
+                } else if !seat.alive && now >= seat.respawn_at && self.fighting() {
                     self.take_off(i);
                 }
             }
@@ -286,15 +342,22 @@ impl Dogfight {
             }
             ToServer::Set(settings) => {
                 if self.seats[i].slot == self.host && settings.valid() && settings != self.settings {
-                    let again = (settings.mode, settings.minutes) != (self.settings.mode, self.settings.minutes);
+                    let again = settings.mode != self.settings.mode
+                        || (settings.mode != Mode::Strike && settings.minutes != self.settings.minutes);
                     let changed_map = settings.map != self.settings.map;
                     if changed_map {
                         self.land = settings.map.coarse();
                     }
+                    if settings.mode != self.settings.mode {
+                        for seat in &mut self.seats {
+                            seat.ready = seat.brain.is_some() || seat.alive;
+                        }
+                    }
                     self.settings = settings;
-                    self.fill_up();
                     if again || changed_map {
                         self.restart();
+                    } else {
+                        self.fill_up();
                     }
                     if changed_map {
                         // A host can press Fly immediately after selecting the map.
@@ -314,7 +377,9 @@ impl Dogfight {
         let mode = self.settings.mode;
         let layout = self.settings.map.layout();
         let shift = vec3(self.dice.both(), self.dice.both() * 0.25, self.dice.both()) * 1300.;
-        let (at, to) = if mode == Mode::Teams {
+        let (at, to) = if let Some(strike) = self.strike {
+            self.strike_spawn(self.seats[i].team == strike.attackers, shift)
+        } else if mode == Mode::Teams {
             let team = usize::from(self.seats[i].team);
             let start = layout.bases[team] * 0.72 + vec3(0., layout.altitude, 0.) + shift;
             (start, layout.bases[1 - team] * 0.3)
@@ -339,6 +404,7 @@ impl Dogfight {
             return;
         }
         seat.flares -= 1.;
+        seat.stats.flares += 1;
         seat.flared_at = now;
         let (slot, at) = (seat.slot, seat.place(now));
         send(To::Everyone, &ToClient::Flares { slot });
@@ -398,6 +464,8 @@ impl Dogfight {
         let slot = seat.slot;
         if fighting {
             seat.deaths += 1;
+            seat.stats.crashes += u32::from(weapon == Weapon::Ground);
+            seat.stats.claims += dogfight_rules::message::WRITE_OFF[usize::from(seat.plane)];
             for other in &mut self.seats {
                 if Some(other.slot) == killer {
                     other.kills += 1;
@@ -443,31 +511,46 @@ impl Dogfight {
         self.ticks += 1;
         let seconds = (ms as f32 / 1000.).min(0.1);
         self.change_stage();
-        self.fly_bots(seconds);
-        self.move_shots(seconds);
-        self.service(seconds);
+        if self.strike.is_none() || self.fighting() {
+            self.fly_bots(seconds);
+            self.move_shots(seconds);
+            self.service(seconds);
+            if let Some(strike) = self.strike {
+                self.strike_stage(strike);
+            }
+        }
         if self.news || self.ticks.is_multiple_of(60) {
             self.tell_roster();
         }
         self.tell_world();
     }
 
+    fn finish(&mut self, winner: Winner, duration: u32) {
+        self.stage = Stage::Over { until_ms: self.now + duration, winner };
+        for seat in &mut self.seats {
+            seat.stats.kills += u32::from(seat.kills);
+            seat.stats.deaths += u32::from(seat.deaths);
+            seat.stats.assists += u32::from(seat.assists);
+            let eligible = self.strike.is_none_or(|s| s.finished() && (seat.alive || seat.deaths > 0));
+            seat.won = eligible
+                && match winner {
+                    Winner::Team(team) => seat.team == team,
+                    Winner::Pilot(slot) => seat.slot == slot,
+                    Winner::Nobody => false,
+                };
+            aces::save(seat);
+        }
+        self.news = true;
+        send(To::Everyone, &ToClient::Aces(aces::best()));
+    }
+
     fn change_stage(&mut self) {
+        if let Some(strike) = self.strike {
+            self.strike_stage(strike);
+            return;
+        }
         match self.stage {
-            Stage::Fight { until_ms } if self.now >= until_ms => {
-                let winner = self.winner();
-                self.stage = Stage::Over { until_ms: self.now + OVER_MS, winner };
-                for seat in &mut self.seats {
-                    seat.won = match winner {
-                        Winner::Team(team) => seat.team == team,
-                        Winner::Pilot(slot) => seat.slot == slot,
-                        Winner::Nobody => false,
-                    };
-                    aces::save(seat);
-                }
-                self.news = true;
-                send(To::Everyone, &ToClient::Aces(aces::best()));
-            }
+            Stage::Fight { until_ms } if self.now >= until_ms => self.finish(self.winner(), OVER_MS),
             Stage::Over { until_ms, .. } if self.now >= until_ms => {
                 self.round += 1;
                 self.restart();
@@ -478,12 +561,14 @@ impl Dogfight {
 
     /// Repair and rearm.
     fn service(&mut self, seconds: f32) {
-        let teams = self.settings.mode == Mode::Teams;
+        let teams = self.settings.mode != Mode::Alone;
         for i in 0..self.seats.len() {
             let seat = &mut self.seats[i];
             if !seat.alive {
                 continue;
             }
+            let speed = (seat.flight.speed() * 3.6).round() as u16;
+            seat.stats.fastest_kmh = seat.stats.fastest_kmh.max(speed);
             let plane = dogfight_rules::planes::plane(seat.plane);
             let at_base = self.settings.map.layout().repairs(seat.flight.at, teams.then_some(seat.team));
             let faster = if at_base { 4. } else { 1. };
@@ -510,7 +595,7 @@ impl Dogfight {
                 continue;
             }
             if !self.seats[i].alive {
-                if self.now >= self.seats[i].respawn_at && self.fighting() {
+                if self.strike.is_none() && self.now >= self.seats[i].respawn_at && self.fighting() {
                     self.take_off(i);
                 }
                 continue;
@@ -542,6 +627,7 @@ impl Dogfight {
             doing: s.doing,
             throttle: s.throttle,
             health: s.health.max(0.).ceil() as u8,
+            missiles: s.missiles as u8,
         });
         let world =
             World { now_ms: now, planes: planes.collect(), missiles: self.shots.iter().map(Shot::now).collect() };

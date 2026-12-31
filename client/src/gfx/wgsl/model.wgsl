@@ -26,6 +26,7 @@ struct Skin {
     @location(6) own_normal: vec3f,
     @location(7) @interpolate(flat) turn: vec4f,
     @location(8) @interpolate(flat) stretch: vec3f,
+    @location(9) uv: vec2f,       // only Miku has one
 }
 
 fn turned(q: vec4f, v: vec3f) -> vec3f {
@@ -57,6 +58,7 @@ fn swing(corner: Corner, controls: vec4f) -> vec4f {
     out.material = i32(round(corner.at.w * 32767.));
     out.paint = thing.paint;
     out.state = thing.state;
+    out.uv = corner.hinge.xy * 4.;
     out.at = s.view * vec4f(out.near, 1.);
     return out;
 }
@@ -170,6 +172,8 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
     let side = abs(own_n);
     let px = dpdx(p);
     let py = dpdy(p);
+    let uv_x = dpdx(in.uv);
+    let uv_y = dpdy(in.uv);
     let bend_x = dpdx(in.normal);
     let bend_y = dpdy(in.normal);
 
@@ -267,6 +271,15 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
             // Painted roofs, from dark slate to iron red.
             color = mix(vec3f(0.048, 0.054, 0.06), vec3f(0.23, 0.043, 0.024), step(0.66, fract(in.state.w)));
             rough = 0.76;
+        }
+        // Beak and dark feathers.
+        case 15: { color = vec3f(1., 0.39, 0.035); rough = 0.32; glow = color * 0.16; }
+        case 16: { color = vec3f(0.018, 0.012, 0.04); rough = 0.38; }
+        case 17, 18, 19, 20: {
+            color = textureSampleGrad(miku, tiles, in.uv, in.material - 17, uv_x, uv_y).rgb * 0.62;
+            rough = 0.7;
+            // The light is painted on already. Some of it stays in the shade and at night.
+            glow = color * 0.2;
         }
         default: { color = in.paint.rgb; rough = 0.9; glow = in.paint.rgb * in.state.x; }
     }

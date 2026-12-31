@@ -5,19 +5,23 @@ use std::collections::HashMap;
 
 use dogfight_rules::flight::{Flight, Stick, steer};
 use dogfight_rules::land::Map;
-use dogfight_rules::message::{Ace, Mode, Pilot, Pose, Settings, Slot, Stage, ToClient, ToServer, doing, pack, unpack};
-use dogfight_rules::planes::{Plane, plane};
+use dogfight_rules::maneuver::Status;
+use dogfight_rules::message::{
+    Ace, Mode, Pilot, Pose, RADAR_SITE, Settings, Slot, Stage, Strike, ToClient, ToServer, doing, pack, unpack,
+};
+use dogfight_rules::planes::{PLANES, Plane, plane};
 use dogfight_rules::{EDGE, gun, lead, missile, smooth};
-use glam::{Quat, Vec2, Vec3, vec2, vec3};
+use glam::{Quat, Vec3, vec3};
 use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, client};
 
 use crate::battlefield::Battle;
 use crate::camera::Camera;
-use crate::controls::{Controls, Pad, STICK};
+use crate::controls::{Controls, Pad};
 use crate::effects::{Effects, flame, vapour};
-use crate::gfx::assets::MISSILE;
+use crate::gfx::assets::{MIKU, MISSILE};
 use crate::gfx::ui::Page;
 use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Thing};
+use crate::launches::{self, Launches, Load};
 use crate::news::News;
 use crate::prefs::Prefs;
 use crate::replay::Replay;
@@ -31,10 +35,8 @@ use crate::weather::{self, Weather};
 
 const WIND: Vec3 = vec3(4., 0., 2.);
 /// Seconds of afterburner, and until it is full again.
-pub const FUEL: f32 = 9.;
-const REFUEL: f32 = 14.;
-/// Keys know no half strength, and nobody wants a barrel roll for each touch.
-const ROLL: f32 = 0.52;
+pub const FUEL: f32 = 22.;
+const REFUEL: f32 = 32.;
 /// Gas without any key: about the speed at which planes turn best.
 const GLIDE: f32 = 0.62;
 const HERE_MS: f64 = 33.;
@@ -67,6 +69,7 @@ pub struct Game {
     pub settings: Settings,
     pub host: Slot,
     pub stage: Stage,
+    pub strike: Option<Strike>,
     pub aces: Vec<Ace>,
 
     pub doing: Doing,
@@ -90,7 +93,7 @@ pub struct Game {
     here_sent: f64,
     /// Since when the server doesn't have us in the air.
     missing: Option<f64>,
-    missile_ids: Vec<u16>,
+    pub launches: Launches,
 
     /// In ms.
     pub now: f64,
@@ -121,33 +124,6 @@ pub struct Game {
     /// No instruments in the picture.
     #[cfg(feature = "demo")]
     bare: bool,
-}
-
-/// Where the arrow keys or a thumb point the plane when it flies by itself. Never so steeply that it
-/// would tip over and have to roll upright again.
-fn key_aim(flight: &Flight, pull: Vec2) -> Vec3 {
-    let nose = flight.forward();
-    let flat = nose.with_y(0.);
-    let ahead = flat.normalize_or(Vec3::X);
-    let climbs = nose.y / flat.length().max(0.1);
-    // A turn slowly comes back to level.
-    let climbs = if pull.x.abs() < 0.02 { climbs } else { climbs * 0.75 };
-    let aim = ahead + ahead.cross(Vec3::Y) * pull.x + Vec3::Y * (climbs + pull.y).clamp(-1.3, 1.3);
-    aim.normalize_or(nose)
-}
-
-/// Like `steer`, but never upside down.
-fn easy_steer(flight: &Flight, aim: Vec3, stick: &mut Stick) {
-    steer(flight, aim, stick);
-    let level = flight.forward().with_y(0.).length().max(0.1);
-    // 1 with level wings, 0 with a wing straight down.
-    let upright = flight.up().y / level;
-    let lower = -flight.right().y.signum();
-    let limit = smooth(0.06, 0.30, upright);
-    if stick.roll * lower > 0. {
-        stick.roll *= limit;
-    }
-    stick.roll -= lower * (1. - limit) * 0.7;
 }
 
 fn tell(message: &ToServer) {
@@ -191,6 +167,7 @@ impl ClientGame for Game {
             pilots: Vec::new(),
             settings: Settings::default(),
             host: 0,
+            strike: None,
             stage: Stage::Fight { until_ms: 0 },
             aces: Vec::new(),
             doing: Doing::Menu,
@@ -211,7 +188,7 @@ impl ClientGame for Game {
             hits_sent: 0.,
             here_sent: 0.,
             missing: None,
-            missile_ids: Vec::new(),
+            launches: Launches::default(),
             now: 0.,
             planes: Vec::new(),
             show_scores: false,
@@ -297,7 +274,18 @@ impl Game {
         plane(self.pilot(self.me).map_or(self.prefs.plane, |p| p.plane))
     }
 
+    pub fn attacking(&self) -> bool {
+        self.strike.is_some_and(|s| self.pilot(self.me).is_some_and(|p| p.team == s.attackers))
+    }
+
+    pub fn stand_down(&self) {
+        tell(&ToServer::StandDown);
+    }
+
     pub fn fly(&mut self) {
+        if self.strike.is_some() && self.settings.mode == Mode::Strike && !matches!(self.stage, Stage::Ready { .. }) {
+            self.doing = Doing::Dead { by: None, at: self.settings.map.layout().radar(), since: self.now };
+        }
         tell(&ToServer::Fly { plane: self.prefs.plane });
         self.prefs.save();
     }
@@ -318,7 +306,7 @@ impl Game {
         let view = self.camera.view;
         match message {
             ToClient::Welcome { you, .. } => self.me = you,
-            ToClient::Roster { pilots, settings, host, stage, sky } => {
+            ToClient::Roster { pilots, settings, host, stage, strike, sky } => {
                 if self.gfx.land.map != settings.map {
                     self.gfx.set_map(settings.map, sky);
                     self.still = scenery::stand(&self.gfx.land, &self.gfx.models);
@@ -329,12 +317,12 @@ impl Game {
                     self.ride = None;
                     self.weather = Weather::new();
                     self.effects = Effects::new();
-                    self.missile_ids.clear();
+                    self.launches = Launches::default();
                     self.hits.clear();
                     self.target = None;
                     self.lock = 0.;
                     self.news = News::default();
-                    if self.doing != Doing::Menu {
+                    if self.doing != Doing::Menu && strike.is_none() {
                         // The old position may now be inside a hill. Wait for a fresh spawn.
                         self.doing = Doing::Menu;
                         self.fly();
@@ -345,12 +333,23 @@ impl Game {
                 self.pilots = pilots;
                 self.settings = settings;
                 self.host = host;
-                if matches!((self.stage, stage), (Stage::Fight { .. }, Stage::Over { .. })) {
+                self.strike = strike;
+                if matches!(stage, Stage::Ready { .. }) {
+                    self.doing = Doing::Menu;
+                    self.replay.forget();
+                    self.ride = None;
+                    self.effects.clean();
+                }
+                if self.stage.fighting() && matches!(stage, Stage::Over { .. }) {
                     self.sounds.play(Cue::Kill, 1.2);
                     self.sounds.play(Cue::Deep, 0.8);
                     self.round_ends(stage);
-                    self.start_replay();
-                } else if matches!((self.stage, stage), (Stage::Over { .. }, Stage::Fight { .. })) {
+                    if strike.is_none() {
+                        self.start_replay();
+                    } else {
+                        self.ride = None;
+                    }
+                } else if matches!(self.stage, Stage::Over { .. }) && stage.fighting() {
                     self.replay.forget();
                     self.effects.clean();
                 }
@@ -370,7 +369,7 @@ impl Game {
             ToClient::Up { .. } => {}
             ToClient::Down { slot, by, weapon, at, velocity } => {
                 let mut at = at;
-                if slot == self.me {
+                if slot == self.me && self.doing != Doing::Menu {
                     at = self.flight.at;
                     self.effects.wreck(at, self.flight.velocity);
                     self.camera.shake.shock(1.);
@@ -432,7 +431,7 @@ impl Game {
                 if slot != self.me
                     && let Some(p) = self.planes.iter().find(|p| p.slot == slot)
                 {
-                    self.effects.flares(p.at, p.turn, p.velocity);
+                    self.effects.flares(p.at, p.turn, p.velocity, self.settings.disco);
                     self.sounds.play_at(Cue::Flare, 0.8, p.at, &view);
                 }
             }
@@ -446,6 +445,8 @@ impl Game {
         self.doing = Doing::Fly;
         self.missing = None;
         self.health = 100.;
+        self.ride = None;
+        self.grey = 0.;
         self.missiles = f32::from(plane.missiles);
         self.flares = f32::from(plane.flares);
         self.fuel = FUEL;
@@ -456,6 +457,9 @@ impl Game {
         self.camera.jump(&self.flight);
         self.battle.calm();
         self.sounds.say(Say::Go, self.now);
+        if self.news.tower.is_none() {
+            self.tower("We have you on radar. Unfortunately.");
+        }
     }
 
     fn frame(&mut self, now: f64) {
@@ -467,7 +471,9 @@ impl Game {
         self.controls.flying = self.doing == Doing::Fly;
         self.keys();
         match self.doing {
-            Doing::Fly if self.aboard() => self.pilot_plane(seconds),
+            Doing::Fly if self.aboard() && (self.strike.is_none() || self.stage.fighting()) => {
+                self.pilot_plane(seconds)
+            }
             _ => {
                 self.stick = Stick::default();
                 self.firing = false;
@@ -477,6 +483,7 @@ impl Game {
             }
         }
         if !self.replay.plays() {
+            self.fly_missiles(seconds);
             let own = self.aboard().then(|| self.own());
             self.record(own);
         }
@@ -597,7 +604,7 @@ impl Game {
         #[cfg(feature = "demo")]
         if flares {
             let at = self.flight.at + self.flight.forward() * 150.;
-            self.effects.flares(at, self.flight.turn, self.flight.velocity * 1.3);
+            self.effects.flares(at, self.flight.turn, self.flight.velocity * 1.3, self.settings.disco);
         }
         if menu && self.replay.plays() {
             self.end_replay();
@@ -625,8 +632,8 @@ impl Game {
                     self.doing = Doing::Menu;
                     self.controls.let_go();
                     // Nobody flies it any more.
-                    tell(&ToServer::Crash);
-                } else if self.missing.is_some_and(|since| self.now - since > 700.) {
+                    self.stand_down();
+                } else if self.strike.is_none() && self.missing.is_some_and(|since| self.now - since > 700.) {
                     // A new round started.
                     self.missing = Some(self.now);
                     self.fly();
@@ -636,7 +643,10 @@ impl Game {
                 let waited = self.now - since;
                 if menu {
                     self.doing = Doing::Menu;
-                } else if waited > 5500. || (again && waited > 3550.) {
+                    if self.strike.is_some() {
+                        self.stand_down();
+                    }
+                } else if self.strike.is_none() && (waited > 5500. || (again && waited > 3550.)) {
                     self.doing = Doing::Dead {
                         by: None,
                         at: self.camera.view.eye + self.camera.view.forward * 60.,
@@ -661,65 +671,15 @@ impl Game {
         self.lock = 0.;
     }
 
-    /// Where the player wants to go, and how hard they pull.
-    fn aim(&self) -> (Vec3, f32) {
-        let flight = &self.flight;
-        // Small movements for aiming, large ones for turning.
-        let curve = |pull: Vec2| pull * pull.length() * 0.62;
-        if let Some((from, to)) = self.controls.stick() {
-            let pull = vec2(to.x - from.x, from.y - to.y) / STICK;
-            let pull = curve(pull.clamp_length_max(1.));
-            return (key_aim(flight, pull), pull.length());
-        }
-        if self.touch {
-            return (flight.forward().with_y(0.).normalize_or(Vec3::X), 0.);
-        }
-        let arrows = self.controls.arrows * vec2(1., if self.prefs.climb { 1. } else { -1. });
-        let pull = curve(arrows.clamp_length_max(1.));
-        (key_aim(flight, pull), pull.length())
-    }
-
-    /// Phones have no keys for a stick.
-    fn easy(&self) -> bool {
-        self.touch || self.prefs.easy
-    }
-
-    /// Keys are coarse: close to the point to shoot at, the nose drifts there while nobody pulls.
-    fn nudge(&self, stick: &mut Stick) {
-        let Some((at, far)) = self.pip() else {
-            return;
-        };
-        let local = self.flight.turn.inverse() * (at - self.flight.at).normalize_or(self.flight.forward());
-        let off = Vec3::NEG_Z.angle_between(local);
-        let help = smooth(0.14, 0.04, off) * smooth(gun::RANGE * 1.25, gun::RANGE * 0.9, far);
-        let free = |pull: f32| help * (1. - pull.abs() * 0.85);
-        stick.pitch = (stick.pitch + local.y * 7. * free(stick.pitch)).clamp(-1., 1.);
-        stick.yaw = (stick.yaw + local.x * 9. * free(stick.yaw)).clamp(-1., 1.);
-    }
-
-    /// Keys and thumbs are coarse: close to the point to shoot at, the nose finds it.
-    fn helped(&self, aim: Vec3, pull: f32) -> Vec3 {
-        let Some((at, far)) = self.pip() else {
-            return aim;
-        };
-        let ideal = (at - self.flight.at).normalize_or(aim);
-        let off = self.flight.forward().angle_between(ideal);
-        let help =
-            smooth(0.15, 0.05, off) * smooth(0.40, 0.10, pull) * smooth(gun::RANGE * 1.25, gun::RANGE * 0.9, far);
-        aim.lerp(ideal, help * 0.7).normalize_or(aim)
+    pub fn maneuver_status(&self) -> Status {
+        let height = self.flight.at.y - self.gfx.land.surface(self.flight.at);
+        self.flight.status(self.plane(), height, self.fuel)
     }
 
     fn pilot_plane(&mut self, seconds: f32) {
         self.controls.step(seconds);
         let plane = self.plane();
         let controls = &self.controls;
-        let easy = self.easy();
-        let (aim, pull) = self.aim();
-        let mut aim = self.helped(aim, pull);
-        let out = self.flight.at.x.abs().max(self.flight.at.z.abs()) > EDGE + 900.;
-        if out {
-            aim = (vec3(0., 1500., 0.) - self.flight.at).normalize();
-        }
         // Thumbs have no key for more gas.
         let gas = if controls.key(&["w"]) {
             1.
@@ -728,23 +688,12 @@ impl Game {
         } else {
             GLIDE
         };
-        let mut stick = Stick { throttle: gas, ..Stick::default() };
-        if easy || out {
-            easy_steer(&self.flight, aim, &mut stick);
-            let key = |names: &[&str]| f32::from(u8::from(controls.key(names)));
-            let roll = key(&["d"]) - key(&["a"]);
-            if roll != 0. {
-                stick.roll = roll;
-            }
-            if controls.hands.y != 0. {
-                stick.yaw = controls.hands.y;
-            }
-        } else {
-            // The keys are the stick itself. Without any the plane stays as it is.
-            stick.roll = controls.hands.x * ROLL;
-            stick.pitch = controls.arrows.y * if self.prefs.climb { 1. } else { -1. };
-            stick.yaw = controls.hands.y;
-            self.nudge(&mut stick);
+        let mut stick = controls.flight_stick(self.prefs.climb);
+        stick.throttle = gas;
+        // Outside the map, turn back towards the battle.
+        let outside = self.flight.at.x.abs().max(self.flight.at.z.abs()) > EDGE + 900.;
+        if outside {
+            steer(&self.flight, vec3(0., 1500., 0.) - self.flight.at, &mut stick);
         }
         let wants = controls.key(&["Shift"]) || controls.pad(Pad::Boost);
         stick.brake = controls.key(&["Control", "s"]) || controls.pad(Pad::Brake);
@@ -760,30 +709,44 @@ impl Game {
             self.fly_alone(&mut stick, &mut trigger, &mut rocket);
         }
         // Nobody is at war while the scores are up.
-        let fighting = matches!(self.stage, Stage::Fight { .. });
+        let fighting = self.stage.fighting();
         trigger &= fighting;
         rocket &= fighting;
-        self.fuel =
-            if stick.boost { (self.fuel - seconds).max(0.) } else { (self.fuel + seconds * FUEL / REFUEL).min(FUEL) };
-        self.stick = stick;
-        for _ in 0..2 {
-            self.flight.step(plane, &stick, seconds / 2.);
+        let pressed = self.controls.hit(&["j"], Some(Pad::Maneuver));
+        let allowed = fighting && !outside;
+        let cancel = !allowed && self.maneuver_status() == Status::Active;
+        if (pressed && allowed) || cancel {
+            let height = self.flight.at.y - self.gfx.land.surface(self.flight.at);
+            self.flight.toggle(plane, height, self.fuel, stick.roll);
+            if pressed && allowed {
+                self.sounds.play(Cue::Click, 0.65);
+            }
         }
+        let dt = seconds / 2.;
+        for _ in 0..2 {
+            self.stick = self.flight.step(plane, &stick, dt);
+            self.fuel =
+                if self.stick.boost { (self.fuel - dt).max(0.) } else { (self.fuel + dt * FUEL / REFUEL).min(FUEL) };
+        }
+        let stick = self.stick;
         let load = self.flight.load();
-        self.grey = self.grey.max(smooth(8.2, 13., load) * 0.75);
+        self.grey = self.grey.max(smooth(6.5, 9.5, load) * 0.55);
 
         self.seek(seconds);
         self.shoot(trigger, seconds);
         if rocket {
             self.launch();
         }
-        if flare && self.flares >= 1. {
+        if flare && fighting && self.flares >= 1. {
+            if self.settings.disco && self.threat().is_none() {
+                self.tower("Your fireworks permit has expired.");
+            }
             self.flares -= 1.;
             tell(&ToServer::Flare);
-            self.effects.flares(self.flight.at, self.flight.turn, self.flight.velocity);
+            self.effects.flares(self.flight.at, self.flight.turn, self.flight.velocity, self.settings.disco);
             self.sounds.play(Cue::Flare, 0.9);
         }
-        let team = (self.settings.mode == Mode::Teams).then(|| self.pilot(self.me).map_or(0, |p| p.team));
+        let team = (self.settings.mode != Mode::Alone).then(|| self.pilot(self.me).map_or(0, |p| p.team));
         let faster = if self.gfx.land.map.layout().repairs(self.flight.at, team) { 4. } else { 1. };
         self.missiles = (self.missiles + seconds * faster / missile::RELOAD).min(f32::from(plane.missiles));
         self.flares = (self.flares + seconds * faster / missile::FLARE_RELOAD).min(f32::from(plane.flares));
@@ -838,7 +801,12 @@ impl Game {
             (Some(now), Some(best)) if cost(best) * 1.9 > cost(now) => Some(now),
             (_, best) => best,
         };
-        let (slot, seen) = (next.map(|p| p.slot), next.map(|p| p.at - self.flight.at));
+        let site = self.settings.map.layout().radar() - self.flight.at;
+        let (slot, seen) = if self.attacking() && site.length() < missile::RANGE && forward.angle_between(site) < 0.18 {
+            (Some(RADAR_SITE), Some(site))
+        } else {
+            (next.map(|p| p.slot), next.map(|p| p.at - self.flight.at))
+        };
         if slot != self.target {
             self.target = slot;
             self.lock = 0.;
@@ -862,14 +830,20 @@ impl Game {
         }
         self.launched = self.now;
         self.missiles -= 1.;
-        tell(&ToServer::Missile { at: self.target.filter(|_| self.locked()) });
-        // It leaves from one wing.
-        let side = if (self.missiles as u32).is_multiple_of(2) { 1. } else { -1. };
+        let to = self.target.filter(|_| self.locked());
+        tell(&ToServer::Missile { at: to });
+        let (rack, pylon) = self.plane().rack(self.missiles as u8);
+        let Flight { at, turn, velocity, .. } = self.flight;
+        self.launches.leave(missile::Missile::leaving(at, turn, velocity, rack), turn, to);
+        // The gas that pushes it off.
+        for z in [-0.5, 0.5] {
+            self.effects.smoke(at + turn * (rack + vec3(0., pylon * 0.4, z)), velocity * 0.96, 0.22, 0.3, 0.8, 0.35);
+        }
+        let side = rack.x.signum() * f32::from(u8::from(rack.x != 0.));
         self.sounds.play_from(Cue::Thud, 0.9, side * 0.4);
-        self.sounds.play_from(Cue::Launch, 1., side * 0.25);
         self.sounds.say(Say::Fox, self.now);
-        self.camera.shake.shock(0.3);
-        self.camera.shake.kick(vec3(side * 1.1, 0.9, 0.8));
+        // The plane is lighter on that side.
+        self.camera.shake.kick(vec3(side * 1.1, 0.9, 0.4));
     }
 
     /// Where to shoot so that the rounds and the target meet.
@@ -993,9 +967,12 @@ impl Game {
         match self.doing {
             Doing::Menu => {
                 let (at, _) = self.show_place();
-                let angle = (self.now / 1000. * 0.16) as f32 + 2.4;
-                // The menu covers the left side.
-                self.camera.circle(at, 31., angle, 0.16 + 0.08 * (angle * 0.7).sin(), &self.gfx.land, seconds);
+                // Leave room for both sidebars and the keyboard hints below.
+                let angle = (self.now / 1000. * 0.16) as f32 + 3.04;
+                let far = (-plane(self.prefs.plane).nose * 3.55).max(31.);
+                let right = vec3(angle.sin(), 0., -angle.cos());
+                let focus = at - (right * 0.065 + Vec3::Y * if self.touch { 0. } else { 0.19 }) * far;
+                self.camera.circle(focus, far, angle, 0.52 + 0.13 * (angle * 0.7).sin(), &self.gfx.land, seconds);
                 self.sounds.engine(0.5, 0.22, 0.12);
             }
             Doing::Fly => {
@@ -1009,12 +986,15 @@ impl Game {
                     shooting: self.firing,
                     damage: 1. - self.health / 100.,
                 };
-                self.camera.level = self.easy();
                 self.camera.strength = f32::from(self.prefs.shake.min(2)) / 2.;
                 self.camera.follow(&self.flight, long.max(15.), ground, rough, seconds);
             }
             Doing::Dead { by, at, since } => {
-                let killer = by.and_then(|by| self.planes.iter().find(|p| p.slot == by));
+                let killer = if self.strike.is_some() {
+                    self.planes.iter().find(|p| p.slot != self.me && !self.foe(p.slot))
+                } else {
+                    by.and_then(|by| self.planes.iter().find(|p| p.slot == by))
+                };
                 match killer {
                     Some(p) if self.now - since > 1300. => {
                         let (at, forward) = (p.at, p.forward());
@@ -1058,25 +1038,28 @@ impl Game {
     }
 
     /// Our own plane, like the others.
-    fn own(&self) -> Seen {
+    pub fn own(&self) -> Seen {
         Seen {
             slot: self.me,
             at: self.flight.at,
             turn: self.flight.turn,
             velocity: self.flight.velocity,
             rates: self.flight.rates,
+            load: self.flight.load(),
             doing: (u8::from(self.stick.boost) * doing::BOOST) | (u8::from(self.firing) * doing::FIRE),
             throttle: 90,
             health: self.health as u8,
+            missiles: self.missiles as u8,
         }
     }
 
     fn plane_thing(&self, number: u8, at: Vec3, turn: Quat, color: Vec3, heat: f32, damage: f32) -> (usize, Thing) {
-        let index = usize::from(number).min(7);
+        let index = usize::from(number).min(PLANES.len() - 1);
         let model = &self.gfx.models[index];
         let mut thing = Thing::new(at, turn, Vec3::splat(model.scale), color);
         thing.paint[3] = model.top;
-        let camouflage = [0., 0., 0., 3., 2., 1., 2., 3.][index];
+        const PAINT: [f32; PLANES.len()] = [0., 0., 0., 3., 2., 1., 2., 3., 3., 0., 1., 0.];
+        let camouflage = PAINT[index];
         thing.state = [heat, damage, camouflage, plane(number).tip.x];
         (index, thing)
     }
@@ -1090,6 +1073,20 @@ impl Game {
         if puff {
             self.puff_clock = 0.;
         }
+        if let Some(strike) = self.strike {
+            let at = self.settings.map.layout().radar();
+            scenery::radar(&mut things, at, strike.remaining, (self.now / 1000.) as f32);
+            if puff && strike.remaining < dogfight_rules::message::RADAR_HITS {
+                let base = at - Vec3::Y * if strike.remaining == 0 { 44. } else { 6. };
+                self.effects.smoke(base, vec3(4., 16., 0.), 14., 5., 0.12, 0.8);
+                if strike.remaining <= 1 {
+                    self.effects.fire(base, Vec3::Y * 15., 12., 1.);
+                }
+            }
+        }
+        if self.aboard() && self.stage.fighting() {
+            self.battle.flock.paint(&self.gfx.land, &mut things);
+        }
         let mut focus = eye + self.camera.view.forward * 20.;
         let mut planes = std::mem::take(&mut self.planes);
         planes.retain(|p| p.slot != self.me || self.replay.plays());
@@ -1100,6 +1097,8 @@ impl Game {
             let mut thing = self.plane_thing(number, p.at, p.turn, color, heat, 1. - f32::from(p.health) / 100.);
             thing.1.controls = self.surfaces.step(p.slot, surfaces::seen(number, plane(number), p), seconds).to_array();
             things.push(thing);
+            let load = Load { slot: p.slot, number, left: p.missiles, at: p.at, turn: p.turn };
+            self.racks(&mut things, load, seconds);
             self.dress(p, number, &mut beams, &mut dots, puff);
         }
         if self.aboard() {
@@ -1113,6 +1112,8 @@ impl Game {
                 let mut thing = self.plane_thing(number, own.at, own.turn, BLUE, heat, 1. - self.health / 100.);
                 thing.1.controls = controls.to_array();
                 things.push(thing);
+                let load = Load { slot: self.me, number, left: own.missiles, at: own.at, turn: own.turn };
+                self.racks(&mut things, load, seconds);
             }
             let others = beams.len();
             self.dress(&own, number, &mut beams, &mut dots, puff && !inside);
@@ -1129,6 +1130,8 @@ impl Game {
             thing.1.controls = surfaces::check((self.now / 1000.) as f32).to_array();
             things.push(thing);
             let plane = plane(self.prefs.plane);
+            let load = Load { slot: Slot::MAX, number: self.prefs.plane, left: plane.missiles, at, turn };
+            self.racks(&mut things, load, seconds);
             let sides: &[f32] = if plane.nozzle.x > 0. { &[1., -1.] } else { &[1.] };
             for side in sides {
                 let nozzle = at + turn * (plane.nozzle * vec3(*side, 1., 1.));
@@ -1144,25 +1147,34 @@ impl Game {
         }
 
         let missiles = self.missiles_seen();
-        for m in &missiles {
+        for flown in &missiles {
+            let (m, power) = (&flown.now, flown.power());
             let way = m.velocity.normalize_or(Vec3::X);
-            let mut thing = Thing::new(m.at, gfx::towards(way), Vec3::splat(2.6), Vec3::ONE);
-            thing.state[0] = 1.;
-            things.push((MISSILE, thing));
-            self.effects.trail((u32::from(m.id) + 1000, 10), m.at - way * 2., 1.);
+            let miku = self.settings.miku;
+            let turn = gfx::towards(way);
+            if miku {
+                // Upright, and looking back at whoever rides along.
+                let tilt = (self.now as f32 * 0.006 + f32::from(m.id)).sin() * 0.16;
+                let turn = turn * Quat::from_rotation_z(tilt);
+                things.push((MIKU, Thing::new(m.at, turn, Vec3::splat(2.4), Vec3::ONE)));
+            } else {
+                things.push((MISSILE, Thing::new(m.at, flown.turn, Vec3::splat(launches::SIZE), Vec3::ONE)));
+            }
+            // Until the motor lights it only falls.
+            if power <= 0. {
+                continue;
+            }
+            self.effects.trail((flown.key, 10), m.at - way * 2., power.sqrt());
             // Its fire would blind a camera right behind it.
-            let near = self.ride.as_ref().is_some_and(|ride| ride.id == m.id);
-            let (power, glow) = if near { (0.30, 1.1) } else { (1.3, 7.) };
-            let (beam, mut dot) = flame(m.at - way * 2.2, -way, 0.34, power, f32::from(m.id));
+            let near = flown.known && self.ride.as_ref().is_some_and(|ride| ride.id == m.id);
+            let (power, glow) = if near { (0.30 * power, 1.1) } else { (1.3 * power, 7. * power.sqrt()) };
+            let exhaust = if miku { m.at - turn * Vec3::Y * 2.5 } else { m.at + flown.turn * Vec3::Z * launches::TAIL };
+            let (beam, mut dot) = flame(exhaust, -way, 0.3, power, (flown.key % 1000) as f32);
             dot.size = glow;
             beams.push(beam);
             dots.push(dot);
-            if !self.missile_ids.contains(&m.id) && m.from != self.me {
-                self.sounds.play_at(Cue::Launch, 1., m.at, &self.camera.view);
-            }
         }
-        self.missile_ids = missiles.iter().map(|m| m.id).collect();
-        self.effects.paint(&mut things, &mut dots, &mut beams);
+        self.effects.paint(&mut things, &mut dots, &mut beams, self.settings.miku.then_some(eye));
         vapour::scraps(eye, &mut dots);
         let clock = (self.now / 1000.) as f32;
         let air = self.gfx.air;
@@ -1171,8 +1183,11 @@ impl Game {
         let fogs = self.effects.take_fogs();
         let mut lamps: Vec<Lamp> = Vec::new();
         self.effects.lamps(&mut lamps);
-        for m in &missiles {
-            lamps.push(Lamp { at: m.at, reach: 110., color: vec3(6., 3.2, 1.4) });
+        for flown in missiles.iter().filter(|m| m.power() > 0.) {
+            let m = &flown.now;
+            // Miku has it behind her, or it would burn out her colours.
+            let behind = if self.settings.miku { m.velocity.normalize_or(Vec3::X) * 14. } else { Vec3::ZERO };
+            lamps.push(Lamp { at: m.at - behind, reach: 110., color: vec3(6., 3.2, 1.4) * flown.power() });
         }
         let film = self.replay.plays();
         let burning = self.planes.iter().filter(|p| p.doing & doing::BOOST != 0 && (film || p.slot != self.me));
@@ -1255,46 +1270,5 @@ impl Game {
         steer(&self.flight, aim, stick);
         stick.throttle = 0.9;
         stick.boost = self.fuel > 3. && self.target.is_some();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dogfight_rules::planes::PLANES;
-
-    /// Hold the arrow keys for some seconds. Gives how far the plane turned and climbed.
-    fn hold(pull: Vec2, seconds: f32) -> (f32, f32, Flight) {
-        let mut flight = Flight::new(vec3(0., 1000., 0.), Vec3::NEG_Z, 230.);
-        let mut turned = 0.;
-        for _ in 0..(seconds * 120.) as u32 {
-            let before = flight.forward().with_y(0.).normalize();
-            let mut stick = Stick { throttle: 0.9, ..Stick::default() };
-            easy_steer(&flight, key_aim(&flight, pull), &mut stick);
-            flight.step(&PLANES[0], &stick, 1. / 120.);
-            assert!(flight.up().y > -0.05, "upside down");
-            turned += before.cross(flight.forward().with_y(0.).normalize()).dot(Vec3::NEG_Y);
-        }
-        (turned, flight.at.y - 1000., flight)
-    }
-
-    #[test]
-    fn a_turn_with_the_keys_keeps_its_height() {
-        for side in [-1., 1.] {
-            let (turned, climbed, _) = hold(vec2(0.62 * side, 0.), 6.);
-            assert!(turned * side > 1.5, "{turned}");
-            assert!(climbed.abs() < 90., "{climbed}");
-        }
-    }
-
-    #[test]
-    fn up_climbs_and_down_dives_without_ever_tipping_over() {
-        let (_, climbed, _) = hold(vec2(0., 0.62), 8.);
-        assert!(climbed > 700., "{climbed}");
-        let (_, climbed, _) = hold(vec2(0., -0.62), 2.);
-        assert!(climbed < -100., "{climbed}");
-        // Both keys at once climb in a turn.
-        let (turned, climbed, _) = hold(vec2(0.5, 0.45), 3.);
-        assert!(turned > 0.5 && climbed > 100., "{turned} {climbed}");
     }
 }

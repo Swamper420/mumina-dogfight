@@ -1,7 +1,7 @@
 //! Pilots without a player.
 
 use dogfight_rules::flight::{Stick, steer};
-use dogfight_rules::message::{Slot, doing};
+use dogfight_rules::message::{RADAR_SITE, Slot, doing};
 use dogfight_rules::planes::plane;
 use dogfight_rules::{Random, gun, lead, missile, smooth};
 use glam::{Vec3, vec3};
@@ -18,6 +18,7 @@ pub struct Brain {
     away: Vec3,
     /// Seconds with the target in the missile's sight.
     lock: f32,
+    site_lock: f32,
     reload: f32,
     /// Until it notices a missile again.
     calm: f32,
@@ -43,6 +44,7 @@ impl Brain {
             breaking: 0.,
             away: Vec3::X,
             lock: 0.,
+            site_lock: 0.,
             reload: 6.,
             calm: 0.,
             error: Vec3::ZERO,
@@ -71,7 +73,7 @@ impl Brain {
             (s.slot, cost + after.count() as f32 * 1400.)
         });
         self.target = near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(slot, _)| slot);
-        self.bored = 5. + self.dice.roll() * 7.;
+        self.bored = 10. + self.dice.roll() * 8.;
     }
 
     pub fn think(&mut self, game: &mut Dogfight, i: usize, seconds: f32) -> Acts {
@@ -94,7 +96,29 @@ impl Brain {
         let mut aim = forward.with_y(0.).normalize_or(Vec3::X);
         let mut fire = false;
 
-        if let Some(j) = target {
+        // The first two surviving attack bots fly the objective. Others cover them.
+        let raid = game.strike.is_some_and(|s| s.attackers == me.team)
+            && (target.is_none()
+                || game.seats[..i].iter().filter(|s| s.alive && s.team == me.team && s.brain.is_some()).count() < 2);
+        if raid {
+            let delta = game.settings.map.layout().radar() - at;
+            let far = delta.length();
+            aim = (delta + Vec3::Y * 180.).normalize_or(forward);
+            stick.boost = far > 4700.;
+            if far < 1450. {
+                // Extend past the runway to leave room for another pass.
+                aim = forward.with_y(0.25).normalize_or(Vec3::Y);
+            }
+            if (1000. ..missile::RANGE).contains(&far) && forward.angle_between(delta) < missile::CONE {
+                self.site_lock += seconds;
+                if self.site_lock > missile::LOCK_SECONDS && self.reload <= 0. && me.missiles >= 1. {
+                    acts.missile = Some(RADAR_SITE);
+                    self.reload = 2.8 - skill * 0.45;
+                }
+            } else {
+                self.site_lock = 0.;
+            }
+        } else if let Some(j) = target {
             let foe = &game.seats[j];
             let place = foe.place(game.now);
             let far = place.distance(at);
@@ -112,24 +136,24 @@ impl Brain {
             }
             let straight = forward.angle_between(ahead - at);
             self.burst = if self.burst > 0. { self.burst - seconds } else { self.burst };
-            if far < 1050. && straight < 0.075 && self.breaking <= 0. {
+            if far < gun::RANGE && straight < 0.075 && self.breaking <= 0. {
                 fire = true;
                 // Closer, straighter and better pilots hit more.
-                let chance = (1.1 - far / 1250.).min(1.) * (1. - straight / 0.085) * (0.7 + 0.35 * skill);
+                let chance = (1.2 - far / gun::RANGE).min(1.) * (1. - straight / 0.085) * (0.7 + 0.35 * skill);
                 let rounds = gun::RATE * seconds * chance;
                 self.burst = self.burst.max(0.) + rounds;
                 if self.burst >= 1. {
                     acts.hit = Some((foe.slot, self.burst.floor()));
-                    self.burst = 0.;
+                    self.burst = self.burst.fract();
                 }
             }
             let sight = place - at;
-            if far > 500. && far < missile::RANGE * 0.8 && forward.angle_between(sight) < missile::CONE * 0.8 {
+            if far > 500. && far < missile::RANGE && forward.angle_between(sight) < missile::CONE {
                 self.lock += seconds;
-                if self.lock > 3.4 - skill * 0.8 && self.reload < 0. {
+                if self.lock > missile::LOCK_SECONDS + (2. - skill) * 0.5 && self.reload < 0. {
                     acts.missile = Some(foe.slot);
                     self.lock = 0.;
-                    self.reload = 20. - skill * 5. + self.dice.roll() * 9.;
+                    self.reload = missile::RELOAD + (2. - skill) * 3. + self.dice.roll() * 5.;
                 }
             } else {
                 self.lock = 0.;
@@ -190,8 +214,15 @@ impl Brain {
             stick.boost = stick.boost && danger < 0.4;
         }
 
+        // Trade some turn rate for speed before the wings run out of lift.
+        let energy = me.flight.speed() / plane.corner_speed(at.y);
+        if energy < 0.95 {
+            stick.brake = false;
+            stick.throttle = 1.;
+            stick.boost = true;
+        }
         steer(&me.flight, aim, &mut stick);
-        let limit = 0.72 + 0.12 * skill + danger * 0.3;
+        let limit = (0.72 + 0.12 * skill) * smooth(0.42, 0.82, energy) + danger;
         stick.pitch = stick.pitch.clamp(-limit, limit);
         let boosts = stick.boost;
         let braking = stick.brake;

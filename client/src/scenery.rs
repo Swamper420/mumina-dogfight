@@ -135,6 +135,29 @@ pub fn stand(land: &Land, models: &[Model]) -> Vec<(usize, Thing)> {
     all
 }
 
+/// The array sweeps over a striped tower until the final impact.
+pub fn radar(things: &mut Vec<(usize, Thing)>, at: Vec3, remaining: u8, seconds: f32) {
+    let grey = vec3(0.35, 0.38, 0.4);
+    let orange = vec3(1., 0.24, 0.025);
+    let base = at - Vec3::Y * 54.;
+    things.push(block(base, Quat::IDENTITY, vec3(44., 10., 44.), grey * 0.5, 1.));
+    if remaining == 0 {
+        return;
+    }
+    for i in 0..4 {
+        let color = if i % 2 == 0 { orange } else { Vec3::splat(0.85) };
+        things.push(block(base + Vec3::Y * (10. + i as f32 * 10.), Quat::IDENTITY, vec3(15., 10., 15.), color, 3.));
+    }
+    let turn = Quat::from_rotation_y(seconds * 1.3);
+    for i in -2..=2 {
+        let angle = i as f32 * 0.25;
+        let centre = at + turn * vec3(44. * angle.sin(), -5., 44. * (angle.cos() - 1.));
+        let facing = turn * Quat::from_rotation_y(angle);
+        things.push(block(centre, facing, vec3(11., 16., 3.), grey, 5.));
+        things.push(block(centre + Vec3::Y * 16., facing, vec3(11., 2., 3.), orange, 5.));
+    }
+}
+
 fn block(at: Vec3, turn: Quat, size: Vec3, color: Vec3, seed: f32) -> (usize, Thing) {
     let mut thing = Thing::new(at, turn, size, color);
     thing.state[3] = seed;

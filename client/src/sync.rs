@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use dogfight_rules::flight::GRAVITY;
 use dogfight_rules::message::{MissileNow, Now, Slot, World};
 use glam::{Quat, Vec3};
 
@@ -17,9 +18,12 @@ pub struct Seen {
     pub velocity: Vec3,
     /// How it turns around its own axes, in radians per second.
     pub rates: Vec3,
+    pub load: f32,
     pub doing: u8,
     pub throttle: u8,
     pub health: u8,
+    /// On their racks.
+    pub missiles: u8,
 }
 
 impl Seen {
@@ -95,15 +99,20 @@ impl Sync {
             let velocity = from.pose.velocity.lerp(to.pose.velocity, t);
             let (before, after) = (from.pose.turn(), to.pose.turn());
             let after = if before.dot(after) < 0. { -after } else { after };
+            let turn = before.slerp(after, t);
+            // The nose can pitch up without the flight path following it.
+            let force = (to.pose.velocity - from.pose.velocity) / (long * GRAVITY) + Vec3::Y;
             Seen {
                 slot: to.slot,
                 at: from.pose.at.lerp(to.pose.at, t) + velocity * late,
-                turn: from.pose.turn().slerp(to.pose.turn(), t),
+                turn,
+                load: force.dot(turn * Vec3::Y),
                 velocity,
                 rates: (before.inverse() * after).to_scaled_axis() / long,
                 doing: to.doing,
                 throttle: to.throttle,
                 health: to.health,
+                missiles: to.missiles,
             }
         };
         b.planes.iter().map(mix).collect()
@@ -138,9 +147,22 @@ mod tests {
                 doing: 0,
                 throttle: 100,
                 health: 100,
+                missiles: 4,
             }],
             missiles: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_remote_cobra_does_not_turn_pitch_rate_into_g_force() {
+        let mut sync = Sync::default();
+        for (t, angle) in [(0, 0.), (33, 0.1)] {
+            let mut frame = world(t);
+            frame.planes[0].pose = Pose::new(Vec3::ZERO, Quat::from_rotation_x(angle), Vec3::NEG_Z * 160.);
+            sync.hear(frame, f64::from(t));
+        }
+        let p = sync.planes(DELAY + 16.)[0];
+        assert!(p.rates.x > 2. && (p.load - 1.).abs() < 0.01);
     }
 
     #[test]

@@ -11,7 +11,8 @@ use zune_jpeg::JpegDecoder;
 pub struct Corner {
     pub at: [i16; 4],
     pub normal: [i8; 4],
-    /// A point it turns around, and the direction of the hinge.
+    /// A point it turns around, and the direction of the hinge. Miku has no hinges and keeps her place
+    /// on the pictures here, see `tools/miku.py`.
     pub hinge: [i16; 4],
     pub axis: [i8; 4],
     /// By how many degrees for each of `Thing::controls`.
@@ -30,13 +31,19 @@ pub struct Model {
 }
 
 /// Models after the aircraft, which come first.
-pub const CARRIER: usize = 8;
-pub const MISSILE: usize = 9;
-pub const SHARD: usize = 10;
-pub const BOX: usize = 11;
-pub const HOUSE: usize = 12;
-pub const MAST: usize = 13;
-pub const ROTOR: usize = 14;
+pub const CARRIER: usize = dogfight_rules::planes::PLANES.len();
+pub const MISSILE: usize = CARRIER + 1;
+pub const SHARD: usize = MISSILE + 1;
+pub const BOX: usize = SHARD + 1;
+pub const HOUSE: usize = BOX + 1;
+pub const MAST: usize = HOUSE + 1;
+pub const ROTOR: usize = MAST + 1;
+pub const MIKU: usize = ROTOR + 1;
+/// With fewer triangles, for bullets.
+pub const MINI_MIKU: usize = MIKU + 1;
+pub const GOOSE: usize = MINI_MIKU + 1;
+/// Holds a missile. One high, from the middle of the missile up to the plane.
+pub const PYLON: usize = GOOSE + 1;
 
 fn number<const N: usize>(bytes: &mut &[u8]) -> [u8; N] {
     let (head, tail) = bytes.split_at(N);
@@ -74,12 +81,9 @@ impl Maker<'_> {
     }
 }
 
-pub fn models() -> (Vec<Corner>, Vec<Model>) {
-    use glam::vec3;
-    let mut bytes: &[u8] = include_bytes!("../../../assets/models.bin");
+/// Add what one of the files has.
+fn unpack(mut bytes: &[u8], corners: &mut Vec<Corner>, models: &mut Vec<Model>) {
     let many = u32::from_le_bytes(number(&mut bytes));
-    let mut corners: Vec<Corner> = Vec::new();
-    let mut models = Vec::new();
     for _ in 0..many {
         let scale = f32::from_le_bytes(number(&mut bytes));
         let count = u32::from_le_bytes(number(&mut bytes));
@@ -93,6 +97,13 @@ pub fn models() -> (Vec<Corner>, Vec<Model>) {
         let top = f32::from(top) / 32_767. * scale;
         models.push(Model { first: first as u32, count, scale, top });
     }
+}
+
+pub fn models() -> (Vec<Corner>, Vec<Model>) {
+    use glam::vec3;
+    let mut corners: Vec<Corner> = Vec::new();
+    let mut models = Vec::new();
+    unpack(include_bytes!("../../../assets/models.bin"), &mut corners, &mut models);
     let first = corners.len();
     let mut m = Maker { corners: &mut corners, first, scale: 2. };
     // A missile: a tube, a point and two sets of fins.
@@ -104,6 +115,10 @@ pub fn models() -> (Vec<Corner>, Vec<Model>) {
         m.quad(ring(i, 0.1, 1.6), ring(i + 1, 0.1, 1.6), ring(i + 1, 0.1, -1.3), ring(i, 0.1, -1.3), 7);
         m.triangle([ring(i, 0.1, -1.3), ring(i + 1, 0.1, -1.3), vec3(0., 0., -1.9)], 8);
         m.triangle([ring(i + 1, 0.1, 1.6), ring(i, 0.1, 1.6), vec3(0., 0., 1.6)], 2);
+    }
+    // A yellow band: live.
+    for i in 0..8 {
+        m.quad(ring(i, 0.103, -0.75), ring(i + 1, 0.103, -0.75), ring(i + 1, 0.103, -0.85), ring(i, 0.103, -0.85), 10);
     }
     for i in 0..4 {
         for (z, long, wide) in [(1.6, 0.6, 0.42), (-0.6, 0.35, 0.26)] {
@@ -172,7 +187,88 @@ pub fn models() -> (Vec<Corner>, Vec<Model>) {
         m.quad(a, b, at(0.004, 1.), at(-0.012, 1.), 14);
     }
     models.push(m.done());
+    unpack(include_bytes!("../../../assets/miku/models.bin"), &mut corners, &mut models);
+    models.push(goose(&mut corners));
+    models.push(pylon(&mut corners));
     (corners, models)
+}
+
+// Extrude a counterclockwise outline. The positive Z end faces the chase camera.
+impl Maker<'_> {
+    fn prism(&mut self, outline: &[(f32, f32)], from: f32, to: f32, mat: i16) {
+        let v = |i: usize, z| glam::vec3(outline[i].0, outline[i].1, z);
+        for i in 0..outline.len() {
+            let j = (i + 1) % outline.len();
+            self.quad(v(i, from), v(j, from), v(j, to), v(i, to), mat);
+            if i > 0 && j != 0 {
+                self.triangle([v(0, to), v(i, to), v(j, to)], mat);
+                self.triangle([v(0, from), v(j, from), v(i, from)], mat);
+            }
+        }
+    }
+
+    fn badge(&mut self, centre: glam::Vec3, size: glam::Vec3, mat: i16) {
+        let glam::Vec3 { x, y, z } = centre;
+        let glam::Vec3 { x: w, y: h, z: d } = size;
+        let b = w.min(h) * 0.46;
+        self.prism(
+            &[
+                (x - w + b, y - h),
+                (x + w - b, y - h),
+                (x + w, y - h + b),
+                (x + w, y + h - b),
+                (x + w - b, y + h),
+                (x - w + b, y + h),
+                (x - w, y + h - b),
+                (x - w, y - h + b),
+            ],
+            z - d,
+            z + d,
+            mat,
+        );
+    }
+}
+
+fn pylon(corners: &mut Vec<Corner>) -> Model {
+    use glam::vec3;
+    let mut m = Maker { first: corners.len(), corners, scale: 1. };
+    // Seen from the side: longer where it meets the plane, and swept.
+    let side = |x: f32| [vec3(x, 0.2, -0.45), vec3(x, 0.2, 0.7), vec3(x, 1., 0.95), vec3(x, 1., -0.75)];
+    let (left, right) = (side(-0.055), side(0.055));
+    m.quad(left[0], left[1], left[2], left[3], 12);
+    m.quad(right[3], right[2], right[1], right[0], 12);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        m.quad(left[j], left[i], right[i], right[j], 12);
+    }
+    m.done()
+}
+
+fn goose(corners: &mut Vec<Corner>) -> Model {
+    use glam::vec3;
+    let mut m = Maker { first: corners.len(), corners, scale: 1. };
+    m.badge(vec3(0., 0., 0.07), vec3(0.077, 0.07, 0.29), 7);
+    m.badge(vec3(0., 0.04, -0.33), vec3(0.034, 0.035, 0.18), 16);
+    m.badge(vec3(0., 0.07, -0.53), vec3(0.052, 0.047, 0.076), 16);
+    m.badge(vec3(0., 0.055, -0.63), vec3(0.038, 0.022, 0.043), 15);
+    for side in [-1., 1.] {
+        let start = m.corners.len();
+        let p = |x: f32, y, z| vec3(x * side, y, z);
+        let a = p(0., 0., -0.10);
+        let b = p(0.44, 0.10, -0.19);
+        let c = p(0.55, 0.08, 0.12);
+        let d = p(0., 0., 0.24);
+        let tip = p(1., -0.08, 0.24);
+        m.quad(a, b, c, d, 7);
+        m.quad(d, c, b, a, 7);
+        m.triangle([b, tip, c], 16);
+        m.triangle([c, tip, b], 16);
+        for v in &mut m.corners[start..] {
+            v.axis[2] = 127;
+            v.moves[0] = (side * 44.) as i8;
+        }
+    }
+    m.done()
 }
 
 /// A picture for the graphics card with all its smaller sizes.
@@ -229,6 +325,17 @@ pub fn ground() -> (Vec<Picture>, Vec<Picture>) {
     }
     let read = |all: [&[u8]; 5]| all.map(Picture::jpeg).into_iter().collect();
     (read(pictures!("Diffuse")), read(pictures!("nor_gl")))
+}
+
+/// Miku's clothes, boots, hair and face, in the order of their materials.
+pub fn miku() -> [Picture; 4] {
+    [
+        include_bytes!("../../../assets/miku/0.jpg").as_slice(),
+        include_bytes!("../../../assets/miku/1.jpg"),
+        include_bytes!("../../../assets/miku/2.jpg"),
+        include_bytes!("../../../assets/miku/3.jpg"),
+    ]
+    .map(Picture::jpeg)
 }
 
 /// Smooth noise from 0 to 1.
@@ -356,9 +463,16 @@ mod tests {
     #[test]
     fn models_are_whole_and_as_long_as_the_rules_say() {
         let (corners, models) = models();
-        assert_eq!(models.len(), ROTOR + 1);
+        assert_eq!(models.len(), PYLON + 1);
         let end = models.last().unwrap();
         assert_eq!(corners.len() as u32, end.first + end.count);
+        // The light one is for the many bullets.
+        assert!(models[MINI_MIKU].count * 2 < models[MIKU].count);
+        for model in &models[MIKU..=MINI_MIKU] {
+            let mine = &corners[model.first as usize..][..model.count as usize];
+            assert!(mine.iter().all(|c| (17..21).contains(&c.at[3]) && c.moves == [0; 4]));
+        }
+        assert!(miku().iter().all(|p| p.side == 256));
         for (plane, model) in PLANES.iter().zip(&models) {
             let mine = &corners[model.first as usize..][..model.count as usize];
             let nose = mine.iter().map(|c| c.at[2]).min().unwrap();

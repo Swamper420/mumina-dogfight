@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use dogfight_rules::flight::Stick;
 use glam::{Vec2, vec2};
 use mumina_arcade_sdk::{Button, ClientEvent, PointerKind};
 
@@ -20,6 +21,7 @@ pub enum Pad {
     Flare,
     Boost,
     Brake,
+    Maneuver,
     Look,
     Menu,
     /// Along with a missile.
@@ -28,11 +30,12 @@ pub enum Pad {
 
 /// Buttons for thumbs: where from the right and bottom (or the left and top, when negative), and
 /// their size, in points.
-pub const PADS: [(Pad, Vec2, f32, &str); 8] = [
+pub const PADS: [(Pad, Vec2, f32, &str); 9] = [
     (Pad::Gun, vec2(104., 118.), 56., "GUN"),
     (Pad::Missile, vec2(226., 78.), 43., "MISSILE"),
     (Pad::Flare, vec2(222., 184.), 35., "FLARE"),
     (Pad::Boost, vec2(88., 246.), 43., "BOOST"),
+    (Pad::Maneuver, vec2(330., 166.), 41., ""),
     (Pad::Brake, vec2(322., 66.), 33., "BRAKE"),
     (Pad::Look, vec2(-128., -36.), 22., "VIEW"),
     (Pad::Menu, vec2(-52., -36.), 26., "MENU"),
@@ -43,17 +46,16 @@ pub fn pad_at(place: Vec2, size: Vec2) -> Vec2 {
     vec2(if place.x < 0. { -place.x } else { size.x - place.x }, if place.y < 0. { -place.y } else { size.y - place.y })
 }
 
-/// How far a thumb moves for a full turn, in points.
+/// How far a thumb moves for full deflection, in points.
 pub const STICK: f32 = 74.;
 
 #[derive(Default)]
 pub struct Controls {
     /// In points.
     pub mouse: Option<Vec2>,
-    /// Where the arrow keys pull, to the right and up. Builds up while they are held.
-    pub arrows: Vec2,
-    /// The same for rolling to the right, with arrows or letters, and for the rudder.
-    pub hands: Vec2,
+    /// Smoothed keyboard inputs, right and up, plus rudder.
+    axes: Vec2,
+    rudder: f32,
     held: HashSet<String>,
     fingers: HashMap<u32, (Hold, Vec2)>,
     /// Since the last picture.
@@ -98,22 +100,32 @@ impl Controls {
     pub fn let_go(&mut self) {
         self.held.clear();
         self.fingers.clear();
-        self.arrows = Vec2::ZERO;
+        self.axes = Vec2::ZERO;
+        self.rudder = 0.;
     }
 
     /// Keys are on or off, but a short touch should only move the nose a little.
     pub fn step(&mut self, seconds: f32) {
         let key = |name: &str| f32::from(u8::from(self.held.contains(name)));
-        let both = |a: f32| a.clamp(-1., 1.);
         let goal = vec2(key("ArrowRight") - key("ArrowLeft"), key("ArrowUp") - key("ArrowDown"));
-        let hands = vec2(both(goal.x + key("d") - key("a")), key("e") - key("q"));
+        let roll = (goal.x + key("d") - key("a")).clamp(-1., 1.);
         let slide = |now: f32, goal: f32| {
             // Letting go or turning around is quicker than pulling.
             let pace = if goal * now > 0. || now == 0. { 5.5 } else { 13. };
             now + (goal - now).clamp(-pace * seconds, pace * seconds)
         };
-        self.arrows = vec2(slide(self.arrows.x, goal.x), slide(self.arrows.y, goal.y));
-        self.hands = vec2(slide(self.hands.x, hands.x), slide(self.hands.y, hands.y));
+        self.axes = vec2(slide(self.axes.x, roll), slide(self.axes.y, goal.y));
+        self.rudder = slide(self.rudder, key("e") - key("q"));
+    }
+
+    /// The thumb and keys directly control roll and pitch. Give the centre
+    /// of the thumb stick finer control for small aiming corrections.
+    pub fn flight_stick(&self, climb: bool) -> Stick {
+        let axes = self.stick().map_or(self.axes, |(from, to)| {
+            let pull = ((to - from) * vec2(1., -1.) / STICK).clamp_length_max(1.);
+            pull * (0.35 + 0.65 * pull.length())
+        });
+        Stick { roll: axes.x * 0.52, pitch: if climb { axes.y } else { -axes.y }, yaw: self.rudder, ..Stick::default() }
     }
 
     fn mouse(&mut self, kind: PointerKind, at: Vec2, button: Button) {
@@ -214,18 +226,43 @@ mod tests {
         let mut controls = Controls { scale: 1., size: vec2(1000., 500.), flying: true, ..Controls::default() };
         controls.hear(&key(true, "ArrowLeft"));
         controls.step(0.05);
-        assert!(controls.arrows.x < -0.1 && controls.arrows.x > -0.4, "{}", controls.arrows);
+        assert!(controls.axes.x < -0.1 && controls.axes.x > -0.4, "{}", controls.axes);
         for _ in 0..20 {
             controls.step(0.05);
         }
-        assert_eq!(controls.arrows, vec2(-1., 0.));
+        assert_eq!(controls.axes, vec2(-1., 0.));
         controls.hear(&key(false, "ArrowLeft"));
         for _ in 0..5 {
             controls.step(0.05);
         }
-        assert_eq!(controls.arrows, Vec2::ZERO);
+        assert_eq!(controls.axes, Vec2::ZERO);
         controls.hear(&finger(0, PointerKind::Down, 10., 10.));
         assert!(controls.mouse.is_none() && controls.taps.is_empty() && !controls.gun());
+    }
+
+    #[test]
+    fn thumb_roll_and_pitch_are_independent_and_release_to_neutral() {
+        let mut controls = Controls { scale: 1., size: vec2(1000., 500.), flying: true, ..Controls::default() };
+        controls.hear(&finger(1, PointerKind::Down, 200., 300.));
+        controls.hear(&finger(1, PointerKind::Move, 200. + STICK, 300.));
+        let bank = controls.flight_stick(false);
+        assert!(bank.roll > 0. && bank.pitch == 0. && bank.yaw == 0.);
+        controls.hear(&finger(1, PointerKind::Move, 200., 300. + STICK));
+        assert_eq!(controls.flight_stick(false).pitch, 1.);
+        assert_eq!(controls.flight_stick(true).pitch, -1.);
+        assert_eq!(controls.flight_stick(false).roll, 0.);
+        controls.hear(&finger(1, PointerKind::Up, 200., 300. + STICK));
+        assert_eq!(controls.flight_stick(false), Stick::default());
+    }
+
+    #[test]
+    fn holding_the_maneuver_pad_does_not_cancel_it_next_frame() {
+        let mut controls = Controls { scale: 1., size: vec2(1200., 560.), flying: true, ..Controls::default() };
+        controls.hear(&finger(1, PointerKind::Down, 870., 394.));
+        assert!(controls.hit(&["j"], Some(Pad::Maneuver)));
+        controls.done();
+        assert!(controls.pad(Pad::Maneuver));
+        assert!(!controls.hit(&["j"], Some(Pad::Maneuver)));
     }
 
     #[test]

@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 
-use dogfight_rules::flight::STALL;
 use dogfight_rules::land::Land;
 use dogfight_rules::message::{Mode, Stage, Winner, doing};
 use dogfight_rules::{EDGE, Random, gun, lead, smooth};
@@ -20,6 +19,7 @@ const FLAK: f32 = 2600.;
 
 pub struct Battle {
     dice: Random,
+    pub flock: crate::birds::Flock,
     /// Something burns there the whole time.
     fires: Vec<Vec3>,
     /// How far away others were, and whether they came closer. Missiles count from 1000.
@@ -44,6 +44,7 @@ impl Battle {
             at.with_y(land.ground(at.x, at.z).max(0.) + 2.)
         };
         Self {
+            flock: Default::default(),
             dice: Random(0x00F1_AC00_57A7),
             fires: scenery::towns(land).into_iter().step_by(2).map(burns).collect(),
             passing: HashMap::new(),
@@ -68,6 +69,7 @@ impl Battle {
         (self.deaf, self.wet, self.flash, self.glitch) = (0., 0., 0., 0.);
         self.health = 100.;
         self.passing.clear();
+        self.flock = Default::default();
     }
 }
 
@@ -112,6 +114,12 @@ impl Game {
         if flying {
             self.feel(seconds);
             self.talk();
+            if self.stage.fighting()
+                && self.battle.flock.step(&self.gfx.land, self.flight.at, self.flight.velocity, seconds)
+            {
+                self.tower("The geese have filed a complaint.");
+            }
+            self.tower_watch();
         } else {
             self.sounds.body(0., 0., 0., self.battle.deaf);
         }
@@ -134,7 +142,7 @@ impl Game {
 
     /// Carriers fire at the planes of the other team. It never hits, missiles and guns do that.
     fn shell(&mut self, seconds: f32) {
-        let fighting = self.settings.mode == Mode::Teams && matches!(self.stage, Stage::Fight { .. });
+        let fighting = self.settings.mode != Mode::Alone && self.stage.fighting();
         let battle = &mut self.battle;
         battle.shells += seconds;
         if !fighting || battle.shells < 0.17 {
@@ -247,13 +255,17 @@ impl Game {
     /// The ground comes closer too quickly.
     pub fn pull_up(&self) -> bool {
         let above = |at: Vec3| at.y - self.gfx.land.surface(at);
-        let later = above(self.flight.at + self.flight.velocity * 2.4);
-        // Flying low is fine as long as it stays the same height.
-        later < 25. && later < above(self.flight.at) - 6.
+        let now = above(self.flight.at);
+        let warning = self.flight.pull_up_time(self.plane());
+        // Also sample nearer terrain so a ridge doesn't hide below the predicted path.
+        [0.8, 1.6, 2.4, warning].into_iter().any(|time| {
+            let later = above(self.flight.at + self.flight.velocity * time);
+            later < 25. && later < now - 6.
+        })
     }
 
     pub fn stalls(&self) -> bool {
-        self.flight.speed() < STALL + 10.
+        self.flight.speed() < self.plane().stall_speed(self.flight.at.y) * 1.12
     }
 
     pub fn leaving(&self) -> bool {

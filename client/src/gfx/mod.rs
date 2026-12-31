@@ -25,7 +25,7 @@ use pipes::{MOST_WOODS, Pipes, WIDE_SHADOW_SIDE};
 use targets::Targets;
 
 const NEAR: f32 = 0.6;
-const MOST_THINGS: usize = 1024;
+const MOST_THINGS: usize = 1536;
 const MOST_DOTS: usize = 8192;
 const MOST_BEAMS: usize = 6144;
 const MOST_FOGS: usize = 48;

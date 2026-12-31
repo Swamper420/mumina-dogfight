@@ -315,6 +315,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
     let colors = pictures(device, queue, &colors, Format::Rgba8UnormSrgb);
     let bumps = pictures(device, queue, &bumps, Format::Rgba8Unorm);
     let plates = pictures(device, queue, &super::plating::plates(), Format::Rgba8Unorm);
+    let miku = pictures(device, queue, &assets::miku(), Format::Rgba8UnormSrgb);
     let shadow_map = |side| {
         let shadow = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -350,6 +351,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
             texture_type(soft, View::D2Array, false),
             texture_type(wgpu::TextureSampleType::Depth, View::D2, false),
+            texture_type(soft, View::D2Array, false),
         ],
     );
     let view = wgpu::BindingResource::TextureView;
@@ -370,6 +372,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             wgpu::BindingResource::Sampler(&compares),
             view(&view_of(&plates, View::D2Array)),
             view(&wide_shadow_view),
+            view(&view_of(&miku, View::D2Array)),
         ],
     );
     Grounds { layout, group, shadow_view, wide_shadow_view, heights, relief, daylight }

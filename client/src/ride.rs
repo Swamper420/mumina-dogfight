@@ -1,6 +1,6 @@
 //! Along with our own missile, while the key is held.
 
-use dogfight_rules::message::{MissileNow, Stage};
+use dogfight_rules::message::MissileNow;
 use dogfight_rules::smooth;
 use glam::{Vec2, Vec3, vec2};
 
@@ -25,7 +25,7 @@ pub struct Ride {
 impl Game {
     /// The last of our missiles that still flies.
     pub fn own_missile(&self) -> Option<MissileNow> {
-        self.sync.missiles(self.now).into_iter().rfind(|m| m.from == self.me)
+        self.launches.flown.iter().filter(|m| m.known).map(|m| m.now).rfind(|m| m.from == self.me)
     }
 
     /// Whether the camera sits in our own cockpit.
@@ -35,12 +35,12 @@ impl Game {
 
     /// Move the camera with the missile. False when there is none, or nobody wants to see it.
     pub fn follow_missile(&mut self, seconds: f32) -> bool {
-        let fighting = matches!(self.stage, Stage::Fight { .. });
+        let fighting = self.stage.fighting();
         let wants = fighting && (self.controls.key(&["z", "b"]) || self.controls.pad(Pad::Ride));
         let had = self.ride.is_some();
         self.ride.take_if(|ride| !wants || ride.gone > STAY);
-        let missiles = self.sync.missiles(self.now);
-        let own = || missiles.iter().filter(|m| m.from == self.me);
+        let me = self.me;
+        let own = || self.launches.flown.iter().filter(|m| m.known).map(|m| m.now).filter(|m| m.from == me);
         let now = match &self.ride {
             Some(ride) => own().find(|m| m.id == ride.id),
             None if wants && !had => own().next_back(),

@@ -256,3 +256,268 @@ fn only_the_host_can_move_the_battle_and_late_joiners_get_the_map() {
     say(&mut game, 1, &ToServer::Set(Settings { map: Map::Island, ..valley }));
     assert_eq!(game.land.map, Map::Island);
 }
+
+fn strike_duel() -> Dogfight {
+    let mut game = Dogfight::start(None);
+    game.settings.planes = 0;
+    game.settings.mode = Mode::Strike;
+    game.event(ServerEvent::Join(player(1)));
+    game.event(ServerEvent::Join(player(2)));
+    say(&mut game, 1, &ToServer::Fly { plane: 0 });
+    let now = run(&mut game, 0, 7);
+    assert_eq!(game.stage, Stage::Ready { launch_ms: None });
+    say(&mut game, 2, &ToServer::Fly { plane: 1 });
+    run(&mut game, now, 6);
+    assert_eq!(game.stage, Stage::Strike);
+    assert!(game.seats.iter().all(|s| s.alive));
+    heard();
+    game
+}
+
+#[test]
+fn strike_is_untimed_swaps_sides_and_stops_at_three_wins() {
+    let mut game = strike_duel();
+    game.now += 60 * 60_000;
+    game.change_stage();
+    assert_eq!(game.stage, Stage::Strike);
+    let mut wins = [0, 0];
+    for (n, team) in [0_u8, 1, 1, 0, 0].into_iter().enumerate() {
+        let strike = game.strike.unwrap();
+        assert_eq!(strike.attackers, (n % 2) as u8);
+        assert_eq!(strike.remaining, 3);
+        assert_eq!(strike.wins, wins);
+        assert_eq!(game.stage, Stage::Strike);
+        say(&mut game, u32::from(2 - team), &ToServer::Crash);
+        game.change_stage();
+        wins[usize::from(team)] += 1;
+        assert_eq!(game.strike.unwrap().wins, wins);
+        assert_eq!(game.strike.unwrap().finished(), n == 4);
+        let Stage::Over { until_ms, winner } = game.stage else { panic!("no result") };
+        assert_eq!(winner, Winner::Team(team));
+        assert_eq!(game.seats[0].won, n == 4);
+        game.now = until_ms;
+        game.change_stage();
+        assert!(game.seats.iter().all(|s| s.alive));
+    }
+    assert_eq!(game.strike.unwrap().wins, [0, 0]);
+}
+
+#[test]
+fn strike_reserves_late_and_eliminated_pilots_for_the_next_launch() {
+    let mut game = strike_duel();
+    game.event(ServerEvent::Join(player(3)));
+    say(&mut game, 3, &ToServer::Fly { plane: 2 });
+    assert!(!game.seats[2].alive);
+    game.event(ServerEvent::Leave(2));
+    game.change_stage();
+    assert!(matches!(game.stage, Stage::Over { winner: Winner::Team(0), .. }));
+    game.event(ServerEvent::Join(player(4)));
+    say(&mut game, 4, &ToServer::Fly { plane: 4 });
+    let start = u64::from(game.now);
+    let now = run(&mut game, start, 9);
+    assert!(game.seats.iter().all(|s| s.alive));
+    say(&mut game, 1, &ToServer::Crash);
+    run(&mut game, now, 6);
+    say(&mut game, 1, &ToServer::Fly { plane: 6 });
+    assert!(!game.seats[0].alive);
+    assert_eq!(game.stage, Stage::Strike);
+    say(&mut game, 4, &ToServer::Crash);
+    game.change_stage();
+    let Stage::Over { until_ms, .. } = game.stage else { panic!("no result") };
+    game.now = until_ms;
+    game.change_stage();
+    assert_eq!(game.seats[0].plane, 6);
+    assert!(game.seats.iter().all(|s| s.alive));
+}
+
+#[test]
+fn only_attacker_missile_impacts_destroy_the_site() {
+    use dogfight_rules::message::RADAR_SITE;
+    let mut game = strike_duel();
+    let site = game.settings.map.layout().radar();
+    let delta = vec3(0., 500., 2000.);
+    let launch = ToServer::Missile { at: Some(RADAR_SITE) };
+    say(&mut game, 1, &launch);
+    assert!(game.shots.is_empty(), "too far");
+    for seat in &mut game.seats {
+        seat.flight = Flight::new(site + delta, -delta, 240.);
+        seat.heard_at = game.now;
+    }
+    say(&mut game, 2, &launch);
+    assert!(game.shots.is_empty(), "defenders cannot target the site");
+    let mut now = u64::from(game.now);
+    for _ in 0..3 {
+        say(&mut game, 1, &launch);
+        now = run(&mut game, now, 1);
+    }
+    assert_eq!(game.strike.unwrap().remaining, 3);
+    run(&mut game, now, 5);
+    assert_eq!(game.strike.unwrap().remaining, 0);
+    assert!(game.seats.iter().all(|s| s.alive));
+    assert!(matches!(game.stage, Stage::Over { winner: Winner::Team(0), .. }));
+}
+
+#[test]
+fn strike_bots_can_destroy_the_radar_on_every_map() {
+    for map in dogfight_rules::land::Map::ALL {
+        let mut game = Dogfight::start(None);
+        game.settings.map = map;
+        game.land = map.coarse();
+        game.settings.mode = Mode::Strike;
+        game.settings.planes = 2;
+        game.event(ServerEvent::Join(player(1)));
+        game.strike.as_mut().unwrap().attackers = 1;
+        say(&mut game, 1, &ToServer::Fly { plane: 0 });
+        let mut now = 0;
+        for _ in 0..120 {
+            now = run(&mut game, now, 1);
+            heard();
+            if matches!(game.stage, Stage::Over { .. }) {
+                break;
+            }
+        }
+        assert_eq!(game.strike.unwrap().remaining, 0, "{map:?}");
+    }
+}
+
+#[test]
+fn strike_launch_paths_clear_the_terrain() {
+    let mut game = Dogfight::start(None);
+    for map in dogfight_rules::land::Map::ALL {
+        let land = map.detailed();
+        game.settings.map = map;
+        let site = map.layout().radar();
+        assert!((site.y - land.surface(site) - 54.).abs() < 5.);
+        for attack in [true, false] {
+            for x in [-1300., 0., 1300.] {
+                for z in [-1300., 0., 1300.] {
+                    let (at, to) = game.strike_spawn(attack, vec3(x, -325., z));
+                    let direction = (to - at).with_y(0.).normalize();
+                    for i in 0..50 {
+                        let p = at + direction * (i as f32 * 100.);
+                        assert!(p.y > land.surface(p) + 300., "{map:?} {p}");
+                        assert!(!Dogfight::outside(p), "{map:?} {p}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn full_strike_roster_keeps_bots_in_place_and_never_relaunches_them() {
+    let mut game = Dogfight::start(None);
+    game.settings.planes = MOST_PLANES as u8;
+    game.settings.mode = Mode::Strike;
+    game.event(ServerEvent::Join(player(1)));
+    say(&mut game, 1, &ToServer::Fly { plane: 0 });
+    run(&mut game, 0, 6);
+    let roster = |game: &Dogfight| game.seats.iter().filter(|s| s.alive).map(|s| (s.slot, s.team)).collect::<Vec<_>>();
+    let original = roster(&game);
+    assert_eq!(original.len(), MOST_PLANES);
+    game.event(ServerEvent::Join(player(2)));
+    say(&mut game, 2, &ToServer::Fly { plane: 0 });
+    assert_eq!(roster(&game), original);
+    game.crash(1);
+    game.now += 6000;
+    game.fly_bots(0.033);
+    assert!(!game.seats[1].alive);
+    assert_eq!(roster(&game).len(), MOST_PLANES - 1);
+    for i in 0..game.seats.len() {
+        if game.seats[i].alive && game.seats[i].team == 1 {
+            game.crash(i);
+        }
+    }
+    game.change_stage();
+    game.now += OVER_MS;
+    game.change_stage();
+    assert_eq!(roster(&game).len(), MOST_PLANES);
+    assert!(game.seats.iter().any(|s| s.player == Some(2) && s.alive));
+}
+
+#[test]
+fn strike_host_can_cancel_launch_and_return_to_timed_play() {
+    let mut game = Dogfight::start(None);
+    game.event(ServerEvent::Join(player(1)));
+    let settings = Settings { mode: Mode::Strike, ..game.settings };
+    say(&mut game, 1, &ToServer::Set(settings));
+    say(&mut game, 1, &ToServer::Fly { plane: 0 });
+    let now = run(&mut game, 0, 2);
+    assert!(matches!(game.stage, Stage::Ready { launch_ms: Some(_) }));
+    say(&mut game, 1, &ToServer::StandDown);
+    let now = run(&mut game, now, 6);
+    assert_eq!(game.stage, Stage::Ready { launch_ms: None });
+    assert!(game.seats.iter().all(|s| !s.alive));
+    say(&mut game, 1, &ToServer::Fly { plane: 0 });
+    let now = run(&mut game, now, 6);
+    assert_eq!(game.stage, Stage::Strike);
+    say(&mut game, 1, &ToServer::Set(Settings::default()));
+    run(&mut game, now, 1);
+    assert!(matches!(game.stage, Stage::Fight { .. }));
+    assert_eq!(game.strike, None);
+    say(&mut game, 1, &ToServer::Fly { plane: 0 });
+    assert!(game.seats.iter().all(|s| s.alive));
+}
+
+#[test]
+fn match_report_prices_each_plane_and_counts_only_accepted_launches() {
+    use dogfight_rules::message::{MatchStats, WRITE_OFF};
+    let mut game = duel();
+    let mut start = u64::from(game.now);
+    for plane in [0, 8] {
+        assert_eq!(game.seats[0].plane, plane);
+        for _ in 0..3 {
+            say(&mut game, 1, &ToServer::Missile { at: None });
+            say(&mut game, 1, &ToServer::Flare);
+        }
+        say(&mut game, 1, &ToServer::Crash);
+        start = run(&mut game, start, 4);
+        say(&mut game, 1, &ToServer::Fly { plane: 8 });
+    }
+    game.stage = Stage::Fight { until_ms: game.now };
+    game.change_stage();
+    game.tell_roster();
+    let pilot = heard()
+        .into_iter()
+        .rev()
+        .find_map(|m| match m {
+            ToClient::Roster { pilots, stage: Stage::Over { .. }, .. } => pilots.into_iter().find(|p| p.slot == 0),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(pilot.stats.deaths, 2);
+    assert_eq!(pilot.stats.crashes, 2);
+    assert_eq!(pilot.stats.claims, WRITE_OFF[0] + WRITE_OFF[8]);
+    assert_eq!(pilot.stats.missiles, 2);
+    assert_eq!(pilot.stats.flares, 2);
+    game.restart();
+    assert_eq!(game.seats[0].stats, MatchStats::default());
+}
+
+#[test]
+fn strike_report_survives_side_changes_and_resets_after_the_match() {
+    let mut game = strike_duel();
+    for round in 1..=3 {
+        game.down(1, Some(0), Weapon::Gun);
+        game.change_stage();
+        assert_eq!(game.seats[0].stats.kills, round);
+        assert_eq!(game.seats[1].stats.deaths, round);
+        assert_eq!(game.seats[1].stats.claims, round * dogfight_rules::message::WRITE_OFF[1]);
+        game.now += OVER_MS;
+        game.change_stage();
+    }
+    assert!(game.seats.iter().all(|s| s.stats == Default::default()));
+}
+
+#[test]
+fn battle_modifiers_are_host_only_and_do_not_restart_the_round() {
+    let mut game = strike_duel();
+    let before = game.settings;
+    let new = Settings { no_hud: true, disco: false, miku: true, ..before };
+    say(&mut game, 2, &ToServer::Set(new));
+    assert_eq!(game.settings, before);
+    say(&mut game, 1, &ToServer::Set(new));
+    assert_eq!(game.settings, new);
+    assert_eq!(game.stage, Stage::Strike);
+    assert!(game.seats.iter().all(|s| s.alive));
+}

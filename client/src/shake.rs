@@ -1,13 +1,9 @@
 //! What flying does to the pilot's head: it hangs on a spring and gets pushed around by the
 //! forces of the flight, and trembles where the ride is rough.
 
-use dogfight_rules::flight::Flight;
+use dogfight_rules::flight::{Flight, GRAVITY, sound_speed};
 use dogfight_rules::smooth;
 use glam::{Vec3, vec3};
-
-const GRAVITY: f32 = 9.8;
-/// Metres per second at which the air stops making way.
-pub const SOUND: f32 = 343.;
 
 /// What makes the ride rough besides the flight itself.
 #[derive(Clone, Copy, Default)]
@@ -94,9 +90,10 @@ impl Shake {
         self.clock += seconds;
         self.shock *= (-2.9 * seconds).exp();
 
-        // What pushes the pilot into the seat, without what gravity does all the time.
+        // Specific force in the cockpit, relative to sitting upright at one g.
         let before = self.last.replace(flight.velocity).unwrap_or(flight.velocity);
-        let felt = flight.turn.inverse() * ((flight.velocity - before) / seconds);
+        let force = (flight.velocity - before) / seconds + Vec3::Y * GRAVITY;
+        let felt = flight.turn.inverse() * force - Vec3::Y * GRAVITY;
         let felt = felt.clamp_length_max(14. * GRAVITY) / GRAVITY;
         self.force += (felt - self.force) * (1. - (-13. * seconds).exp());
 
@@ -120,7 +117,7 @@ impl Shake {
         let pull = flight.load().abs();
         // Air that lets go of the wings, first a flutter and then a hammering.
         let mut rumble = smooth(4.5, 10.5, pull) * 0.85;
-        rumble += (1. - (speed - SOUND).abs() / 24.).max(0.) * 0.55;
+        rumble += (1. - (speed - sound_speed(flight.at.y)).abs() / 24.).max(0.) * 0.55;
         rumble += smooth(130., 12., rough.height) * self.fast * 0.42;
         rumble += (flight.power - 1.).max(0.) * 0.16;
         rumble += smooth(105., 72., speed) * 0.7;
