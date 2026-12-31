@@ -270,6 +270,10 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f) -> vec3f {
         }
         default: { color = in.paint.rgb; rough = 0.9; glow = in.paint.rgb * in.state.x; }
     }
+    // Snow settles on the upper faces of houses and hangars.
+    if winter() && (in.material == 11 || in.material == 13) {
+        color = mix(color, vec3f(0.74, 0.80, 0.86), smoothstep(0.35, 0.85, in.normal.y));
+    }
     // Soot and bare metal where it was hit.
     if in.state.y > 0.01 && in.material != 11 {
         let deep = puff(p / 6.3 + in.state.w) * 0.8 + puff(p / 1.7) * 0.28 + 0.14 + in.state.y * 0.42;

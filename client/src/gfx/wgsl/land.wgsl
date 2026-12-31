@@ -87,16 +87,24 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     let fx = dpx.xz * size;
     let fy = dpy.xz * size;
 
-    let snowy = smoothstep(960., 1230., p.y + (patchy - 0.5) * 420. + (speckle - 0.5) * 160.) * smoothstep(0.52, 0.76, n.y);
+    let snowline = smoothstep(960., 1230., p.y + (patchy - 0.5) * 420. + (speckle - 0.5) * 160.);
+    let snowy = select(snowline, 1., winter()) * smoothstep(0.52, 0.76, n.y);
     let steep = 1. - smoothstep(0.66, 0.83, n.y + (speckle - 0.5) * 0.16);
     let sandy = select(1. - smoothstep(1.6, 6.5, p.y + (speckle - 0.5) * 5.), 0., valley());
     let dry = smoothstep(180., 760., p.y + (patchy - 0.5) * 500.);
 
-    var c = layer(flat_uv, fx, fy, GRASS, blend) * vec3f(0.92, 1.0, 0.72);
-    if dry > 0. {
+    // Reuse the mountain snow down to sea level. The steepest cliffs stay bare.
+    let base = select(GRASS, SNOW, winter());
+    var c = layer(flat_uv, fx, fy, base, blend);
+    if winter() {
+        c *= vec3f(0.90, 0.96, 1.04) * (0.84 + 0.23 * patchy + 0.14 * speckle);
+    } else {
+        c *= vec3f(0.92, 1.0, 0.72);
+    }
+    if dry > 0. && !winter() {
         c = mix(c, layer(flat_uv * 0.8, fx * 0.8, fy * 0.8, MEADOW, blend) * vec3f(0.95, 0.9, 0.85), dry);
     }
-    var tilt = bump(flat_uv, fx, fy, GRASS).xy;
+    var tilt = bump(flat_uv, fx, fy, base).xy;
     if steep > 0. {
         let k = 1. / 47.;
         let x = layer(p.zy * k, dpx.zy * k, dpy.zy * k, CLIFF, blend);
@@ -110,18 +118,20 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
         let bz = bump(p.xy * k, dpx.xy * k, dpy.xy * k, CLIFF);
         tilt = mix(tilt, mix(bz, bx, w) * 1.6, steep);
     }
-    if sandy > 0. {
+    if sandy > 0. && !winter() {
         let sand = layer(flat_uv, fx, fy, SAND, blend) * vec3f(1.45, 1.3, 1.05);
         let wet = 1. - 0.45 * (1. - smoothstep(0.2, 1.6, p.y));
         c = mix(c, sand * wet, sandy);
     }
-    if snowy > 0. {
+    if snowy > 0. && !winter() {
         c = mix(c, layer(flat_uv, fx, fy, SNOW, blend) * vec3f(1.12, 1.16, 1.25), snowy);
         tilt = mix(tilt, bump(flat_uv, fx, fy, SNOW) * 0.5, snowy);
     }
     // Woods too far away for single trees.
-    let wood = baked.a * smoothstep(0.55, 1.05, far / s.quality.z) * (1. - steep);
-    c = mix(c, vec3f(0.030, 0.056, 0.020) * (0.6 + speckle * 1.2), clamp(wood * 1.5, 0., 0.92));
+    let distant = smoothstep(0.55, 1.05, far / s.quality.z);
+    let wood = baked.a * select(distant, mix(0.6, 1., distant), winter()) * (1. - steep);
+    let canopy = select(vec3f(0.030, 0.056, 0.020), vec3f(0.115, 0.16, 0.19), winter());
+    c = mix(c, canopy * (0.6 + speckle * 1.2), clamp(wood * 1.5, 0., 0.92));
     var lake = 0.;
     if valley() {
         let road = smoothstep(0.52, 0.83, baked.b);
@@ -130,8 +140,8 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
         // Mapped parcels vary from green pasture to grain. 98 is the
         // default crop value where only satellite land cover is available.
         let crop = mix(vec3f(1.20, 1.71, 0.78), vec3f(2.93, 1.93, 0.90), smoothstep(0.33, 0.43, baked.b));
-        c *= mix(vec3f(1.08, 1.16, 0.94), crop, farm);
-        c = mix(c, vec3f(0.155, 0.148, 0.135), road);
+        c *= select(mix(vec3f(1.08, 1.16, 0.94), crop, farm), vec3f(0.85 + 0.17 * farm), winter());
+        c = mix(c, select(vec3f(0.155, 0.148, 0.135), vec3f(0.20, 0.225, 0.25), winter()), road);
         c = mix(c, vec3f(0.012, 0.042, 0.048), lake);
         tilt *= 1. - max(road, lake);
     }

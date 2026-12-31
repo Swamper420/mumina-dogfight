@@ -29,7 +29,8 @@ struct Scene {
     wide: mat4x4f,
     scorch: array<vec4f, 8>, // burnt ground: near x and z, radius, and how much still glows
     field: vec4f, // runway x, z, angle and width of the map in metres
-    bases: array<vec4f, 2>, // x, z, angle. The w flags mean inland map and carrier bases, respectively.
+    bases: array<vec4f, 2>, // x, z, angle
+    flags: vec4f,    // valley, carrier bases, winter, unused
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 @group(0) @binding(1) var tiles: sampler;
@@ -50,8 +51,9 @@ struct Scene {
 const DAYLIGHT = vec3f(4.3, 3.35, 2.35);
 // Colour of lightning.
 const BOLT = vec3f(0.62, 0.70, 1.05);
-fn valley() -> bool { return s.bases[0].w > 0.5; }
-fn carriers() -> bool { return s.bases[1].w > 0.5; }
+fn valley() -> bool { return s.flags.x > 0.5; }
+fn carriers() -> bool { return s.flags.y > 0.5; }
+fn winter() -> bool { return s.flags.z > 0.5; }
 const PI = 3.14159265;
 
 fn sky(d: vec3f) -> vec3f {

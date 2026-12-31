@@ -85,6 +85,7 @@ struct Scene {
     scorch: [Vec4; 8],
     field: Vec4,
     bases: [Vec4; 2],
+    flags: Vec4,
 }
 
 /// One copy of a model.
@@ -298,6 +299,10 @@ impl Gfx {
         self.pipes.shine(&self.queue, &self.land, sky, self.air.sun.truncate());
     }
 
+    pub fn sky(&self) -> Sky {
+        self.sky
+    }
+
     /// Another time of day, or other weather.
     pub fn set_sky(&mut self, sky: Sky) {
         if self.sky == sky {
@@ -363,16 +368,16 @@ impl Gfx {
         let steps = quality.pick([18., 26., 36., 64.]);
         let trees = quality.pick([500., 900., 1500., 2100.]) * if touch { 0.6 } else { 1. };
         let layout = self.land.map.layout();
+        let flag = |on: bool| f32::from(u8::from(on));
         Scene {
             field: Vec4::new(layout.field.x, layout.field.z, layout.field_turn, layout.size),
-            bases: [0, 1].map(|i| {
-                Vec4::new(
-                    layout.bases[i].x,
-                    layout.bases[i].z,
-                    layout.turns[i],
-                    f32::from(u8::from(if i == 0 { self.land.map != Map::Island } else { layout.carriers })),
-                )
-            }),
+            bases: [0, 1].map(|i| Vec4::new(layout.bases[i].x, layout.bases[i].z, layout.turns[i], 0.)),
+            flags: Vec4::new(
+                flag(self.land.map != Map::Island),
+                flag(layout.carriers),
+                flag(self.sky == Sky::Winter),
+                0.,
+            ),
             view: matrix,
             back: matrix.inverse(),
             shade,

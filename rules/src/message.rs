@@ -59,15 +59,16 @@ pub enum Sky {
     Sunset,
     Night,
     Storm,
+    Winter,
 }
 
 impl Sky {
-    pub const ALL: [Self; 5] = [Self::Varied, Self::Day, Self::Sunset, Self::Night, Self::Storm];
+    pub const ALL: [Self; 6] = [Self::Varied, Self::Day, Self::Sunset, Self::Night, Self::Storm, Self::Winter];
 
     /// What it is in this round.
     #[must_use]
     pub fn in_round(self, round: usize) -> Self {
-        let turns = [Self::Day, Self::Sunset, Self::Storm, Self::Night];
+        let turns = [Self::Day, Self::Sunset, Self::Storm, Self::Night, Self::Winter];
         if self == Self::Varied { turns[round % turns.len()] } else { self }
     }
 }

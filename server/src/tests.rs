@@ -133,6 +133,25 @@ fn teleporting_and_nonsense_are_ignored() {
 }
 
 #[test]
+fn winter_rotates_and_can_be_selected_for_every_round() {
+    let cycle = Sky::ALL.len() - 1;
+    for sky in Sky::ALL.iter().skip(1) {
+        assert_eq!((0..cycle).filter(|&i| Sky::Varied.in_round(i) == *sky).count(), 1);
+    }
+    assert_eq!(Sky::Varied.in_round(cycle), Sky::Day);
+    let mut game = duel();
+    let winter = Settings { sky: Sky::Winter, ..game.settings };
+    say(&mut game, 1, &ToServer::Set(winter));
+    assert_eq!(game.settings, winter);
+    let now = run(&mut game, 1000, 1);
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { sky: Sky::Winter, .. })));
+    game.stage = Stage::Fight { until_ms: game.now };
+    run(&mut game, now, 16);
+    assert!(game.fighting());
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { sky: Sky::Winter, .. })));
+}
+
+#[test]
 fn rounds_end_and_aces_are_remembered() {
     let mut game = duel();
     game.seats[0].kills = 3;

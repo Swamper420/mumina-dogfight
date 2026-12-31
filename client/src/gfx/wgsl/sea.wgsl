@@ -101,7 +101,9 @@ fn mirrored(p: vec3f, m: vec3f, far: f32, steps: i32) -> vec4f {
     let n = normalize(vec3f(slope.x, sqrt(max(1. - dot(slope, slope), 0.02)), slope.y));
     let speckle = puff(vec3f(q.xz / 260., 0.63));
     var c = mix(vec3f(0.085, 0.092, 0.038), vec3f(0.17, 0.135, 0.075), smoothstep(180., 760., q.y));
-    c = mix(c, vec3f(0.030, 0.056, 0.020), baked.a * 0.8);
+    if winter() { c = vec3f(0.75, 0.81, 0.88); }
+    let forest = select(vec3f(0.030, 0.056, 0.020), vec3f(0.115, 0.16, 0.19), winter());
+    c = mix(c, forest, baked.a * 0.8);
     c = mix(c, vec3f(0.34, 0.33, 0.32) * (0.6 + speckle * 0.7), 1. - smoothstep(0.66, 0.83, n.y));
     c = mix(c, vec3f(0.85), smoothstep(1000., 1200., q.y) * smoothstep(0.52, 0.76, n.y));
     let lit = textureSampleLevel(daylight, once, map, 0.);
@@ -136,6 +138,19 @@ fn wake(p: vec2f, base: vec2f, turn: f32) -> f32 {
     let inside = max(abs(p.x), abs(p.z)) < s.field.w * 0.5 - 20.;
     if valley() && !inside { return vec4f(haze(vec3f(0.), d, far), 1.); }
     let map = on_land(p.xz);
+    // Wind-scoured river ice. Keep a channel open around the carriers.
+    if winter() && valley() {
+        let reach = min(distance(p.xz, s.bases[0].xy), distance(p.xz, s.bases[1].xy));
+        let drift = puff(vec3f(p.xz / vec2f(190., 540.), 0.36));
+        if !carriers() || reach > 280. + 200. * drift {
+            let frost = smoothstep(0.37, 0.76, drift * 0.74 + puff(vec3f(p.xz / 47., 0.61)) * 0.26);
+            let ice = mix(vec3f(0.09, 0.19, 0.26), vec3f(0.51, 0.64, 0.75), frost);
+            let up = vec3f(0., 1., 0.);
+            let shade = textureSampleLevel(daylight, once, map, 0.).r * wide_shadow(d * far, up);
+            let lit = sky_ambient(up) + s.sunlight.rgb * s.sun.y * shade * cloud_shadow(p);
+            return vec4f(haze(ice * lit, d, far), 1.);
+        }
+    }
     // What one pixel covers, longer the flatter it is looked at.
     let ahead = normalize(d.xz + vec2f(0.00001));
     let pixel = far * s.lens.w;

@@ -573,7 +573,7 @@ impl Game {
             self.camera.jump(&self.flight);
         }
         #[cfg(feature = "demo")]
-        for (key, sky) in ["1", "2", "3", "4"].into_iter().zip(&dogfight_rules::message::Sky::ALL[1..]) {
+        for (key, sky) in ["1", "2", "3", "4", "6"].into_iter().zip(&dogfight_rules::message::Sky::ALL[1..]) {
             if hit(&[key], None) {
                 self.gfx.set_sky(*sky);
                 tell(&ToServer::Set(Settings { sky: *sky, ..self.settings }));
@@ -1166,7 +1166,7 @@ impl Game {
         vapour::scraps(eye, &mut dots);
         let clock = (self.now / 1000.) as f32;
         let air = self.gfx.air;
-        self.weather.paint(air.rim.w, clock, &mut beams, &mut dots);
+        self.weather.paint(self.gfx.sky(), clock, &mut beams, &mut dots);
         weather::beacons(&self.gfx.land, eye, air.sunlight.w, clock, &mut dots);
         let fogs = self.effects.take_fogs();
         let mut lamps: Vec<Lamp> = Vec::new();

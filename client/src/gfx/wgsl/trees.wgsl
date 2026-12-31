@@ -44,7 +44,11 @@ const SIDE = 13.;
     let lit = textureSampleLevel(daylight, once, map, 0.);
     let sun = lit.r * deep_shadow(near + p, 1) * cloud_shadow(near + s.eye.xyz) * (max(dot(n, s.sun.xyz), 0.) * 0.85 + 0.10);
     let inner = select(0.45, 1., corner == 2u) * (0.75 + 0.18 * f32(cone));
-    let tint = mix(vec3f(0.030, 0.062, 0.022), vec3f(0.075, 0.095, 0.022), q.y * r.y);
+    var tint = mix(vec3f(0.030, 0.062, 0.022), vec3f(0.075, 0.095, 0.022), q.y * r.y);
+    if winter() {
+        let frost = select(0.09, 0.60, corner == 2u) * (0.6 + r.y * 0.6);
+        tint = mix(tint, vec3f(0.70, 0.79, 0.86), frost);
+    }
     out.near = near + p;
     out.color = tint * (s.sunlight.rgb * sun + sky_ambient(n) * lit.g) * inner * 1.25;
     out.at = s.view * vec4f(out.near, 1.);

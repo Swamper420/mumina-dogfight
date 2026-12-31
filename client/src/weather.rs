@@ -1,7 +1,8 @@
-//! What comes out of the sky: rain, lightning and thunder. And the lamps on runways, ships and
+//! What comes out of the sky: snow, rain, lightning and thunder. And the lamps on runways, ships and
 //! towers that show the way when it is dark.
 
 use dogfight_rules::land::Land;
+use dogfight_rules::message::Sky;
 use dogfight_rules::{Random, smooth};
 use glam::{Quat, Vec3, Vec4, vec3};
 
@@ -10,7 +11,7 @@ use crate::game::Game;
 use crate::gfx::{Beam, Dot, View};
 use crate::sound::Cue;
 
-/// Metres of rain around the eye.
+/// Metres of precipitation around the eye.
 const AROUND: f32 = 48.;
 /// Drops never fall out of blue air.
 const CLOUDS: f32 = 1750.;
@@ -76,7 +77,10 @@ impl Weather {
     }
 
     /// Everything of this moment. `light` is how bright lightning is.
-    pub fn paint(&self, rain: f32, seconds: f32, beams: &mut Vec<Beam>, dots: &mut Vec<Dot>) {
+    pub fn paint(&self, sky: Sky, seconds: f32, beams: &mut Vec<Beam>, dots: &mut Vec<Dot>) {
+        if !matches!(sky, Sky::Storm | Sky::Winter) {
+            return;
+        }
         let light = self.light();
         if let Some(bolt) = &self.bolt {
             let color = Vec4::new(30., 36., 58., 0.) * light;
@@ -97,19 +101,24 @@ impl Weather {
             let color = [0.9 * light, 1.1 * light, 1.9 * light, 0.];
             dots.push(Dot { at: bolt.top, size: 1500., color, more: [0., 0., GLOW, 0.] });
         }
-        let rain = rain * smooth(CLOUDS + 350., CLOUDS - 100., self.eye.y);
-        if rain > 0.02 {
-            self.drops(rain, light, seconds, beams);
+        let density = smooth(CLOUDS + 350., CLOUDS - 100., self.eye.y);
+        if density > 0.02 {
+            self.drops(sky == Sky::Winter, density, light, seconds, beams);
         }
     }
 
     /// Drops hang on a grid that falls and repeats, so nothing has to be remembered. Each is drawn
     /// as the streak that it leaves on film.
-    fn drops(&self, rain: f32, light: f32, seconds: f32, beams: &mut Vec<Beam>) {
-        let fall = vec3(5., -11., 2.5);
-        let streak = (fall - self.velocity).clamp_length_max(330.) * 0.0125;
+    fn drops(&self, snow: bool, density: f32, light: f32, seconds: f32, beams: &mut Vec<Beam>) {
+        // Shorter, wider glints reveal flakes even at flying speed.
+        let (fall, exposure, width, tint) = if snow {
+            (vec3(3., -1.7, 1.4), 0.002, 0.026, Vec4::new(1.9, 2.1, 2.4, 0.))
+        } else {
+            (vec3(5., -11., 2.5), 0.0125, 0.011, Vec4::new(0.80, 0.92, 1.06, 0.))
+        };
+        let streak = (fall - self.velocity).clamp_length_max(330.) * exposure;
         let mut dice = Random(0x0D20_9B1E_55A3);
-        for _ in 0..(900. * rain) as u32 {
+        for _ in 0..(900. * density) as u32 {
             let home = vec3(dice.roll(), dice.roll(), dice.roll()) * AROUND;
             let apart = (home + fall * seconds - self.eye).rem_euclid(Vec3::splat(AROUND)) - AROUND / 2.;
             let far = apart.length();
@@ -117,10 +126,10 @@ impl Weather {
             if shows < 0.01 {
                 continue;
             }
-            let color = (Vec4::new(0.80, 0.92, 1.06, 0.) * shows * (1. + light * 3.)).to_array();
+            let color = (tint * shows * (1. + light * 3.)).to_array();
             let (a, b) = (self.eye + apart - streak * 0.5, self.eye + apart + streak * 0.5);
             let more = [LINE, 0., 0., 0.];
-            beams.push(Beam { a: a.extend(0.011), b: b.extend(0.011), color_a: color, color_b: color, more });
+            beams.push(Beam { a: a.extend(width), b: b.extend(width), color_a: color, color_b: color, more });
         }
     }
 }
@@ -252,6 +261,8 @@ impl Game {
             if view.eye.y < CLOUDS + 200. {
                 self.battle.wet = self.battle.wet.max(0.40 * rain);
             }
+        } else {
+            self.weather.bolt = None;
         }
         // Everything shows it, not only the bolt.
         self.gfx.air.core.w = self.weather.light() * 1.1;
@@ -292,15 +303,18 @@ mod tests {
     }
 
     #[test]
-    fn it_rains_only_below_the_clouds() {
+    fn rain_and_snow_stay_below_the_clouds_and_within_budget() {
         let mut weather = Weather::new();
-        let mut rain = |high: f32| {
+        let mut count = |sky, high: f32| {
             weather.eye = Vec3::Y * high;
             let mut beams = Vec::new();
-            weather.paint(1., 3., &mut beams, &mut Vec::new());
+            weather.paint(sky, 3., &mut beams, &mut Vec::new());
             beams.len()
         };
-        assert!(rain(400.) > 150);
-        assert_eq!(rain(3000.), 0);
+        for sky in [Sky::Storm, Sky::Winter] {
+            assert!((150..=900).contains(&count(sky, 400.)));
+            assert_eq!(count(sky, 3000.), 0);
+        }
+        assert_eq!(count(Sky::Day, 400.), 0);
     }
 }
