@@ -71,10 +71,11 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
 
     let map = on_land(p.xz);
     let baked = textureSampleGrad(relief, once, map, dpx.xz / s.field.w, dpy.xz / s.field.w);
+    var river = false;
     if valley() && p.y < 11. && baked.b < 0.45 {
         // Blend in the next coarser mask to round off steps along narrow bends.
         let bank = mix(baked.b, textureSampleLevel(relief, once, map, 1.).b, 0.56);
-        if bank < 0.25 { discard; }
+        river = bank < 0.25;
     }
     let slope = baked.xy * 2. - 1.;
     var n = normalize(vec3f(slope.x, sqrt(max(1. - dot(slope, slope), 0.02)), slope.y));
@@ -200,5 +201,9 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
         let spark = step(0.985, cell.x) * smoothstep(0.93, 1., sin(cell.y * 90. + dot(d, vec3f(140., 90., 170.))));
         c += s.sunlight.rgb * lit.r * spark * snowy * smoothstep(700., 150., far) * 1.6;
     }
-    return vec4f(haze(c + vec3f(5.5, 1.15, 0.16) * embers, d, far), 1.);
+    let color = haze(c + vec3f(5.5, 1.15, 0.16) * embers, d, far);
+    // Only here at the very end: with a discard further up, AMD's Vulkan driver
+    // for Windows loses the graphics card as soon as a valley comes into view.
+    if river { discard; }
+    return vec4f(color, 1.);
 }
