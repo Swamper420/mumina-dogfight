@@ -18,7 +18,6 @@ use crate::battlefield::Battle;
 use crate::camera::Camera;
 use crate::controls::{Controls, Pad};
 use crate::effects::{Effects, flame, vapour};
-use crate::gfx::assets::{MIKU, MISSILE};
 use crate::gfx::ui::Page;
 use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Thing};
 use crate::launches::{self, Launches, Load};
@@ -1151,15 +1150,7 @@ impl Game {
             let (m, power) = (&flown.now, flown.power());
             let way = m.velocity.normalize_or(Vec3::X);
             let miku = self.settings.miku;
-            let turn = gfx::towards(way);
-            if miku {
-                // Upright, and looking back at whoever rides along.
-                let tilt = (self.now as f32 * 0.006 + f32::from(m.id)).sin() * 0.16;
-                let turn = turn * Quat::from_rotation_z(tilt);
-                things.push((MIKU, Thing::new(m.at, turn, Vec3::splat(2.4), Vec3::ONE)));
-            } else {
-                things.push((MISSILE, Thing::new(m.at, flown.turn, Vec3::splat(launches::SIZE), Vec3::ONE)));
-            }
+            things.push(launches::missile(m.at, flown.turn, 1., miku, eye));
             // Until the motor lights it only falls.
             if power <= 0. {
                 continue;
@@ -1168,7 +1159,8 @@ impl Game {
             // Its fire would blind a camera right behind it.
             let near = flown.known && self.ride.as_ref().is_some_and(|ride| ride.id == m.id);
             let (power, glow) = if near { (0.30 * power, 1.1) } else { (1.3 * power, 7. * power.sqrt()) };
-            let exhaust = if miku { m.at - turn * Vec3::Y * 2.5 } else { m.at + flown.turn * Vec3::Z * launches::TAIL };
+            let tail = if miku { launches::MIKU_TAIL } else { launches::TAIL };
+            let exhaust = m.at + flown.turn * Vec3::Z * tail;
             let (beam, mut dot) = flame(exhaust, -way, 0.3, power, (flown.key % 1000) as f32);
             dot.size = glow;
             beams.push(beam);

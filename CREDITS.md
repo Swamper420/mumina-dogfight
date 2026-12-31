@@ -9,7 +9,7 @@ The code, the island and the F-22, MiG-31, Su-35S and Su-57 meshes are made for 
 
 ## Miku mode (CC BY 4.0, Sketchfab)
 
-- ["Miku PDE (With Bones)"](https://sketchfab.com/3d-models/miku-pde-with-bones-3c61af36882346c68a495e4b514f659b) by [zHairezt](https://sketchfab.com/zHairezt), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Converted for this game, with a second mesh of fewer triangles and smaller pictures.
+- ["Miku PDE (With Bones)"](https://sketchfab.com/3d-models/miku-pde-with-bones-3c61af36882346c68a495e4b514f659b) by [zHairezt](https://sketchfab.com/zHairezt), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Converted for this game, with lighter meshes, smaller pictures, and the arms lowered for missiles.
 - Hatsune Miku is a character of Crypton Future Media, INC., [piapro.net](https://piapro.net). This game is not affiliated with or endorsed by them.
 
 ## Sounds and music (CC0, OpenGameArt)

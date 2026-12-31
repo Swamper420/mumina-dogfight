@@ -111,14 +111,21 @@ impl Camera {
     }
 
     /// Right behind a missile. `first` when it wasn't followed before.
-    pub fn ride(&mut self, at: Vec3, way: Vec3, first: bool, seconds: f32) {
+    /// `high` looks over the back of Miku instead of along a missile.
+    pub fn ride(&mut self, at: Vec3, way: Vec3, high: bool, first: bool, seconds: f32) {
         let tremble = self.shake.watch(seconds) * self.strength;
         self.fov += (1.12 - self.fov) * towards(5., seconds);
         self.direction = if first { way } else { self.direction.lerp(way, towards(7., seconds)).normalize_or(way) };
         let d = self.direction;
         let side = d.cross(Vec3::Y).normalize_or(Vec3::X);
         self.up = Vec3::Y;
-        self.look(at - d * 7.5 + side.cross(d) * 1.9 + side * 1.1, d + tremble, Vec3::Y);
+        let over = side.cross(d);
+        if high {
+            let eye = at - d * 4.2 + over * 5. + side * 0.8;
+            self.look(eye, (at + d * 7. - eye).normalize_or(d) + tremble, Vec3::Y);
+        } else {
+            self.look(at - d * 7.5 + over * 1.9 + side * 1.1, d + tremble, Vec3::Y);
+        }
     }
 
     /// Away from where the missile hit.

@@ -63,7 +63,7 @@ impl Game {
             let ground = self.gfx.land.surface(self.camera.view.eye) + 4.;
             self.camera.back_off(ride.at, ride.way, ground, seconds);
         } else {
-            self.camera.ride(ride.at, ride.way, !had, seconds);
+            self.camera.ride(ride.at, ride.way, self.settings.miku, !had, seconds);
         }
         true
     }

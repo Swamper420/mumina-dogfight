@@ -39,8 +39,10 @@ pub const HOUSE: usize = BOX + 1;
 pub const MAST: usize = HOUSE + 1;
 pub const ROTOR: usize = MAST + 1;
 pub const MIKU: usize = ROTOR + 1;
-/// With fewer triangles, for bullets.
-pub const MINI_MIKU: usize = MIKU + 1;
+/// The same from afar.
+pub const FAR_MIKU: usize = MIKU + 1;
+/// For bullets and flares, with the arms out.
+pub const MINI_MIKU: usize = FAR_MIKU + 1;
 pub const GOOSE: usize = MINI_MIKU + 1;
 /// Holds a missile. One high, from the middle of the missile up to the plane.
 pub const PYLON: usize = GOOSE + 1;
@@ -466,8 +468,14 @@ mod tests {
         assert_eq!(models.len(), PYLON + 1);
         let end = models.last().unwrap();
         assert_eq!(corners.len() as u32, end.first + end.count);
-        // The light one is for the many bullets.
-        assert!(models[MINI_MIKU].count * 2 < models[MIKU].count);
+        // The light ones are for the many.
+        assert!(models[FAR_MIKU..=MINI_MIKU].iter().all(|m| m.count * 2 < models[MIKU].count));
+        // Missiles have to fit side by side.
+        let wide = |k: usize| {
+            let mine = &corners[models[k].first as usize..][..models[k].count as usize];
+            f32::from(mine.iter().map(|c| c.at[0]).max().unwrap()) / 32_767. * models[k].scale
+        };
+        assert!(wide(MIKU) < 0.42 && wide(FAR_MIKU) < 0.42 && wide(MINI_MIKU) > 0.7, "{}", wide(MIKU));
         for model in &models[MIKU..=MINI_MIKU] {
             let mine = &corners[model.first as usize..][..model.count as usize];
             assert!(mine.iter().all(|c| (17..21).contains(&c.at[3]) && c.moves == [0; 4]));
