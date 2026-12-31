@@ -14,7 +14,7 @@ use crate::sound::Cue;
 
 const SKILLS: [&str; 3] = ["Rookies", "Veterans", "Aces"];
 /// For `Sky::ALL`.
-const SKIES: [&str; Sky::ALL.len()] = ["Varied", "Day", "Sunset", "Night", "Storm", "Winter"];
+const SKIES: [&str; Sky::ALL.len()] = ["Varied", "Day", "Sunset", "Night", "Storm", "Winter", "Mist"];
 const QUALITIES: [&str; 4] = ["Low", "Medium", "High", "Ultra"];
 
 impl Game {

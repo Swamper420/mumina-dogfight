@@ -8,8 +8,10 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 
 - Twelve planes with guns, guided missiles and flares, including the F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57
 - Teams, everyone for themselves, or Strike with an airfield radar to attack or defend
-- Day, sunset, night, storm and winter, with clouds to hide in
+- Day, sunset, night, storm, winter and misty mornings, with clouds to hide in
+- Fog that gathers in the valleys and swirls behind low planes, and vapour that bursts over the wings in hard turns
 - A camera that rides along with your missile
+- Pilots under the glass, numbers on the fins and forests that throw real shadows
 - Slow-motion final kills in timed battles
 - Three maps, each with two team bases and a shared airfield for repairs
 - Keyboard on the desktop, thumbs on the phone
@@ -54,7 +56,13 @@ Follow the Torne north from Ylitornio. At the bridge, Övertorneå is on your le
 
 ![Snow falling above the frozen Torne and the border bridge at Aavasaksa](docs/winter.webp)
 
-The host can choose **Battle → Sky → Winter** on any map. From **Varied**, press **Left** once. Leave it on **Varied** to cycle through day, sunset, storm, night and winter. Snow falls below the clouds, the rivers freeze around the open water by the carriers, and the runways stay clear.
+The host can choose **Battle → Sky → Winter** on any map. From **Varied**, press **Left** twice. Leave it on **Varied** to cycle through day, sunset, storm, night, winter and mist. Snow falls below the clouds, the rivers freeze around the open water by the carriers, and the runways stay clear.
+
+### Mist
+
+![Aavasaksa standing out of the fog that fills the Torne valley](docs/mist.webp)
+
+**Battle → Sky → Mist** is an early morning with a low sun. Cold air has run down the hills and filled the valleys with fog, so only the fells and the tops of the trees stick out. Fly low and you cut a path through it that slowly closes behind you. Explosions blow holes into it. The other skies have thinner patches of fog in the same places.
 
 ## How to play
 
@@ -86,13 +94,18 @@ On a phone, move your left thumb sideways to roll and pull down to raise the nos
 
 - The missiles you have left hang under your plane, and everybody can count them. The outer ones go first. Each is pushed off its rack and falls clear before its motor lights. Racks fill up again as you reload.
 - A missile loses you if you turn hard at the last moment, or use flares.
+- A plane that blows up leaves a cloud of scrap for a few seconds. Fly through it and it hurts, friend or foe. Turn away when you see **DEBRIS**. If the scrap finishes off an enemy, whoever shot down the first plane gets the kill.
 - Fly over your team's carrier or landing strip, or the shared airfield, for repairs and faster refills of missiles and flares.
 - **CORNER** shows the speed in km/h for the fastest instantaneous level turn at your altitude. It lights up within 6% of that speed. **DEG/S** shows how fast your flight path is turning, including pulls and dives.
+- The nose does not point exactly where you go. In a hard turn it leads, and the small circle with wings shows where the plane is really headed. **AOA** is the angle between the two, up and down. It lights up when the wings have nearly no more to give, and you feel them shake.
+- Too slow, and the nose drops by itself until there is enough speed. Straight up you run out of it, slide back on your tail and fall around. Let go of the stick and wait.
 - Above corner speed, ease off the throttle or use the airbrake. Below it, ease off the stick and accelerate. Holding a hard turn costs speed. Diving brings it back.
 - The host chooses the map, mode, number of planes, bot skill and sky. Teams and Alone also have a round timer.
 - Timed battles replay the last kill in slow motion. Esc skips it.
+- Hard turns press water out of the air: first as two twisted vortices behind the wing tips, then as a cloud over the wings. It takes less in damp weather and near the clouds. High up, the engines leave contrails. All of it shows where a plane went.
 - When you break the sound barrier, the number below the speed lights up and you hear a [double boom](docs/sonic-boom.ogg).
 - Team bases shoot at enemy planes. That is only for show and never hurts anybody.
+- **Graphics** goes from Low to Ultra. High adds softer light in corners and under wings, and rays of sun between the clouds. The game lowers it by itself when it runs slowly.
 - The menu also has the quality of the graphics, turns the shaking of the camera down or off, and silences the voices.
 
 ## Strike
@@ -127,7 +140,7 @@ Press **J** or tap the named button on the right. Check the strip above the flar
 
 | Aircraft | Move | How to use it |
 |---|---|---|
-| Su-35S, Su-57 | Cobra | Fly level at least 250 m above the ground. Brake to about 550 km/h and press J. The nose pitches up to 110° relative to the flight path while the plane continues forward and slows sharply. Watch the angle of attack (AOA) and accelerate after recovery. |
+| Su-35S, Su-57 | Cobra | Fly level at least 250 m above the ground. Brake to about 550 km/h and press J. The nose pitches up to about 110° relative to the flight path while the plane continues forward and slows sharply. Watch the angle of attack (AOA) and accelerate after recovery. |
 | F-22 Raptor | Power loop | Start level between 702 and 1152 km/h with 600 m of ground clearance, below 2600 m altitude and with at least 21 seconds of boost. The jet pulls through a vertical loop on afterburner. |
 | Eurofighter, Rafale, MiG-29, MiG-21 | Aileron roll | Roll through 360° at the aircraft’s available roll rate. Allow room to lose a little height. |
 | F-15, F-14, F-4, J-20, MiG-31 | Break | Bank hard and pull for a short turn. You take over still banked. |
@@ -138,11 +151,11 @@ The [Sukhoi Cobra demonstration](https://saemobilus.sae.org/papers/analysis-su-2
 
 ## Flight model
 
-Players and bots use the same point-mass model. The stick commands lift, limited by airspeed, air density and each aircraft’s positive and negative G limits. Drag increases with speed and with the square of lift at a given airspeed. The Mach indicator, sonic boom and vapour cone use the local speed of sound.
+Players and bots use the same model. A plane has a nose and a direction of travel, and they are not the same. Lift comes from the angle of attack between them and grows until the wings stall, side force comes from sideslip, and thrust pushes along the nose. The stick talks to a flight computer, as in a modern jet: it asks for G at speed and for an angle of attack when slow, and the computer turns the nose to get it without exceeding the limits. Rolls go around the direction of travel. Rudders and tailplanes lose their grip as the air gets slow, but the F-22, Su-35S and Su-57 can still steer with their nozzles. The F-4, MiG-21, MiG-31 and F-14 rock from wing to wing near the stall. Drag increases with speed, with the square of lift at a given airspeed, and near the speed of sound. The Mach indicator, sonic boom and vapour cone use the local speed of sound.
 
 The menu shows peak instantaneous performance at sea level. In a coordinated level turn at speed `v` and load `n`, the rate in radians per second is `g × sqrt(n² − 1) / v`. The wings need enough airspeed to generate that load, as described in the [FAA Airplane Flying Handbook](https://www.faa.gov/sites/faa.gov/files/regulations_policies/handbooks_manuals/aviation/airplane_handbook/11_afh_ch10.pdf). For example, the game’s Su-35S can briefly turn at 27°/s at 670 km/h. Drag slows it down during the turn.
 
-Each plane represents a fixed combat weight. Public references include the [F-15](https://www.ang.af.mil/News/Commentaries/Article/863787/kingsley-airman-leverages-fabrication-background-to-keep-f-15s-airborne/), [Rafale](https://www.dassault-aviation.com/en/defense/rafale/specifications-and-performance-data/) and [Su-35](https://uacrussia.ru/en/aircraft/lineup/military/Su-35/) load limits and [MiG-31 low-altitude speed](https://www.aeroflight.co.uk/aircraft/types/type-details/mikoyan-gurevitch-mig-31-foxhound). Stall speeds, roll rates, thrust, drag and other airframe parameters include gameplay estimates. The nose follows the flight path except during the Cobra, which uses a timed pitch profile with reduced lift and extra drag. The model omits spins and detailed thrust vectoring.
+Each plane represents a fixed combat weight. Public references include the [F-15](https://www.ang.af.mil/News/Commentaries/Article/863787/kingsley-airman-leverages-fabrication-background-to-keep-f-15s-airborne/), [Rafale](https://www.dassault-aviation.com/en/defense/rafale/specifications-and-performance-data/) and [Su-35](https://uacrussia.ru/en/aircraft/lineup/military/Su-35/) load limits and [MiG-31 low-altitude speed](https://www.aeroflight.co.uk/aircraft/types/type-details/mikoyan-gurevitch-mig-31-foxhound). Stall speeds, roll rates, thrust, drag and other airframe parameters include gameplay estimates. The Cobra commands a timed pitch angle; lift, drag and the loss of speed follow from it. The model omits spins, changes of weight, wind and the effect of a sideslip on roll. `cargo test -p dogfight-rules planes_in_numbers -- --ignored --nocapture` prints how each plane turns and accelerates.
 
 ## Build it
 
@@ -160,7 +173,7 @@ cargo install --locked --git https://github.com/Swamper420/mumina --rev <commit>
 mumina-arcade try dogfight.mgame --seconds 10 --do 0.5:Enter --picture out.png
 ```
 
-With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead. F10 is nearly as fast as sound, F11 is in the clouds, 1 to 4 change the sky, 5 shows the last kill again, 6 selects winter, and 0 hides the instruments.
+With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itself and F1 to F6 jump to nice places, and F7 and F8 set off an explosion and flares ahead. F10 is nearly as fast as sound, F11 is in the clouds, 1 to 4 change the sky, 5 shows the last kill again, 6 selects winter, F12 selects mist, 7 goes down to the treetops, 8 changes the map, 9 shows a parachute and the dust of a low pass, and 0 hides the instruments.
 
 ## What is where
 

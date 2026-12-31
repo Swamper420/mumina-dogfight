@@ -2,6 +2,7 @@
 @group(1) @binding(1) var bloom: texture_2d<f32>;
 @group(1) @binding(2) var streaks: texture_2d<f32>;
 @group(1) @binding(3) var dust: texture_2d<f32>;
+@group(1) @binding(4) var pupil: texture_2d<f32>;
 
 @vertex fn everywhere(@builtin(vertex_index) i: u32) -> Full { return whole(i, 0.); }
 
@@ -28,6 +29,25 @@ fn halved(uv: vec2f) -> vec3f {
     c += (tap(in.uv + t * vec2f(1., 0.)) + tap(in.uv - t * vec2f(1., 0.)) + tap(in.uv + t * vec2f(0., 1.)) + tap(in.uv - t * vec2f(0., 1.))) * 0.125;
     c += (tap(in.uv + t) + tap(in.uv - t) + tap(in.uv + t * vec2f(1., -1.)) + tap(in.uv + t * vec2f(-1., 1.))) * 0.0625;
     return vec4f(c, 1.);
+}
+
+// The eye gets used to dark valleys and bright snow, but not all the way. One pixel, which keeps
+// some of what it was before.
+@fragment fn adapt(in: Full) -> @location(0) vec4f {
+    var sum = 0.;
+    var weight = 0.;
+    for (var i = 0; i < 80; i++) {
+        let at = (vec2f(f32(i % 10), f32(i / 10)) + 0.5) / vec2f(10., 8.);
+        let c = min(tap(at), vec3f(6.));
+        // The middle matters most.
+        let w = 1.3 - length(at - 0.5);
+        sum += log(dot(c, vec3f(0.2126, 0.7152, 0.0722)) + 0.004) * w;
+        weight += w;
+    }
+    // Night has to stay night.
+    let usual = 0.20 * dot(s.dim.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    let wide = clamp(pow(usual / exp(sum / weight), 0.34), 0.80, 1.42);
+    return vec4f(wide, 0., 0., s.sight.x);
 }
 
 fn film(x: vec3f) -> vec3f {
@@ -227,8 +247,11 @@ fn grain(at: vec2f) -> vec3f {
     var c = vec3f(0.);
     var sum = vec3f(0.);
     let dither = fract(52.9829189 * fract(dot(floor(in.at.xy), vec2f(0.06711056, 0.00583715))));
-    for (var i = 0; i < 9; i++) {
-        let k = (f32(i) + dither) / 4.5 - 1.;
+    // The further the colours are apart, the more looks it takes to join them without a pattern.
+    let apart = length((split * 2. + smear) * s.size.zw);
+    let looks = select(clamp(i32(apart * 0.6), 7, 20), 7, s.quality.w > 0.5);
+    for (var i = 0; i < looks; i++) {
+        let k = (f32(i) + dither) / f32(looks) * 2. - 1.;
         // Red outside, then green, blue inside, each of them fairly sharp.
         let color = max(1. - 2.6 * abs(k - vec3f(0.62, 0., -0.62)), vec3f(0.));
         c += tap(uv - split * k - smear * (k + 1.) * 0.5) * color;
@@ -244,7 +267,7 @@ fn grain(at: vec2f) -> vec3f {
     c += shine;
     c *= 1. + s.extra.w;
 
-    c = grade(film(c * 0.88 * s.dim.w));
+    c = grade(film(c * 0.88 * s.dim.w * textureLoad(pupil, vec2i(0), 0).r));
     let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     let edge = length(from_middle * vec2f(1.05, 1.));
     c *= 1. - smoothstep(0.36, 0.95, edge) * 0.58;
@@ -254,6 +277,6 @@ fn grain(at: vec2f) -> vec3f {
     c = mix(c, vec3f(0.62, 0.02, 0.0), clamp(s.mood.y * smoothstep(0.28, 1.0, edge), 0., 0.55));
     let now = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     // Strongest in dark greys, little of it in bright light.
-    c += grain(in.at.xy) * 0.115 * sqrt(max(c, vec3f(0.0006))) * (1. - 0.62 * smoothstep(0.1, 0.9, now)) * (1. + 0.5 * s.mood.w);
+    c += grain(in.at.xy) * 0.045 * sqrt(max(c, vec3f(0.0006))) * (1. - 0.62 * smoothstep(0.1, 0.9, now)) * (1. + 0.5 * s.mood.w);
     return vec4f(max(c, vec3f(0.)), 1.);
 }

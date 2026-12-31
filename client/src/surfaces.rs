@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use dogfight_rules::flight::{GRAVITY, RUDDER_G, Stick};
+use dogfight_rules::flight::{SLIP, Stick};
 use dogfight_rules::message::{Slot, doing};
 use dogfight_rules::planes::Plane;
 use dogfight_rules::smooth;
@@ -40,7 +40,8 @@ pub fn seen(number: u8, plane: &Plane, p: &Seen) -> Vec4 {
     vec4(
         (p.load - 1.) / (plane.max_g - 1.),
         -p.rates.z / plane.roll * 1.3,
-        ((p.turn * Vec3::X).y - p.rates.y * speed / GRAVITY) / RUDDER_G,
+        // The rudder is what holds the nose out of the wind.
+        -(p.turn.inverse() * p.velocity).x / speed.max(30.) / SLIP * 1.6,
         last(number, p.doing & doing::BRAKE != 0, speed),
     )
 }

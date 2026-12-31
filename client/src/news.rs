@@ -37,6 +37,12 @@ pub struct News {
 
 fn headline(weapon: Weapon, credited: bool, number: usize) -> &'static str {
     let choices = match (weapon, credited) {
+        (Weapon::Debris, false) => {
+            ["collected spare parts", "flew through the evidence", "swallowed an engine", "wore somebody's wing"]
+        }
+        (Weapon::Debris, true) => {
+            ["left some parts for", "posted a loose wing to", "littered in front of", "shared the wreckage with"]
+        }
         (_, false) => ["forgot about gravity", "inspected the terrain", "parked at cruising speed", "found the floor"],
         (Weapon::Gun, _) => ["perforated", "installed vents in", "made confetti of", "unbolted the wings of"],
         (Weapon::Missile, _) => {
@@ -138,9 +144,12 @@ impl Game {
         if slot == self.me {
             self.news.streak = 0;
             let price = self.pilot(self.me).map_or(0, |p| WRITE_OFF[usize::from(p.plane)]);
-            let cause = by.map_or_else(|| "CRASHED".into(), |by| format!("DOWNED BY {}", self.name_of(by)));
+            let alone = if weapon == Weapon::Debris { "HIT BY DEBRIS" } else { "CRASHED" };
+            let cause = by.map_or_else(|| alone.into(), |by| format!("DOWNED BY {}", self.name_of(by)));
             self.news.shout(cause, format!("Insurance claim    ${price}M"));
-            if by.is_none() {
+            if weapon == Weapon::Debris {
+                self.tower("That plane was already broken. Now both are.");
+            } else if by.is_none() {
                 self.tower("Nice landing. Where's the plane?");
             } else {
                 self.tower("We've notified your insurance company.");

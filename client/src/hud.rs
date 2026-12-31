@@ -115,7 +115,11 @@ impl Game {
         page.fill(vec2(0., size.y - high), vec2(size.x, high), Color(0., 0., 0., 1.));
         let faint = smooth(0.15, 0.5, show.age);
         page.text(vec2(size.x / 2., high * 0.66), high * 0.5, Middle, Color::ORANGE.fade(faint), Title, "FINAL KILL");
-        let word = if show.clip.weapon == Weapon::Missile { "blew up" } else { "gunned down" };
+        let word = match show.clip.weapon {
+            Weapon::Missile => "blew up",
+            Weapon::Debris => "threw scrap at",
+            _ => "gunned down",
+        };
         let (by, who) = (show.clip.by, show.clip.who);
         let parts =
             [(self.name_of(by), self.color_of(by)), (word.into(), Color::DIM), (self.name_of(who), self.color_of(who))];
@@ -241,6 +245,19 @@ impl Game {
                 page.arc(at, 27., PI * 0.75, PI * (0.75 - 0.5 * self.heat), 3., hot);
             }
             self.horizon(page, at);
+            // Where the plane goes, which is not where its nose points.
+            let way = self.flight.velocity.normalize_or(forward);
+            if let Some(goes) = self.on_page(page.size, eye + way * 900. + (self.flight.at - eye) * 0.4)
+                && self.flight.speed() > 30.
+            {
+                let faint = color.fade(0.75 * smooth(14., 34., goes.distance(at)));
+                page.circle(goes, 5., 1.3, faint);
+                for (from, to) in
+                    [(vec2(-5., 0.), vec2(-14., 0.)), (vec2(5., 0.), vec2(14., 0.)), (vec2(0., -5.), vec2(0., -11.))]
+                {
+                    page.line(goes + from, goes + to, 1.3, faint);
+                }
+            }
         }
         if let Some((pip, far)) = self.pip()
             && let Some(at) = self.on_page(page.size, pip)
@@ -363,8 +380,13 @@ impl Game {
         let near = (kmh / corner - 1.).abs() < 0.06;
         let tint = if near { Color::ORANGE } else { color.fade(0.8) };
         page.text(at + vec2(0., 33.), 13., Left, tint, Mono, &format!("CORNER {corner:.0}"));
-        let rate = self.flight.rates.truncate().length().to_degrees();
+        let rate = self.flight.turning().to_degrees();
         page.text(at + vec2(0., 52.), 13., Left, color, Mono, &format!("{rate:.1} DEG/S"));
+        // Lights up when the wings have nearly no more to give.
+        let strain = self.flight.strain();
+        let tint = if strain > 0.85 { Color::ORANGE } else { color.fade(0.8) };
+        let alpha = self.flight.alpha().to_degrees();
+        page.text(at + vec2(0., 71.), 13., Left, tint, Mono, &format!("AOA {alpha:.0}"));
         let ground = self.flight.at.y - self.gfx.land.surface(self.flight.at);
         if ground < 600. {
             let low = if ground < 120. { Color::ORANGE } else { color.fade(0.8) };
@@ -441,7 +463,7 @@ impl Game {
         let key = if self.touch { "" } else { "J   " };
         let (state, color) = match self.maneuver_status() {
             Status::Ready => ("READY".to_string(), Color::HUD),
-            Status::Active if self.flight.alpha() > 0.01 => {
+            Status::Active if self.flight.alpha() > 0.6 => {
                 (format!("AOA {:.0} DEG", self.flight.alpha().to_degrees()), Color::ORANGE)
             }
             Status::Active => ("ACTIVE".to_string(), Color::ORANGE),
@@ -532,6 +554,9 @@ impl Game {
         }
         if self.pull_up() {
             warn(page, "PULL UP", Color::RED);
+        }
+        if self.battle.scraps_ahead(self.flight.at, self.flight.velocity) {
+            warn(page, "DEBRIS", Color::ORANGE);
         }
         if self.leaving() {
             warn(page, "RETURN TO THE BATTLE", Color::ORANGE);

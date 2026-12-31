@@ -521,3 +521,49 @@ fn battle_modifiers_are_host_only_and_do_not_restart_the_round() {
     assert_eq!(game.stage, Stage::Strike);
     assert!(game.seats.iter().all(|s| s.alive));
 }
+
+#[test]
+fn scraps_hurt_whoever_flies_through_them_and_nobody_else() {
+    let chase = |aside: f32, luck: u64| {
+        let mut game = duel();
+        game.dice = dogfight_rules::Random(0x9E37_79B9_7F4A_7C15 ^ (luck << 17));
+        let from = game.seats[1].flight.at + Vec3::Y * 1000.;
+        game.seats[1].flight = Flight::new(from, Vec3::X, 250.);
+        game.seats[1].heard_at = game.now;
+        game.down(1, Some(0), Weapon::Gun);
+        assert_eq!(game.wrecks.len(), 1);
+        for step in 0..110 {
+            // Right behind it all the way.
+            let at = from + Vec3::X * (step as f32 * 250. / 30. - 50.) + Vec3::Z * aside;
+            game.seats[0].flight = Flight::new(at, Vec3::X, 250.);
+            game.seats[0].heard_at = game.now;
+            game.move_wrecks(1. / 30.);
+        }
+        assert!(game.wrecks.is_empty());
+        (game.seats[0].health, heard())
+    };
+    let runs: Vec<_> = (1..=40).map(|luck| chase(0., luck)).collect();
+    let hurt = runs.iter().map(|(health, _)| 100. - health).sum::<f32>() / runs.len() as f32;
+    assert!((14. ..45.).contains(&hurt), "{hurt}");
+    let told = runs.iter().flat_map(|(_, told)| told);
+    assert!(told.clone().any(|m| matches!(m, ToClient::Hurt { by: None, weapon: Weapon::Debris, .. })));
+    assert_eq!(chase(200., 1).0, 100.);
+}
+
+#[test]
+fn a_kill_by_debris_counts_for_who_made_it_but_not_against_friends() {
+    for (enemy, kills) in [(true, 1), (false, 0)] {
+        let mut game = duel();
+        // The wreck is the work of seat 1, or of seat 0 itself.
+        let by = if enemy { 1 } else { 0 };
+        let flight = &game.seats[0].flight;
+        game.wrecks.push(crate::debris::Wreck::new(9, Some(by), flight.at, -flight.velocity));
+        game.seats[0].health = 1.;
+        for _ in 0..3 {
+            game.move_wrecks(1. / 30.);
+        }
+        assert!(!game.seats[0].alive);
+        assert_eq!(game.seats[1].kills, kills);
+        assert_eq!((game.seats[0].kills, game.seats[0].stats.crashes), (0, 0));
+    }
+}

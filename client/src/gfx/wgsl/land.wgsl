@@ -26,12 +26,15 @@ const SNOW = 4;
 
 fn layer(uv: vec2f, dx: vec2f, dy: vec2f, which: i32, far: f32) -> vec3f {
     // Two sizes hide that it repeats.
-    let close = textureSampleGrad(ground, tiles, uv, which, dx, dy).rgb;
     let wide = textureSampleGrad(ground, tiles, uv.yx * 0.093 + 0.37, which, dx.yx * 0.093, dy.yx * 0.093).rgb;
+    if far >= 1. { return wide; }
+    let close = textureSampleGrad(ground, tiles, uv, which, dx, dy).rgb;
     return mix(close * (0.45 + 1.1 * wide.g / max(dot(wide, vec3f(0.33)), 0.05) * dot(wide, vec3f(0.6))), wide, far);
 }
 
 fn bump(uv: vec2f, dx: vec2f, dy: vec2f, which: i32) -> vec2f {
+    // Finer than a pixel.
+    if max(dot(dx, dx), dot(dy, dy)) > 0.25 { return vec2f(0.); }
     return textureSampleGrad(bumps, tiles, uv, which, dx, dy).rg * 2. - 1.;
 }
 
@@ -57,6 +60,27 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
     c = mix(c, vec3f(0.055, 0.057, 0.06) * worn, inside);
     let dash = step(0.5, fract(along / 60.)) * (1. - smoothstep(0.45, 0.45 + soft, abs(across)));
     let side = 1. - smoothstep(0.4, 0.4 + soft, abs(box.x - 27.));
+    // Rubber where planes touch down, oil in the middle, seams between slabs and patches of new tar.
+    let touch = exp(-pow((box.y - 960.) / 150., 2.));
+    let rubber = touch * smoothstep(0.30, 0.75, puff(vec3f(across / 5., along / 260., 0.6)) + 0.12) * smoothstep(13., 4., abs(box.x - 4.5));
+    c = mix(c, vec3f(0.018), inside * clamp(rubber * 1.3, 0., 0.85));
+    let near = 1. - smoothstep(0.1, 0.7, soft);
+    if near > 0. {
+        let slab = abs(fract(vec2f(across, along) / 7.5) - 0.5);
+        let seam = smoothstep(0.488, 0.496, max(slab.x, slab.y));
+        c *= 1. - seam * near * 0.35 * max(max(taxi, apron), 1. - links);
+        let patch_ = hash2(floor(vec2f(across / 9., along / 31.)));
+        c *= 1. - inside * near * 0.28 * step(0.82, patch_.x) * step(0.35, fract(along / 31.));
+    }
+    let stains = smoothstep(0.62, 0.80, puff(vec3f(q / 23., 0.45)) * 0.7 + puff(vec3f(q / 7., 0.15)) * 0.3) * apron;
+    c = mix(c, vec3f(0.05), stains * 0.5);
+    // Yellow lines that lead planes along the taxiway, and mown strips of grass beside it.
+    let lead = (1. - smoothstep(0.25, 0.25 + soft, abs(across - 120.))) * taxi;
+    c = mix(c, vec3f(0.62, 0.42, 0.03), lead * 0.8);
+    if !winter() {
+        let grass = (1. - max(max(inside, taxi), max(apron, 1. - links))) * step(box.x, 110.) * (1. - smoothstep(1200., 1300., box.y));
+        c *= 1. + grass * 0.13 * (step(0.5, fract(across / 24.)) * 2. - 1.);
+    }
     let keys = step(1235., box.y) * step(box.y, 1275.) * step(0.45, fract(across / 5.4)) * step(box.x, 25.);
     return mix(c, vec3f(0.72), inside * max(max(dash * step(box.y, 1200.), side), keys) * 0.85);
 }
@@ -133,7 +157,21 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
     let distant = smoothstep(0.55, 1.05, far / s.quality.z);
     let wood = baked.a * select(distant, mix(0.6, 1., distant), winter()) * (1. - steep);
     let canopy = select(vec3f(0.030, 0.056, 0.020), vec3f(0.115, 0.16, 0.19), winter());
-    c = mix(c, canopy * (0.6 + speckle * 1.2), clamp(wood * 1.5, 0., 0.92));
+    // Crowns with a sunny and a dark side, as long as a pixel is smaller than they are.
+    var crown = 0.75;
+    let seen = 1. - smoothstep(0.12, 0.45, max(length(dpx.xz), length(dpy.xz)) / 9.);
+    if wood > 0.05 && seen > 0. {
+        // Rows that are out of step and lean over each other, or they would look planted.
+        let wild = p.xz + (vec2f(puff(vec3f(p.xz / 61., 0.2)), puff(vec3f(p.zx / 53., 0.7))) - 0.5) * 34.;
+        var q = wild * mat2x2f(0.84, -0.54, 0.54, 0.84) / 9.;
+        q.x += hash2(vec2f(floor(q.y), 5.)).x;
+        let own = hash2(floor(q));
+        let to = fract(q) - 0.5 - (own - 0.5) * 0.5;
+        let round = max(1. - dot(to, to) * (4. + 6. * own.x), 0.);
+        crown = mix(crown, (0.35 + 1.0 * round) * (0.7 + 0.6 * own.y), seen);
+        n = normalize(n + vec3f(to.x, 0., to.y) * 1.7 * seen * round * min(wood * 1.5, 1.));
+    }
+    c = mix(c, canopy * (0.6 + speckle * 1.2) * crown * 1.3, clamp(wood * 1.5, 0., 0.92));
     var lake = 0.;
     if valley() {
         let road = smoothstep(0.52, 0.83, baked.b);

@@ -22,6 +22,7 @@ struct Sprite {
     @location(4) @interpolate(flat) light: vec4f,
     @location(5) @interpolate(flat) lamp: vec3f,
     @location(6) @interpolate(flat) size: f32,
+    @location(7) @interpolate(flat) clear: f32,   // how much of it shows through the mist
 }
 
 @vertex fn sprite(@builtin(vertex_index) i: u32, dot_: Dot) -> Sprite {
@@ -49,10 +50,13 @@ struct Sprite {
     let sun = vec2f(dot(s.sun.xyz, right), dot(s.sun.xyz, up));
     out.light = vec4f(sun.x * c + sun.y * z, sun.y * c - sun.x * z, -dot(s.sun.xyz, d), cloud_shadow(dot_.at));
     out.lamp = lamplight(near, -d);
+    out.clear = clear_view(near);
     return out;
 }
 
-@fragment fn cloudlet(in: Sprite) -> @location(0) vec4f {
+@fragment fn cloudlet(in: Sprite) -> @location(0) vec4f { return cloudlet_itself(in) * in.clear; }
+
+fn cloudlet_itself(in: Sprite) -> vec4f {
     let r = length(in.uv);
     if r >= 1. { discard; }
     let kind = i32(in.more.z);
@@ -102,7 +106,7 @@ struct Beam {
     @location(1) b: vec4f,
     @location(2) color_a: vec4f,
     @location(3) color_b: vec4f,
-    @location(4) more: vec4f,     // kind, seed
+    @location(4) more: vec4f,     // kind, seed, metres along the trail at both ends
 }
 
 struct Streak {
@@ -111,6 +115,9 @@ struct Streak {
     @location(1) color: vec4f,
     @location(2) near: vec3f,
     @location(3) @interpolate(flat) more: vec4f,
+    @location(4) clear: f32,
+    @location(5) sun: vec4f,      // to the side, towards the eye, how far ahead of us, how much
+    @location(6) long: f32,       // metres along the trail
 }
 
 @vertex fn beam(@builtin(vertex_index) i: u32, beam_: Beam) -> Streak {
@@ -129,12 +136,30 @@ struct Streak {
     out.near = at + out_ * side * width;
     out.at = s.view * vec4f(out.near, 1.);
     out.uv = vec2f(end, side);
-    out.color = mix(beam_.color_a, beam_.color_b, end) * min(half_width / least, 1.);
+    out.color = mix(beam_.color_a, beam_.color_b, end);
+    let whole_ = min(half_width / least, 1.);
+    if beam_.more.x == 4. { out.color.a *= whole_; } else { out.color *= whole_; }
+    out.long = mix(beam_.more.z, beam_.more.w, end);
+    let d = normalize(at);
+    out.sun = vec4f(dot(s.sun.xyz, out_), -dot(s.sun.xyz, d), dot(s.sun.xyz, d), 1.);
+    // Flames and tracers shine by themselves.
+    if beam_.more.x == 2. || beam_.more.x == 4. { out.sun.w = cloud_shadow(at + s.eye.xyz); }
     out.more = beam_.more;
+    out.clear = clear_view(at);
     return out;
 }
 
-@fragment fn streak(in: Streak) -> @location(0) vec4f {
+@fragment fn streak(in: Streak) -> @location(0) vec4f { return streak_itself(in) * in.clear; }
+
+// Light that a rope of tiny drops throws at the eye. `c` is where across it.
+fn steam(sun: vec4f, c: f32, solid: f32) -> vec3f {
+    let facing = (sun.x * c + sun.y * sqrt(max(1. - c * c, 0.))) * 0.5 + 0.5;
+    // Bright rims against the sun, where it is thin.
+    let ahead = pow(max(sun.z, 0.), 6.) * (1. - 0.75 * solid) * 1.5;
+    return s.sunlight.rgb * sun.w * (0.12 + facing * 0.32 + ahead) + sky_ambient(vec3f(0., 0.6, 0.)) * 0.95;
+}
+
+fn streak_itself(in: Streak) -> vec4f {
     let far = length(in.near);
     let thin = 1. - air(in.near / far, far);
     // Edge samples may lie a little outside.
@@ -159,7 +184,33 @@ struct Streak {
         let wisps = puff(at / 31.) * 0.6 + puff(at / 9.) * 0.4;
         let soft = pow(1. - across, 1.3) * smoothstep(0.22, 0.62, wisps + (1. - across) * 0.16);
         let a = in.color.a * soft * smoothstep(3., 16., far);
-        return vec4f(weathered(in.color.rgb) * a * thin + sky(in.near / far) * a * (1. - thin), a);
+        return vec4f(mix(sky(in.near / far), in.color.rgb * 0.68 * steam(in.sun, in.uv.y, a), thin) * a, a);
+    }
+    if kind == 4 {
+        // A vortex: a thin core inside of a faint rope of air that turns around it. Later the rope
+        // comes apart into two strands, and holes tear it up.
+        let old = in.color.x;
+        let c = clamp(in.uv.y, -1., 1.);
+        let width = 0.14 + 0.95 * pow(old, 0.7);
+        // From far away the strands are too fine to see.
+        let fine = smoothstep(2.5, 9., width / (far * s.lens.w));
+        let uneven = puff(vec3f(in.long / 61., in.more.y, 0.2)) * 16.;
+        let turn = in.long * 1.5 + uneven - s.eye.w * 8. + in.more.y;
+        // The rope seen from outside: grooves on its near side, and through it those on the far one.
+        let round_ = asin(c * 0.98);
+        let grooves = vec2f(cos(turn - round_), cos(turn + round_)) * 0.5 + 0.5;
+        let rope = exp(-c * c * 2.2) * (0.10 + dot(grooves * grooves, vec2f(0.40, 0.16)));
+        let core = exp(-c * c / mix(0.022, 0.12, old));
+        let x = vec2f(sin(turn), -sin(turn)) * 0.58;
+        let strands = exp(-(c - x) * (c - x) / 0.055) * (vec2f(cos(turn), -cos(turn)) * 0.3 + 0.7);
+        let near_ = mix(rope + core * 0.9, (strands.x + strands.y) * 0.75 + rope * 0.5, smoothstep(0.08, 0.55, old));
+        let body = mix(exp(-c * c * 3.) * 0.55, near_, fine);
+        let torn = puff(vec3f(in.long / 23., c * 0.09 + in.more.y, s.eye.w * 0.05)) * 0.6 + puff(vec3f(in.long / 6.1, c * 0.2, in.more.y)) * 0.4;
+        let whole_ = smoothstep(-0.12, 0.16, torn - mix(0.22, 0.60, old));
+        let a = 1. - exp(-body * whole_ * in.color.a * 1.25);
+        let edge = (1. - across * across) * smoothstep(1.5, 8., far);
+        let c2 = steam(in.sun, c, a * edge);
+        return vec4f(mix(sky(in.near / far), c2, thin) * a * edge, a * edge);
     }
     let soft = pow(1. - across, 1.5);
     return vec4f(in.color.rgb * soft * thin, 0.);

@@ -3,6 +3,7 @@
 
 mod aces;
 mod bot;
+mod debris;
 mod missiles;
 mod seat;
 mod strike;
@@ -19,6 +20,7 @@ use glam::{Vec3, vec3};
 use mumina_arcade_sdk::{Player, PlayerId, ServerEvent, ServerGame, To, server, server_game};
 
 use bot::Brain;
+use debris::Wreck;
 use missiles::Shot;
 use seat::Seat;
 
@@ -32,6 +34,7 @@ pub struct Dogfight {
     land: Land,
     seats: Vec<Seat>,
     shots: Vec<Shot>,
+    wrecks: Vec<Wreck>,
     next_shot: u16,
     settings: Settings,
     host: Slot,
@@ -54,6 +57,7 @@ impl ServerGame for Dogfight {
             land: dogfight_rules::land::Map::default().coarse(),
             seats: Vec::new(),
             shots: Vec::new(),
+            wrecks: Vec::new(),
             next_shot: 0,
             settings: Settings::default(),
             host: 0,
@@ -223,6 +227,7 @@ impl Dogfight {
 
     fn reset_seats(&mut self, fresh_match: bool) {
         self.shots.clear();
+        self.wrecks.clear();
         for seat in &mut self.seats {
             seat.new_round(self.now);
             if fresh_match {
@@ -434,7 +439,7 @@ impl Dogfight {
         let health = victim.health.max(0.).ceil() as u8;
         let (who, player) = (victim.slot, victim.player);
         if let Some(id) = player {
-            send(To::One(id), &ToClient::Hurt { by: attacker, health, weapon });
+            send(To::One(id), &ToClient::Hurt { by: Some(attacker), health, weapon });
         }
         if let Some(id) = self.seats[by].player {
             send(To::One(id), &ToClient::Hurting { who, health, weapon });
@@ -445,9 +450,13 @@ impl Dogfight {
     }
 
     fn crash(&mut self, i: usize) {
+        self.down(i, self.blamed(i), Weapon::Ground);
+    }
+
+    /// Who hurt it a moment ago.
+    fn blamed(&self, i: usize) -> Option<usize> {
         let recent = self.seats[i].hurt_by.last().filter(|(_, at)| self.now < at + BLAME_MS);
-        let by = recent.and_then(|(slot, _)| self.seat(*slot));
-        self.down(i, by, Weapon::Ground);
+        recent.and_then(|(slot, _)| self.seat(*slot))
     }
 
     fn down(&mut self, i: usize, by: Option<usize>, weapon: Weapon) {
@@ -462,6 +471,9 @@ impl Dogfight {
             ToClient::Down { slot: seat.slot, by: killer, weapon, at: seat.place(now), velocity: seat.flight.velocity };
         send(To::Everyone, &down);
         let slot = seat.slot;
+        if weapon != Weapon::Ground {
+            self.wrecks.push(Wreck::new(slot, killer, seat.place(now), seat.flight.velocity));
+        }
         if fighting {
             seat.deaths += 1;
             seat.stats.crashes += u32::from(weapon == Weapon::Ground);
@@ -514,6 +526,7 @@ impl Dogfight {
         if self.strike.is_none() || self.fighting() {
             self.fly_bots(seconds);
             self.move_shots(seconds);
+            self.move_wrecks(seconds);
             self.service(seconds);
             if let Some(strike) = self.strike {
                 self.strike_stage(strike);

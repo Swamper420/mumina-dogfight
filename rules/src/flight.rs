@@ -1,14 +1,25 @@
-//! Lift-limited flight shared by players and bots.
+//! How planes fly, for players and bots alike. The nose and the way a plane goes are two things: air
+//! that meets the wings at an angle makes lift, and only that bends the way it goes. The stick asks a
+//! flight computer for g, or when slow for an angle, and the computer moves the nose to get it.
 
-use glam::{Quat, Vec3};
+use std::f32::consts::{PI, TAU};
+
+use glam::{Quat, Vec3, vec3};
 
 use crate::planes::Plane;
 use crate::{CEILING, smooth};
 
 pub const GRAVITY: f32 = 9.80665;
-pub const RUDDER_G: f32 = 0.95;
+/// Sideways, with the rudder all the way.
+const RUDDER_G: f32 = 0.95;
+/// The most a rudder turns the nose out of the wind, in radians.
+pub const SLIP: f32 = 0.16;
 /// Induced drag as a fraction of weight at the one-g stall.
 const INDUCED: f32 = 0.16;
+/// Side force for each radian of slip, compared to the most lift the wings can make.
+const KEEL: f32 = 0.55;
+/// Longest step in seconds. Angles change quickly.
+const STEP: f32 = 1. / 110.;
 
 /// Standard atmosphere below the tropopause.
 fn temperature_ratio(height: f32) -> f32 {
@@ -23,6 +34,30 @@ pub fn sound_speed(height: f32) -> f32 {
 /// Approximate tropospheric density relative to sea level.
 fn density(height: f32) -> f32 {
     temperature_ratio(height).powf(4.256)
+}
+
+/// Lift compared to the most there can be, for an angle compared to the one that gives it. Past that
+/// the air lets go, and the wings only work like a plank.
+fn lift(part: f32, angle: f32) -> f32 {
+    let holds = part.clamp(-1., 1.);
+    let holds = 1.5 * holds - 0.5 * holds.powi(3);
+    let loose = stalled(part);
+    holds * (1. - loose) + 0.7 * (2. * angle).sin() * loose
+}
+
+/// The other way round, below the stall.
+fn part_for(lift: f32) -> f32 {
+    2. * (lift.clamp(-1., 1.).asin() / 3.).sin()
+}
+
+/// How much of the air has let go of the wings.
+fn stalled(part: f32) -> f32 {
+    smooth(1.05, 2., part.abs())
+}
+
+/// Near the speed of sound the air resists more.
+fn wave(mach: f32) -> f32 {
+    1. + 0.35 * smooth(0.9, 1.08, mach)
 }
 
 impl Plane {
@@ -62,13 +97,15 @@ pub struct Flight {
     pub at: Vec3,
     pub turn: Quat,
     pub velocity: Vec3,
-    /// Flight-path pitch, yaw and roll in radians per second.
+    /// How the plane turns around its own axes, in radians per second.
     pub rates: Vec3,
     /// How hard the engines push, from 0 to 1, and to 2 with the afterburner.
     pub power: f32,
-    lift: f32,
+    /// How the way it goes bends, around the same axes.
+    pub(crate) bend: Vec3,
     normal: f32,
-    side: f32,
+    strain: f32,
+    clock: f32,
     pub(crate) run: Option<crate::maneuver::Run>,
     pub(crate) rest: f32,
 }
@@ -83,9 +120,10 @@ impl Flight {
             velocity: turn * Vec3::NEG_Z * speed,
             rates: Vec3::ZERO,
             power: 0.8,
-            lift: (turn * Vec3::Y).y,
+            bend: Vec3::ZERO,
             normal: (turn * Vec3::Y).y,
-            side: 0.,
+            strain: 0.,
+            clock: 0.,
             run: None,
             rest: 0.,
         }
@@ -117,6 +155,36 @@ impl Flight {
         self.normal
     }
 
+    /// Which way it goes.
+    fn along(&self) -> Vec3 {
+        if self.velocity.length_squared() > 1. { self.velocity.normalize() } else { self.forward() }
+    }
+
+    /// Angle of attack: how far the nose is above the way it goes, in radians.
+    #[must_use]
+    pub fn alpha(&self) -> f32 {
+        let way = self.turn.inverse() * self.along();
+        (-way.y).atan2(-way.z)
+    }
+
+    /// Sideslip: how far the nose is to the left of the way it goes.
+    #[must_use]
+    pub fn slip(&self) -> f32 {
+        (self.turn.inverse() * self.along()).x.clamp(-1., 1.).asin()
+    }
+
+    /// Angle of attack compared to the one with the most lift. The wings shake shortly before 1.
+    #[must_use]
+    pub fn strain(&self) -> f32 {
+        self.strain
+    }
+
+    /// How quickly the way it goes changes, in radians per second.
+    #[must_use]
+    pub fn turning(&self) -> f32 {
+        self.bend.length()
+    }
+
     /// Time to impact at which to warn about a dive. Estimate the height
     /// lost in a circular pullout, plus time to react and roll upright.
     #[must_use]
@@ -131,78 +199,116 @@ impl Flight {
         let roll = self.right().y.atan2(self.up().y).abs() / plane.roll;
         // radius * (1 - cos(dive)) / sink, rearranged for shallow dives.
         let pull = sink / (GRAVITY * (lift - 1.).max(0.5) * (1. + horizontal));
-        (0.8 + roll + pull).clamp(2.4, 10.)
+        (1. + roll + pull).clamp(2.4, 10.)
     }
 
-    /// Orientation of the flight path, excluding post-stall nose rotation.
+    /// The plane as it would be with its nose exactly where it goes.
     #[must_use]
     pub fn path(&self) -> Quat {
-        self.turn * Quat::from_rotation_x(-self.alpha())
+        (Quat::from_rotation_arc(self.forward(), self.along()) * self.turn).normalize()
     }
 
     /// Return the controls actually used, including any maneuver inputs.
     pub fn step(&mut self, plane: &Plane, input: &Stick, seconds: f32) -> Stick {
-        let stick = self.commands(input);
-        let path = self.path();
-        let alpha = self.alpha();
-        let speed = self.speed();
-        let air = density(self.at.y);
+        let parts = (seconds / STEP).ceil().max(1.);
+        let mut stick = *input;
+        for _ in 0..parts as u32 {
+            stick = self.commands(input);
+            self.fly(plane, &stick, seconds / parts);
+        }
+        stick
+    }
+
+    fn fly(&mut self, plane: &Plane, stick: &Stick, seconds: f32) {
         let quick = |rate: f32| 1. - (-rate * seconds).exp();
+        let speed = self.speed();
+        let along = self.along();
+        let (alpha, slip) = (self.alpha(), self.slip());
+        let air = density(self.at.y);
+        let mach = speed / sound_speed(self.at.y);
+        let most_alpha = plane.alpha.to_radians();
+        let part = alpha / most_alpha;
+        self.clock += seconds;
+        self.strain = part.abs();
 
         // Dynamic pressure relative to the one-g stall. Below corner speed
         // the wings run out of lift before the airframe reaches its g limit.
         let q = air * (speed / plane.stall).powi(2);
-        let max = q.min(plane.max_g);
-        let min = (-0.55 * q).max(plane.min_g);
-        let forward = path * Vec3::NEG_Z;
-        let trim = forward.with_y(0.).length().min(max);
-        let pitch = stick.pitch.clamp(-1., 1.);
-        let demand = trim + pitch * if pitch >= 0. { max - trim } else { trim - min };
-        let demand = demand * (1. - smooth(0.2, 1.1, alpha));
-        self.lift = (self.lift + (demand - self.lift) * quick(5.)).clamp(min, max);
+        // Shocks on the wings take some of the lift.
+        let wings = q * (1. - 0.22 * smooth(0.92, 1.25, mach));
 
-        // A coordinated point-mass model. The axes follow the flight path.
-        // Banking redirects lift. Gravity acts in all three local axes.
-        let grip = smooth(0., 5., q) * (1. - 0.32 * smooth(260., 450., speed));
-        let rudder = stick.yaw.clamp(-1., 1.) * grip * RUDDER_G;
-        self.side += (rudder - self.side) * quick(5.);
-        let roll = -stick.roll.clamp(-1., 1.) * plane.roll * (0.25 + 0.75 * grip);
-        self.rates.z += (roll - self.rates.z) * quick(7.);
-        let g_over_v = GRAVITY / speed.max(1.);
-        self.rates.x = (self.lift - (path * Vec3::Y).y) * g_over_v;
-        self.rates.y = (self.right().y - self.side) * g_over_v;
-        let next_path = (path * Quat::from_scaled_axis(self.rates * seconds)).normalize();
-        self.advance(seconds);
-        self.turn = next_path * Quat::from_rotation_x(self.alpha());
-
-        // Calibrate parasite drag against level speeds. Induced drag rises
-        // with lift squared and falls with dynamic pressure.
+        // Calibrate drag against level speeds.
         let power = if stick.boost { 2. } else { stick.throttle.clamp(0., 1.) };
         self.power += (power - self.power) * quick(2.4);
-        let level = |v: f32| plane.thrust * air * (v / plane.top).powi(2) + INDUCED / (air * (v / plane.stall).powi(2));
+        let sound = sound_speed(self.at.y);
+        let parasite =
+            |v: f32| plane.thrust * air * (v / plane.top).powi(2) * wave(v / sound) / wave(plane.top / sound);
+        let level = |v: f32| parasite(v) + INDUCED / (air * (v / plane.stall).powi(2));
         let dry = level(plane.cruise);
         let thrust = dry * self.power.min(1.) + (level(plane.top) - dry) * (self.power - 1.).max(0.);
-        let ceiling = 1. - smooth(CEILING * 0.8, CEILING * 1.15, self.at.y);
-        let drag = (speed / plane.top).powi(2);
-        let induced = INDUCED * (self.lift.powi(2) + self.side.powi(2)) / q.max(0.01);
+        let thrust = thrust * (1. - smooth(CEILING * 0.8, CEILING * 1.15, self.at.y));
+
+        // ---- Forces, in multiples of the weight ----
+        let right = self.right();
+        let lift_way = right.cross(along).normalize_or(self.up());
+        let side_way = along.cross(lift_way);
+        let wing = wings * lift(part, alpha);
+        let loose = stalled(part);
+        // Drag rises with lift squared, and like that of a barn door once the air lets go.
+        let induced = INDUCED * wing.powi(2) * (1. - loose) / q.max(0.01);
+        let door = 0.85 * q * alpha.sin().powi(2) * loose + 1.1 * q * slip.sin().powi(2);
         let brake = if stick.brake { air * (speed / 220.).powi(2) } else { 0. };
-        // Broadside drag and the shrinking forward component of thrust
-        // bleed airspeed while momentum carries the aircraft forward.
-        let broadside = 0.00022 * air * (speed * alpha.sin()).powi(2);
-        let gain = thrust * ceiling * alpha.cos() - plane.thrust * air * drag - induced - brake - broadside;
-        // In a Cobra, drag also presses the pilot into the seat.
-        self.normal = self.lift * alpha.cos() - gain * alpha.sin();
-        let next = next_path * Vec3::NEG_Z;
-        let gravity = (forward.y + next.y) * 0.5;
-        let speed = speed + GRAVITY * (gain - gravity) * seconds;
-        // At the apex of an exactly vertical climb the flight path can reverse.
-        if speed < 0. {
-            self.turn *= Quat::from_rotation_x(std::f32::consts::PI);
-        }
-        let velocity = next * speed;
+        let drag = parasite(speed) + induced + door + brake;
+        let force = lift_way * wing - side_way * (KEEL * q * slip.sin()) + self.forward() * thrust - along * drag;
+        self.normal = force.dot(self.up());
+        let pull = (force - Vec3::Y) * GRAVITY;
+        let bend = self.turn.inverse() * (along.cross(pull) / speed.max(20.));
+        self.bend = bend;
+
+        // ---- What the flight computer wants ----
+        let max = wings.min(plane.max_g);
+        let min = (-0.55 * wings).max(plane.min_g);
+        // With the stick let go it flies straight on, and lowers its nose before it stalls.
+        let trim = along.with_y(0.).length().min(0.8 * max);
+        let pitch = stick.pitch.clamp(-1., 1.);
+        let demand = trim + pitch * if pitch >= 0. { max - trim } else { trim - min };
+        // The engines carry a part of it when the nose is high.
+        let demand = (demand - thrust * alpha.sin()).clamp(min, max);
+        let (rears, rearing) = self.rearing(seconds);
+        let wanted = part_for(demand / wings.max(0.01)) * most_alpha + rears;
+        let off = (wanted - alpha + PI).rem_euclid(TAU) - PI;
+
+        // Rudders need air to work with. Nozzles that turn only need thrust.
+        let bite = q / (q + 0.8);
+        let bite = if plane.vectors { bite.max(0.55 * (thrust / plane.thrust).min(1.)) } else { bite };
+        let turning = if rearing != 0. || rears > 0. { 16. } else { 6.5 };
+        let nose_up = (off * turning).clamp(-1.5, 1.5) + rearing;
+
+        // A pilot only slips as far as the plane can take.
+        let most_slip = (RUDDER_G / (KEEL * q.max(0.01))).min(SLIP);
+        let nose_right = 4. * (slip + stick.yaw.clamp(-1., 1.) * most_slip);
+
+        // Rolls around the way it goes, not around its own length, so that the angle stays what it is.
+        // The harder the wings work, the slower.
+        let supple = smooth(0., 5., q) * (1. - 0.32 * smooth(260., 450., speed));
+        let roll = plane.roll * (0.25 + 0.75 * supple) * (1. - 0.5 * smooth(0.45, 1., part.abs()));
+        let mut roll = -stick.roll.clamp(-1., 1.) * roll;
+        // Older ones rock from wing to wing near the stall.
+        let rocks = plane.rocks * smooth(0.82, 1.02, part) * smooth(2.5, 1.2, part);
+        roll += rocks * ((self.clock * 5.1).sin() + 0.5 * (self.clock * 8.7).sin());
+
+        let around = -(self.turn.inverse() * along);
+        let goal = bend + around * roll + vec3(nose_up, -nose_right, 0.);
+        let goal = goal.clamp_length_max(6.);
+        // Without air or thrust the plane goes on tumbling as it was.
+        let slow = vec3(13., 8., 11.) * bite;
+        self.rates += (goal - self.rates) * vec3(quick(slow.x), quick(slow.y), quick(slow.z));
+
+        self.advance(seconds);
+        self.turn = (self.turn * Quat::from_scaled_axis(self.rates * seconds)).normalize();
+        let velocity = self.velocity + pull * seconds;
         self.at += (self.velocity + velocity) * (0.5 * seconds);
         self.velocity = velocity;
-        stick
     }
 }
 
@@ -238,8 +344,6 @@ pub fn steer(flight: &Flight, aim: Vec3, stick: &mut Stick) {
 
 #[cfg(test)]
 mod tests {
-    use glam::vec3;
-
     use super::*;
     use crate::planes::PLANES;
 
@@ -249,38 +353,66 @@ mod tests {
         }
     }
 
+    /// Banked so that this load holds the height.
+    fn turning(plane: &Plane, speed: f32, load: f32) -> Flight {
+        let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, speed);
+        f.turn = Quat::from_rotation_z(-(1. / load).acos());
+        // As if it had been turning for a while.
+        let wings = density(1000.) * (speed / plane.stall).powi(2);
+        f.turn *= Quat::from_rotation_x(part_for(load / wings) * plane.alpha.to_radians());
+        f
+    }
+
     #[test]
     fn level_turns_match_the_load_and_airspeed() {
         // At 60 degrees of bank, two g hold altitude and sqrt(3) g turn the plane.
         let plane = &PLANES[0];
-        let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 250.);
-        f.turn = Quat::from_rotation_z(-60_f32.to_radians());
-        f.lift = 2.;
+        let mut f = turning(plane, 250., 2.);
         let stick = Stick { throttle: 1., pitch: 1. / (plane.max_g - 1.), ..Stick::default() };
         fly(&mut f, plane, stick, 2.);
         let expected = 2. * GRAVITY * 3_f32.sqrt() / 250.;
-        assert!((f.forward().angle_between(Vec3::NEG_Z) - expected).abs() < 0.002);
-        assert!(f.forward().x > 0. && (f.at.y - 1000.).abs() < 0.1);
+        let way = f.velocity.with_y(0.).normalize();
+        assert!((way.angle_between(Vec3::NEG_Z) - expected).abs() < 0.03, "{}", way.angle_between(Vec3::NEG_Z));
+        assert!(way.x > 0. && (f.at.y - 1000.).abs() < 12., "{}", f.at.y);
     }
 
     #[test]
     fn corner_speed_gives_the_peak_rate_on_every_airframe() {
         for plane in &PLANES {
             let at_speed = |fraction: f32| {
-                let speed = plane.corner_speed(0.) * fraction;
-                let mut f = Flight::new(Vec3::ZERO, Vec3::NEG_Z, speed);
-                let n = (speed / plane.stall).powi(2).min(plane.max_g);
-                f.turn = Quat::from_rotation_z(-(1. / n).acos());
-                f.lift = plane.max_g;
-                f.step(plane, &Stick { pitch: 1., ..Stick::default() }, 1. / 60.);
-                assert!((f.load() - n).abs() < 0.001);
-                assert!(f.forward().y.abs() < 0.0001);
-                f.rates.truncate().length()
+                let speed = plane.corner_speed(1000.) * fraction;
+                let n = (density(1000.) * (speed / plane.stall).powi(2)).min(plane.max_g);
+                let mut f = turning(plane, speed, n);
+                let mut most = 0_f32;
+                for _ in 0..30 {
+                    f.step(plane, &Stick { pitch: 1., throttle: 1., ..Stick::default() }, 1. / 60.);
+                    most = most.max(f.turning());
+                }
+                most
             };
             let peak = at_speed(1.);
-            assert!((peak - plane.peak_turn_rate()).abs() < 0.001);
-            assert!(at_speed(0.75) < peak && at_speed(1.25) < peak);
+            let ideal = GRAVITY * (plane.max_g.powi(2) - 1.).sqrt() / plane.corner_speed(1000.);
+            assert!((peak / ideal - 1.).abs() < 0.10, "{} {peak} {ideal}", plane.name);
+            assert!(at_speed(0.75) < peak && at_speed(1.3) < peak, "{}", plane.name);
         }
+    }
+
+    #[test]
+    fn the_nose_leads_and_the_plane_follows() {
+        let plane = &PLANES[0];
+        let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 200.);
+        fly(&mut f, plane, Stick { throttle: 1., ..Stick::default() }, 2.);
+        // Slow planes hold their noses higher in level flight.
+        let level = f.alpha().to_degrees();
+        assert!((1. ..4.).contains(&level), "{level}");
+        assert!(f.velocity.normalize().y.abs() < 0.02 && (f.load() - 1.).abs() < 0.1);
+        fly(&mut f, plane, Stick { throttle: 1., pitch: 1., ..Stick::default() }, 0.5);
+        assert!(f.forward().y > f.velocity.normalize().y + 0.15);
+        assert!(f.strain() < 1.05, "the computer keeps it from stalling: {}", f.strain());
+        // The rudder turns the nose at once and the flight path later.
+        let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 200.);
+        fly(&mut f, plane, Stick { throttle: 1., yaw: 1., ..Stick::default() }, 0.8);
+        assert!(f.forward().x > f.velocity.normalize().x + 0.05 && f.velocity.x > 0.);
     }
 
     #[test]
@@ -291,8 +423,87 @@ mod tests {
             fly(&mut f, plane, Stick { pitch: 1., ..Stick::default() }, 1.);
             assert!(f.velocity.y < -2. && f.load() < 1.);
             let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, plane.cruise);
-            fly(&mut f, plane, Stick { pitch: -1., ..Stick::default() }, 2.);
-            assert!((f.load() - plane.min_g).abs() < 0.01);
+            let mut least = 0_f32;
+            for _ in 0..60 {
+                f.step(plane, &Stick { pitch: -1., ..Stick::default() }, 1. / 60.);
+                least = least.min(f.load());
+            }
+            assert!((least - plane.min_g).abs() < 0.4, "{} {least}", plane.name);
+        }
+    }
+
+    #[test]
+    fn it_flies_the_same_at_any_frame_rate() {
+        let after = |rate: u32| {
+            let mut f = Flight::new(Vec3::Y * 2000., Vec3::NEG_Z, 240.);
+            for i in 0..4 * rate {
+                let t = i as f32 / rate as f32;
+                let stick = Stick {
+                    pitch: 0.8,
+                    roll: if t < 0.5 { 1. } else { 0. },
+                    throttle: 1.,
+                    boost: true,
+                    ..Stick::default()
+                };
+                f.step(&PLANES[0], &stick, 1. / rate as f32);
+            }
+            f
+        };
+        let (slow, fast) = (after(24), after(240));
+        assert!(slow.at.distance(fast.at) < 25., "{}", slow.at.distance(fast.at));
+        assert!(slow.forward().angle_between(fast.forward()) < 0.06);
+    }
+
+    #[test]
+    #[ignore = "prints how the planes do"]
+    fn planes_in_numbers() {
+        for plane in &PLANES {
+            let boost = Stick { throttle: 1., boost: true, ..Stick::default() };
+            // Seconds until 90% of the load.
+            let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, plane.corner_speed(1000.));
+            fly(&mut f, plane, Stick { throttle: 0.6, ..Stick::default() }, 1.);
+            let mut wait = 0.;
+            while f.load() < plane.max_g * 0.9 && wait < 3. {
+                f.step(plane, &Stick { pitch: 1., ..boost }, 1. / 120.);
+                wait += 1. / 120.;
+            }
+            let peak = f.turning().to_degrees();
+            let alpha = f.alpha().to_degrees();
+            // The best turn it can go on with.
+            let mut best = (0., 0.);
+            for v in (90..340).step_by(5) {
+                let v = v as f32;
+                let wings = density(1000.) * (v / plane.stall).powi(2);
+                for n in 10..(wings.min(plane.max_g) * 10.) as i32 {
+                    let n = n as f32 / 10.;
+                    let mut f = turning(plane, v, n.max(1.01));
+                    f.power = 2.;
+                    f.fly(plane, &boost, 0.001);
+                    let before = f.speed();
+                    f.fly(plane, &boost, 0.001);
+                    let rate = GRAVITY * (n * n - 1.).max(0.).sqrt() / v;
+                    if f.speed() >= before && rate > best.0 {
+                        best = (rate, v);
+                    }
+                }
+            }
+            let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 150.);
+            f.power = 2.;
+            let mut speeds = 0.;
+            while f.speed() < 300. && speeds < 60. {
+                f.step(plane, &boost, 1. / 60.);
+                speeds += 1. / 60.;
+            }
+            let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, plane.corner_speed(1000.) * 1.15);
+            fly(&mut f, plane, Stick { pitch: 1., ..boost }, 6.);
+            println!(
+                "{:18} onset {wait:.2} s, peak {peak:.1} deg/s at {alpha:.0} deg, sustained {:.1} deg/s at {:.0} m/s, 150-300 in {speeds:.1} s, 6 s of pulling leave {:.0} of {:.0} m/s",
+                plane.name,
+                best.0.to_degrees(),
+                best.1,
+                f.speed(),
+                plane.corner_speed(1000.) * 1.15,
+            );
         }
     }
 
@@ -316,10 +527,13 @@ mod tests {
 
     #[test]
     fn a_vertical_stall_falls_back_to_earth() {
+        // It slides down on its tail first, and the air turns it around once there is enough of it.
         let mut f = Flight::new(Vec3::Y * 3000., Vec3::Y, 20.);
-        fly(&mut f, &PLANES[0], Stick::default(), 5.);
+        fly(&mut f, &PLANES[0], Stick::default(), 3.);
+        assert!(f.velocity.y < 0. && f.forward().dot(f.velocity.normalize()) < 0.9);
+        fly(&mut f, &PLANES[0], Stick::default(), 6.);
         assert!(f.velocity.y < -15. && f.at.y < 3000.);
-        assert!(f.forward().dot(f.velocity.normalize()) > 0.999);
+        assert!(f.forward().dot(f.velocity.normalize()) > 0.9, "{}", f.alpha().to_degrees());
     }
 
     #[test]
@@ -331,7 +545,7 @@ mod tests {
         fly(&mut clean, plane, stick, 1.);
         fly(&mut braking, plane, Stick { brake: true, ..stick }, 1.);
         assert!(clean.speed() - braking.speed() > 10.);
-        assert!((clean.load() - braking.load()).abs() < 0.01);
+        assert!((clean.load() - braking.load()).abs() < 0.8, "{} {}", clean.load(), braking.load());
     }
 
     #[test]

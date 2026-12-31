@@ -2,7 +2,8 @@
 
 use dogfight_rules::flight::Flight;
 use dogfight_rules::land::Land;
-use glam::{Vec3, vec3};
+use dogfight_rules::smooth;
+use glam::{Quat, Vec3, vec3};
 
 use crate::gfx::View;
 use crate::shake::{Rough, Shake};
@@ -62,7 +63,13 @@ impl Camera {
         // Watch a Cobra from the rear quarter, following the momentum
         // instead of swinging through the vertical with the nose.
         let path = flight.path();
-        let swing = flight.alpha() * 0.46;
+        let alpha = flight.alpha();
+        let swing = (alpha - 0.6).max(0.) * 0.67;
+        // Otherwise look nearly where the nose and the gun point. What is left shows how hard the
+        // wings work: the plane rears up in turns, and the world slides past below it.
+        let lean = alpha.clamp(-0.3, 0.6) * 0.72 * (1. - smooth(0.6, 1.1, alpha));
+        let aside = flight.slip().clamp(-0.3, 0.3) * 0.72;
+        let path = path * Quat::from_rotation_y(aside) * Quat::from_rotation_x(lean);
         let chase = path * vec3(-swing.sin(), 0., -swing.cos());
         self.direction = self.direction.lerp(chase, towards(5.2, seconds)).normalize_or(chase);
         let d = self.direction;

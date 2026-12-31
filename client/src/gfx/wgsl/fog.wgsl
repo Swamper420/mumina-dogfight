@@ -64,19 +64,33 @@ fn collar(q: vec3f, thick: f32, torn: f32, seed: f32, lumps: f32) -> f32 {
     return whole_ * smoothstep(holes - 0.13, holes + 0.24, streaks * 0.6 + lumps * 0.4) * thick;
 }
 
-fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f32 {
+// Where the pressure over the wings is low enough, without the turbulence in it. Thickest over the
+// roots, where vortices keep it going, and at first right behind the front edge.
+fn low_air(q: vec3f, thick: f32, tips: f32, side: f32) -> vec2f {
     let out_there = abs(q.x);
     // Behind the front edge of the wings, which are swept.
     let k = q.z - (tips - 0.28 - (1. - out_there) * 0.72);
-    if k <= 0. { return 0.; }
+    if k <= 0. { return vec2f(0.); }
     let y = q.y * side;
-    let high = 0.06 + 0.24 * thick * smoothstep(0., 0.7, k);
-    let lies = smoothstep(-0.05, 0.01, y) * (1. - smoothstep(high * 0.35, high, y));
-    let whole_ = lies * smoothstep(0., 0.13, k) * exp(-k * mix(3.4, 2.1, thick)) * (1. - smoothstep(0.86, 1.02, out_there));
-    if whole_ <= 0.004 { return 0.; }
-    let streaks = puff(vec3f(q.x * 0.85 + seed, y * 0.5, q.z * 0.17 - s.eye.w * 1.6));
-    let holes = 0.66 - 0.24 * thick;
-    return whole_ * smoothstep(holes - 0.16, holes + 0.22, streaks * 0.62 + lumps * 0.38) * thick * 0.62;
+    let root = 1. - smoothstep(0.10, 0.46, out_there);
+    let high = (0.05 + 0.17 * smoothstep(0., 0.55, k)) * thick + root * thick * 0.13 * smoothstep(0.05, 0.5, k) + 0.012;
+    let lies = smoothstep(-0.05, 0.01, y) * (1. - smoothstep(high * 0.45, high, y));
+    // The air recovers behind the wing, later in harder turns.
+    let lasts = exp(-max(k - 0.16, 0.) * (mix(5.2, 1.9, thick) + out_there * 1.1));
+    let tip = 1. - smoothstep(0.86, 1.02, out_there);
+    return vec2f(lies * smoothstep(0., 0.05, k) * lasts * tip * (0.74 + root * 0.26), k);
+}
+
+fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f32 {
+    let low = low_air(q, thick, tips, side);
+    if low.x <= 0.004 { return 0.; }
+    // Streaks near the front edge, which break up into eddies on their way back.
+    let t = s.eye.w;
+    let streaks = puff(vec3f(q.x * 1.5 + seed, q.y * 0.7, q.z * 0.20 - t * 1.6));
+    let eddies = puff(vec3f(q.x * 2.3 - seed, q.y * 2.7, q.z * 1.25 - t * 6.3));
+    let noise = mix(streaks * 0.75 + lumps * 0.25, eddies * 0.62 + lumps * 0.38, smoothstep(0.05, 0.55, low.y));
+    let holes = 0.62 - 0.27 * thick;
+    return low.x * smoothstep(holes - 0.12, holes + 0.17, noise) * thick;
 }
 
 @fragment fn veil(in: Veil, @builtin(front_facing) front: bool) -> @location(0) vec4f {
@@ -108,22 +122,29 @@ fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f
     let shift = hash2(floor(in.at.xy) + fract(s.eye.w * 7.13) * 531.).x;
     let sun = vec3f(dot(s.sun.xyz, right), dot(s.sun.xyz, up), dot(s.sun.xyz, back));
     var light = 0.;
+    var sky_light = 0.;
     var through = 1.;
     for (var i = 0.; i < steps && through > 0.03; i += 1.) {
         let far = start + (i + shift) * long;
         let q = eye + way * far;
         var dense = 0.;
-        var n = vec3f(0., in.shape.w, 0.);
+        var lit = 1.;
         if in.shape.x < 0.5 {
             dense = collar(q, in.back.w, in.shape.y, in.right.w, lumps);
-            n = vec3f(q.xy / max(length(q.xy), 0.02), -0.25);
+            lit = dot(vec3f(q.xy / max(length(q.xy), 0.02), -0.25), sun) * 0.42 + 0.58;
         } else {
             dense = sheet(q, in.back.w, in.shape.z, in.shape.w, in.right.w, lumps);
+            // Its own shade: how much of it is on the way to the sun.
+            if dense > 0. {
+                let above = low_air(q + sun * 0.07, in.back.w, in.shape.z, in.shape.w).x + low_air(q + sun * 0.19, in.back.w, in.shape.z, in.shape.w).x * 1.6;
+                lit = 0.24 + 0.76 * exp(-above * in.back.w * 0.95);
+            }
         }
         if dense <= 0. { continue; }
         // Never a wall in front of who flies through it.
-        let kept = exp(-dense * long * 1.25 * smoothstep(0.5, 7., far));
-        light += through * (1. - kept) * (dot(n, sun) * 0.42 + 0.58);
+        let kept = exp(-dense * long * 1.1 * smoothstep(0.5, 7., far));
+        light += through * (1. - kept) * lit;
+        sky_light += through * (1. - kept) * (0.55 + 0.45 * lit);
         through *= kept;
     }
     let solid = 1. - through;
@@ -131,7 +152,8 @@ fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f
     let far = length(in.middle.xyz);
     let thin = 1. - air(in.middle.xyz / far, far);
     // Drops of water throw light ahead: bright against the sun.
-    let ahead = 0.50 + 1.1 * pow(max(dot(d, s.sun.xyz), 0.), 5.) * (1. - 0.6 * solid);
-    let c = s.sunlight.rgb * light * ahead * cloud_shadow(in.middle.xyz + s.eye.xyz) + (vec3f(0.36, 0.44, 0.56) * s.dim.rgb + BOLT * s.core.w) * solid;
+    let turned = max(dot(d, s.sun.xyz), 0.);
+    let ahead = 0.46 + (0.7 * pow(turned, 4.) + 1.6 * pow(turned, 24.)) * (1. - 0.65 * solid);
+    let c = s.sunlight.rgb * light * ahead * cloud_shadow(in.middle.xyz + s.eye.xyz) + (vec3f(0.36, 0.44, 0.56) * s.dim.rgb + BOLT * s.core.w) * sky_light;
     return vec4f(mix(sky(vec3f(d.x, max(d.y, 0.03), d.z)) * solid, c, thin), solid);
 }
