@@ -1,3 +1,11 @@
+@group(1) @binding(0) var depths: texture_depth_multisampled_2d;
+
+// Metres of air between something and what is behind it.
+fn room_behind(at: vec4f) -> f32 {
+    let depth = textureLoad(depths, vec2i(at.xy), 0);
+    return s.forward.w / max(depth, 1e-6) - s.forward.w / max(at.z, 1e-6);
+}
+
 struct Dot {
     @location(0) at: vec3f,
     @location(1) size: f32,
@@ -13,6 +21,7 @@ struct Sprite {
     @location(3) near: vec3f,
     @location(4) @interpolate(flat) light: vec4f,
     @location(5) @interpolate(flat) lamp: vec3f,
+    @location(6) @interpolate(flat) size: f32,
 }
 
 @vertex fn sprite(@builtin(vertex_index) i: u32, dot_: Dot) -> Sprite {
@@ -30,6 +39,12 @@ struct Sprite {
     out.uv = corner;
     out.color = dot_.color;
     out.more = dot_.more;
+    out.size = dot_.size;
+    if dot_.more.z == 4. {
+        // Shows only inside of clouds, and becomes nothing elsewhere.
+        out.color.a *= smoothstep(0.05, 0.6, cloud(dot_.at, cloud_cover(dot_.at.xz), true));
+        if out.color.a < 0.01 { out.at = vec4f(0., 0., -1., 1.); }
+    }
     // The sun as this sprite sees it.
     let sun = vec2f(dot(SUN, right), dot(SUN, up));
     out.light = vec4f(sun.x * c + sun.y * z, sun.y * c - sun.x * z, -dot(SUN, d), cloud_shadow(dot_.at));
@@ -45,16 +60,19 @@ struct Sprite {
     let thin = 1. - air(in.near / far, far);
     // Never cut the view of who flies through it.
     let close = smoothstep(1.5, 9., far);
-    if kind == 0 {
+    if kind == 0 || kind == 4 {
         // Smoke: a ball with holes.
         let hole = puff(vec3f(in.uv * 0.21, in.more.y) + in.more.y * 7.);
         let detail = puff(vec3f(in.uv * 0.63 + in.more.y, in.more.w * 0.12));
         let body = smoothstep(0., 0.55, (1. - r) * 1.1 + (hole + detail * 0.5 - 0.95) * 0.95);
         let n = vec3f(in.uv + (detail - 0.5) * 0.7, sqrt(max(1. - r * r, 0.)));
         let sun = (dot(normalize(n), in.light.xyz) * 0.5 + 0.5) * in.light.w;
-        let a = in.color.a * body * close;
-        let c = in.color.rgb * (SUNLIGHT * sun * 0.62 + vec3f(0.30, 0.36, 0.46) + in.lamp);
+        // Melts into the ground instead of being cut off by it.
+        let a = in.color.a * body * close * clamp(room_behind(in.at) / (0.25 + in.size * 0.55), 0., 1.);
         let d = in.near / far;
+        // Steam and thin smoke shine when the sun is behind them.
+        let ahead = pow(max(dot(d, SUN), 0.), 6.) * (1. - body * 0.7) * 0.9;
+        let c = in.color.rgb * (SUNLIGHT * (sun * 0.62 + ahead * in.light.w) + vec3f(0.30, 0.36, 0.46) + in.lamp);
         return vec4f(mix(sky(vec3f(d.x, max(d.y, 0.03), d.z)), c, thin) * a, a);
     }
     if kind == 1 {
@@ -65,7 +83,7 @@ struct Sprite {
         let body = smoothstep(0.05, 0.6, (1. - r) * 1.25 + (a + b * 0.55 - 0.95) * 1.1);
         let heat = clamp(body * 1.5 - age * 1.75 + (b - 0.4) * 0.8, 0., 1.);
         let fire = mix(vec3f(2.2, 0.32, 0.03), vec3f(15., 7.6, 2.6), heat * heat) * smoothstep(0., 0.25, heat);
-        let alpha = body * (1. - smoothstep(0.55, 1., age)) * close;
+        let alpha = body * (1. - smoothstep(0.55, 1., age)) * close * clamp(room_behind(in.at) / (0.25 + in.size * 0.4), 0., 1.);
         let soot = vec3f(0.085, 0.078, 0.072) * (SUNLIGHT * 0.45 * in.light.w + 0.5);
         return vec4f((mix(soot, fire, smoothstep(0., 0.18, heat)) * thin + 0.25 * (1. - thin)) * alpha * in.color.a, alpha * in.color.a);
     }
@@ -137,7 +155,9 @@ struct Streak {
     }
     if kind == 2 {
         // Vapour: soft, lit by the sun.
-        let soft = pow(1. - across, 1.3);
+        let at = in.near + s.eye.xyz;
+        let wisps = puff(at / 31.) * 0.6 + puff(at / 9.) * 0.4;
+        let soft = pow(1. - across, 1.3) * smoothstep(0.22, 0.62, wisps + (1. - across) * 0.16);
         let a = in.color.a * soft * smoothstep(3., 16., far);
         return vec4f(in.color.rgb * a * thin + sky(in.near / far) * a * (1. - thin), a);
     }

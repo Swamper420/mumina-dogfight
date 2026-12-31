@@ -4,6 +4,7 @@
 pub mod assets;
 mod land;
 mod pipes;
+mod plating;
 mod targets;
 pub mod text;
 pub mod ui;
@@ -24,6 +25,7 @@ const NEAR: f32 = 0.6;
 const MOST_THINGS: usize = 1024;
 const MOST_DOTS: usize = 8192;
 const MOST_BEAMS: usize = 6144;
+const MOST_FOGS: usize = 48;
 const MOST_INK: usize = 120_000;
 
 /// Where the camera is and looks.
@@ -130,6 +132,20 @@ pub struct Beam {
     pub more: [f32; 4],
 }
 
+/// Fog as a volume around a plane, see `fog.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Fog {
+    /// With the length of one unit.
+    pub at: Vec4,
+    /// With how thick it is, from 0 to 1.
+    pub back: Vec4,
+    /// With a seed.
+    pub right: Vec4,
+    /// Kind, how torn, where the wing tips are, and whether above or below the wings.
+    pub shape: Vec4,
+}
+
 /// What is not a thing but how it feels.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mood {
@@ -179,6 +195,7 @@ pub struct Shot<'a> {
     pub focus: Vec3,
     pub dots: &'a mut Vec<Dot>,
     pub beams: &'a [Beam],
+    pub fogs: &'a [Fog],
     pub mood: Mood,
     pub sun_shows: f32,
     pub lamps: &'a mut Vec<Lamp>,
@@ -345,6 +362,7 @@ impl Gfx {
         let skip = shot.dots.len().saturating_sub(MOST_DOTS);
         let dots = &shot.dots[skip..];
         let beams = &shot.beams[..shot.beams.len().min(MOST_BEAMS)];
+        let fogs = &shot.fogs[..shot.fogs.len().min(MOST_FOGS)];
         let ink = &shot.ink[..shot.ink.len().min(MOST_INK) / 3 * 3];
 
         let pipes = &self.pipes;
@@ -359,6 +377,7 @@ impl Gfx {
         fill(&pipes.things, bytemuck::cast_slice(&things));
         fill(&pipes.dots, bytemuck::cast_slice(dots));
         fill(&pipes.beams, bytemuck::cast_slice(beams));
+        fill(&pipes.fogs, bytemuck::cast_slice(fogs));
         fill(&pipes.ink, bytemuck::cast_slice(ink));
         let page = self.size().extend(shot.mood.glitch).extend((shot.seconds * 24.).floor() % 512.);
         fill(&pipes.page, bytemuck::bytes_of(&page));
@@ -425,6 +444,7 @@ impl Gfx {
             pass.set_pipeline(&pipes.lay);
             pass.set_bind_group(1, &targets.cloud_group, &[]);
             pass.draw(0..3, 0..1);
+            pass.set_bind_group(1, &targets.depth_group, &[]);
             if !beams.is_empty() {
                 pass.set_pipeline(&pipes.beam);
                 pass.set_vertex_buffer(0, pipes.beams.slice(..));
@@ -434,6 +454,11 @@ impl Gfx {
                 pass.set_pipeline(&pipes.dot);
                 pass.set_vertex_buffer(0, pipes.dots.slice(..));
                 pass.draw(0..4, 0..dots.len() as u32);
+            }
+            if !fogs.is_empty() {
+                pass.set_pipeline(&pipes.fog);
+                pass.set_vertex_buffer(0, pipes.fogs.slice(..));
+                pass.draw(0..14, 0..fogs.len() as u32);
             }
         }
         targets.bloom(&mut encoder, pipes);

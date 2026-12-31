@@ -13,14 +13,14 @@ use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, clie
 use crate::battlefield::Battle;
 use crate::camera::Camera;
 use crate::controls::{Controls, Pad, STICK};
-use crate::effects::{Effects, flame};
+use crate::effects::{Effects, flame, vapour};
 use crate::gfx::assets::MISSILE;
 use crate::gfx::ui::Page;
-use crate::gfx::{self, Beam, Bend, Dot, Gfx, Lamp, Mood, Quality, Shot, Thing};
+use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Thing};
 use crate::news::News;
 use crate::prefs::Prefs;
 use crate::scenery;
-use crate::shake::{Rough, SOUND};
+use crate::shake::Rough;
 use crate::sound::{Cue, Say, Sounds};
 use crate::surfaces::{self, Surfaces};
 use crate::sync::{Seen, Sync};
@@ -103,7 +103,9 @@ pub struct Game {
     pub red: f32,
     slow: f32,
     pub battle: Battle,
-    surfaces: Surfaces,
+    pub surfaces: Surfaces,
+    /// Who is faster than sound.
+    pub ahead: HashMap<Slot, bool>,
     still: Vec<(usize, Thing)>,
     puff_clock: f32,
     #[cfg(feature = "demo")]
@@ -211,6 +213,7 @@ impl ClientGame for Game {
             slow: 0.,
             battle,
             surfaces: Surfaces::default(),
+            ahead: HashMap::new(),
             still,
             puff_clock: 0.,
             #[cfg(feature = "demo")]
@@ -424,6 +427,7 @@ impl Game {
         self.others_shoot(seconds);
         self.move_bullets();
         self.effects.step(&self.gfx.land, WIND, seconds);
+        self.effects.catapults(self.camera.view.eye, seconds);
         self.move_camera(seconds);
         self.news.step(seconds);
         self.happen(seconds);
@@ -478,6 +482,17 @@ impl Game {
                 self.flight = Flight::new(at, way, 230.);
                 self.camera.jump(&self.flight);
             }
+        }
+        #[cfg(feature = "demo")]
+        if hit(&["F10"], None) {
+            // Nearly as fast as sound.
+            self.flight.velocity = self.flight.forward() * 318.;
+            self.fuel = FUEL;
+        }
+        #[cfg(feature = "demo")]
+        if hit(&["F11"], None) {
+            self.flight = Flight::new(vec3(0., 2150., 0.), vec3(0.4, 0., -1.), 260.);
+            self.camera.jump(&self.flight);
         }
         #[cfg(feature = "demo")]
         let (wreck, flares) = (hit(&["F7"], None), hit(&["F8"], None));
@@ -656,15 +671,8 @@ impl Game {
         self.fuel =
             if stick.boost { (self.fuel - seconds).max(0.) } else { (self.fuel + seconds * FUEL / REFUEL).min(FUEL) };
         self.stick = stick;
-        let slower = self.flight.speed();
         for _ in 0..2 {
             self.flight.step(plane, &stick, seconds / 2.);
-        }
-        if slower < SOUND && self.flight.speed() >= SOUND {
-            self.effects.barrier(self.flight.at, self.flight.turn, self.flight.velocity);
-            self.sounds.play(Cue::Far, 0.8);
-            self.camera.shake.shock(0.42);
-            self.camera.shake.kick(vec3(0., 0.4, 2.6));
         }
         let load = self.flight.load();
         self.grey = self.grey.max(smooth(8.2, 13., load) * 0.75);
@@ -943,54 +951,6 @@ impl Game {
         (index, thing)
     }
 
-    /// Nozzles, vapour and smoke of one plane.
-    fn dress(&mut self, p: &Seen, number: u8, beams: &mut Vec<Beam>, dots: &mut Vec<Dot>, puff: bool) {
-        let plane = plane(number);
-        let boost = p.doing & doing::BOOST != 0;
-        let heat = if boost { 1. } else { f32::from(p.throttle) / 100. * 0.12 };
-        let back = p.turn * Vec3::Z;
-        let sides: &[f32] = if plane.nozzle.x > 0. { &[1., -1.] } else { &[1.] };
-        if heat > 0.2 {
-            for side in sides {
-                let at = p.at + p.turn * (plane.nozzle * vec3(*side, 1., 1.));
-                let (beam, dot) = flame(at, back, plane.nozzle_radius, heat, f32::from(p.slot) + side);
-                beams.push(beam);
-                dots.push(dot);
-            }
-        }
-        let speed = p.velocity.length();
-        // How much the way it flies differs from the way it points tells how hard it turns.
-        let slip = p.forward().angle_between(p.velocity);
-        let pull = smooth(0.12, 0.27, slip) * smooth(120., 200., speed);
-        let cold = smooth(3000., 3800., p.at.y) * 0.8;
-        let wing = surfaces::tip(number, plane, self.surfaces.of(p.slot));
-        for (i, side) in [(0, 1.), (1, -1.)] {
-            let tip = p.at + p.turn * (wing * vec3(side, 1., 1.));
-            self.effects.trail((u32::from(p.slot), i), tip, pull.max(cold));
-        }
-        if puff && pull > 0.3 && p.at.distance(self.camera.view.eye) < 900. {
-            self.effects.vapour(p.at, p.turn, p.velocity, plane.tip.x, pull);
-        }
-        if puff && p.at.y < 32. && speed > 90. && self.gfx.land.ground(p.at.x, p.at.z) < -0.5 {
-            self.effects.spray((p.at - back * 14.).with_y(0.3), p.velocity, smooth(32., 6., p.at.y));
-        }
-        if puff && p.health < 48 {
-            let bad = 1. - f32::from(p.health) / 48.;
-            let at = p.at + back * 3.;
-            self.effects.smoke(
-                at,
-                p.velocity * 0.12,
-                1.1 + bad * 1.3,
-                2.2 + bad * 2.,
-                0.13 - bad * 0.07,
-                0.35 + bad * 0.4,
-            );
-            if p.health < 25 {
-                self.effects.fire(at, p.velocity * 0.75, 1.5, 0.35);
-            }
-        }
-    }
-
     fn draw(&mut self, seconds: f32) {
         let mut things = self.still.clone();
         let eye = self.camera.view.eye;
@@ -1073,6 +1033,8 @@ impl Game {
         }
         self.missile_ids = missiles.iter().map(|m| m.id).collect();
         self.effects.paint(&mut things, &mut dots, &mut beams);
+        vapour::scraps(eye, &mut dots);
+        let fogs = self.effects.take_fogs();
         let mut lamps: Vec<Lamp> = Vec::new();
         self.effects.lamps(&mut lamps);
         for m in &missiles {
@@ -1116,6 +1078,7 @@ impl Game {
             focus,
             dots: &mut dots,
             beams: &beams,
+            fogs: &fogs,
             mood,
             sun_shows,
             lamps: &mut lamps,

@@ -28,6 +28,7 @@ struct Scene {
 @group(0) @binding(8) var bumps: texture_2d_array<f32>;
 @group(0) @binding(9) var shadows: texture_depth_2d;
 @group(0) @binding(10) var compares: sampler_comparison;
+@group(0) @binding(11) var plates: texture_2d_array<f32>;   // slope, how rough, how bright; see plating.rs
 
 const SUN = vec3f(-0.62022, 0.36013, 0.69725);
 const SUNLIGHT = vec3f(4.3, 3.35, 2.35);

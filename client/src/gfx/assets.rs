@@ -193,7 +193,7 @@ pub fn ground() -> (Vec<Picture>, Vec<Picture>) {
 }
 
 /// Smooth noise from 0 to 1.
-fn noise(x: f32, y: f32) -> f32 {
+pub fn noise(x: f32, y: f32) -> f32 {
     let hash = |i: i32, j: i32| {
         let mut h = (i.wrapping_mul(374_761_393) ^ j.wrapping_mul(668_265_263)).cast_unsigned();
         h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);

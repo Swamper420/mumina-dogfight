@@ -123,7 +123,23 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
     var light = SUNLIGHT * sun + sky_ambient(n) * lit.g * 1.05;
     // Light that comes back from the sunny side of the valley.
     light += vec3f(0.20, 0.17, 0.10) * (1. - lit.g) * 0.6;
+    // Wet sand mirrors the sky, snow and rock shine a little.
+    let wet = sandy * (1. - smoothstep(0.1, 1.9, p.y));
+    let grain = dot(c, vec3f(0.33));
+    let rough = mix(mix(mix(0.95, 0.62 - grain * 0.5, steep), 0.50, snowy), 0.20, wet);
+    let facing = max(dot(n, -d), 0.03);
+    let mirrors = (0.04 + 0.96 * pow(1. - facing, 5.)) * (1. - rough) * (1. - rough);
     c *= light + lamplight(in.near, n);
-    c += SUNLIGHT * snowy * glint(n, -d, 0.55) * sun * 0.05;
+    if mirrors > 0.004 {
+        let m = reflect(d, n);
+        c = mix(c, sky(normalize(vec3f(m.x, abs(m.y) + 0.05, m.z))) * lit.g, min(mirrors, 0.75));
+    }
+    c += SUNLIGHT * sun * min(glint(n, -d, rough), 9.) * (0.05 + 0.10 * wet);
+    // Single crystals of snow that happen to face the sun.
+    if snowy > 0.2 && far < 700. {
+        let cell = hash2(floor(p.xz * 3.1));
+        let spark = step(0.985, cell.x) * smoothstep(0.93, 1., sin(cell.y * 90. + dot(d, vec3f(140., 90., 170.))));
+        c += SUNLIGHT * lit.r * spark * snowy * smoothstep(700., 150., far) * 1.6;
+    }
     return vec4f(haze(c, d, far), 1.);
 }

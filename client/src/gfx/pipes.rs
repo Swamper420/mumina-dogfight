@@ -5,10 +5,10 @@ use mumina_arcade_sdk::gpu::Canvas;
 use mumina_arcade_sdk::wgpu;
 
 use super::assets::{self, Corner, Model, Picture};
-use super::{Beam, Dot, MOST_BEAMS, MOST_DOTS, MOST_INK, MOST_THINGS, Scene, Thing, text, ui};
+use super::{Beam, Dot, Fog, MOST_BEAMS, MOST_DOTS, MOST_FOGS, MOST_INK, MOST_THINGS, Scene, Thing, text, ui};
 
 pub const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub const DUST: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+pub const DUST: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
 /// The same number is in `model.wgsl`.
@@ -27,6 +27,7 @@ pub struct Pipes {
     pub things: wgpu::Buffer,
     pub dots: wgpu::Buffer,
     pub beams: wgpu::Buffer,
+    pub fogs: wgpu::Buffer,
     pub ink: wgpu::Buffer,
     pub shadow_view: wgpu::TextureView,
     pub scene_group: wgpu::BindGroup,
@@ -46,6 +47,7 @@ pub struct Pipes {
     pub lay: wgpu::RenderPipeline,
     pub dot: wgpu::RenderPipeline,
     pub beam: wgpu::RenderPipeline,
+    pub fog: wgpu::RenderPipeline,
     pub bright: wgpu::RenderPipeline,
     pub down: wgpu::RenderPipeline,
     pub up: wgpu::RenderPipeline,
@@ -294,6 +296,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
     let (colors, bumps) = assets::ground();
     let colors = pictures(device, queue, &colors, Format::Rgba8UnormSrgb, View::D2Array);
     let bumps = pictures(device, queue, &bumps, Format::Rgba8Unorm, View::D2Array);
+    let plates = pictures(device, queue, &super::plating::plates(), Format::Rgba8Unorm, View::D2Array);
     let shadow = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: SHADOW_SIDE, height: SHADOW_SIDE, depth_or_array_layers: 1 },
@@ -324,6 +327,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             texture_type(soft, View::D2Array, false),
             texture_type(wgpu::TextureSampleType::Depth, View::D2, false),
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            texture_type(soft, View::D2Array, false),
         ],
     );
     let view = wgpu::BindingResource::TextureView;
@@ -342,6 +346,7 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             view(&bumps),
             view(&shadow_view),
             wgpu::BindingResource::Sampler(&compares),
+            view(&plates),
         ],
     );
     Grounds { layout, group, shadow_view }
@@ -394,6 +399,7 @@ impl Pipes {
         let sea_shader = with_common(include_str!("wgsl/sea.wgsl"));
         let cloud_shader = with_common(include_str!("wgsl/clouds.wgsl"));
         let effect_shader = with_common(include_str!("wgsl/effects.wgsl"));
+        let fog_shader = with_common(include_str!("wgsl/fog.wgsl"));
         let post_shader = with_common(include_str!("wgsl/post.wgsl"));
         let ui_shader = shader(include_str!("wgsl/ui.wgsl").into());
 
@@ -530,25 +536,28 @@ impl Pipes {
                 ..screen
             },
         );
-        let effect = |vertex, fragment, buffers| {
+        let effect = |module, vertex, fragment, compare, buffers| {
             pipeline(
                 device,
                 &Pipe {
-                    module: &effect_shader,
+                    module,
                     vertex,
                     fragment: Some(fragment),
+                    layouts: &[&grounds.layout, &depth_layout],
                     buffers,
                     strip: true,
                     blend: over,
-                    depth: Some((wgpu::CompareFunction::Greater, false)),
+                    depth: Some((compare, false)),
                     ..solid
                 },
             )
         };
         let dot_buffers = [stride::<Dot>(Instance, &dot)];
         let beam_buffers = [stride::<Beam>(Instance, &beam)];
-        let dot_pipe = effect("sprite", "cloudlet", &dot_buffers);
-        let beam_pipe = effect("beam", "streak", &beam_buffers);
+        let dot_pipe = effect(&effect_shader, "sprite", "cloudlet", wgpu::CompareFunction::Greater, &dot_buffers);
+        let beam_pipe = effect(&effect_shader, "beam", "streak", wgpu::CompareFunction::Greater, &beam_buffers);
+        let fog_buffers = [stride::<Fog>(Instance, &beam[..4])];
+        let fog_pipe = effect(&fog_shader, "hang", "veil", wgpu::CompareFunction::Always, &fog_buffers);
         let write = pipeline(
             device,
             &Pipe {
@@ -601,6 +610,7 @@ impl Pipes {
             things: buffer(device, MOST_THINGS * size_of::<Thing>(), Usage::VERTEX),
             dots: buffer(device, MOST_DOTS * size_of::<Dot>(), Usage::VERTEX),
             beams: buffer(device, MOST_BEAMS * size_of::<Beam>(), Usage::VERTEX),
+            fogs: buffer(device, MOST_FOGS * size_of::<Fog>(), Usage::VERTEX),
             ink: buffer(device, MOST_INK * size_of::<ui::Ink>(), Usage::VERTEX),
             shade_group: group(device, &shade_layout, vec![scene.as_entire_binding()]),
             scene,
@@ -628,6 +638,7 @@ impl Pipes {
             lay,
             dot: dot_pipe,
             beam: beam_pipe,
+            fog: fog_pipe,
             write,
         };
         (pipes, models)
@@ -647,6 +658,7 @@ mod tests {
             ("sky", include_str!("wgsl/sky.wgsl")),
             ("clouds", include_str!("wgsl/clouds.wgsl")),
             ("effects", include_str!("wgsl/effects.wgsl")),
+            ("fog", include_str!("wgsl/fog.wgsl")),
             ("post", include_str!("wgsl/post.wgsl")),
         ];
         let all = scene.map(|(name, wgsl)| (name, [common, wgsl].concat()));

@@ -1,5 +1,7 @@
 //! Smoke, fire, sparks, tracers, vapour and pieces of what used to fly.
 
+pub mod vapour;
+
 use std::collections::{HashMap, VecDeque};
 
 use dogfight_rules::Random;
@@ -8,7 +10,8 @@ use dogfight_rules::smooth;
 use glam::{Quat, Vec3, Vec4, vec3};
 
 use crate::gfx::assets::SHARD;
-use crate::gfx::{Beam, Bend, Dot, Lamp, Thing};
+use crate::gfx::{Beam, Bend, Dot, Fog, Lamp, Thing};
+use vapour::Burst;
 
 const SMOKE: f32 = 0.;
 const FIRE: f32 = 1.;
@@ -61,6 +64,9 @@ struct Light {
 /// The front of an explosion.
 struct Wave {
     at: Vec3,
+    velocity: Vec3,
+    /// Metres per second.
+    pace: f32,
     size: f32,
     age: f32,
 }
@@ -103,6 +109,8 @@ pub struct Effects {
     waves: Vec<Wave>,
     blazes: Vec<Blaze>,
     fuses: Vec<Fuse>,
+    fogs: Vec<Fog>,
+    bursts: Vec<Burst>,
     puff_clock: f32,
     /// What went off by itself since the last look, and how large it was.
     pub bangs: Vec<(Vec3, f32)>,
@@ -120,6 +128,8 @@ impl Effects {
             waves: Vec::new(),
             blazes: Vec::new(),
             fuses: Vec::new(),
+            fogs: Vec::new(),
+            bursts: Vec::new(),
             puff_clock: 0.,
             bangs: Vec::new(),
         }
@@ -209,25 +219,10 @@ impl Effects {
         }
     }
 
-    /// Water that hard turns press out of the air over the wings.
-    pub fn vapour(&mut self, at: Vec3, turn: Quat, velocity: Vec3, tip: f32, strength: f32) {
-        for side in [-1., 1.] {
-            for along in [0.32, 0.55, 0.8] {
-                let from = at + turn * vec3(side * tip * along, 0.45, 0.4 + along * 2.4 + self.dice.both() * 0.7);
-                let life = 0.13 + self.dice.roll() * 0.10;
-                let color = Vec4::new(1.05, 1.05, 1.08, 0.42 * strength);
-                let mut p = self.particle(SMOKE, from, velocity * 0.96, 0.9 + strength * 0.7, life, color);
-                p.drag = 1.;
-                p.grow = 7.;
-                self.add(p);
-            }
-        }
-    }
-
     /// `size` 1 is a plane.
     pub fn explosion(&mut self, at: Vec3, velocity: Vec3, size: f32) {
         self.light(at, velocity * 0.2, 800. * size, 0.9, vec3(26., 11.5, 4.4));
-        self.waves.push(Wave { at, size, age: 0. });
+        self.waves.push(Wave { at, velocity: Vec3::ZERO, pace: 330., size, age: 0. });
         self.glow(at, velocity * 0.2, 90. * size, 0.22, vec3(14., 8., 4.));
         self.glow(at, velocity * 0.2, 34. * size, 0.7, vec3(5., 2.2, 0.7));
         let mut ring = self.particle(RING, at, Vec3::ZERO, 8. * size, 0.45, Vec4::new(0.9, 0.75, 0.6, 0.));
@@ -282,37 +277,6 @@ impl Effects {
             let mut p = self.particle(SMOKE, at, up, 2.2 * size, life, Vec4::new(0.95, 0.97, 1., 0.55));
             p.rise = -26.;
             p.drag = 0.6;
-            self.add(p);
-        }
-    }
-
-    /// Mist that a plane right above the sea pulls up.
-    pub fn spray(&mut self, at: Vec3, velocity: Vec3, strength: f32) {
-        for side in [-1., 1.] {
-            let across = velocity.cross(Vec3::Y).normalize_or(Vec3::X) * side;
-            let way = velocity * 0.45
-                + across * (9. + self.dice.roll() * 7.)
-                + Vec3::Y * (7. + self.dice.roll() * 9.) * strength;
-            let from = at + across * (1. + self.dice.roll() * 2.5);
-            let life = 0.8 + self.dice.roll() * 0.7;
-            let color = Vec4::new(0.95, 0.98, 1., 0.42 * strength);
-            let mut p = self.particle(SMOKE, from, way, 1.6 + strength * 1.2, life, color);
-            p.rise = -12.;
-            p.grow = 7.;
-            self.add(p);
-        }
-    }
-
-    /// A plane becomes faster than its own sound.
-    pub fn barrier(&mut self, at: Vec3, turn: Quat, velocity: Vec3) {
-        for i in 0..26 {
-            let angle = i as f32 / 26. * std::f32::consts::TAU;
-            let out = turn * vec3(angle.cos(), angle.sin(), 0.);
-            let push = velocity * 0.93 + out * (16. + self.dice.roll() * 6.);
-            let life = 0.35 + self.dice.roll() * 0.35;
-            let mut p = self.particle(SMOKE, at + out * 3.4, push, 2.1, life, Vec4::new(1., 1., 1., 0.36));
-            p.drag = 0.8;
-            p.grow = 10.;
             self.add(p);
         }
     }
@@ -394,9 +358,11 @@ impl Effects {
         });
         self.waves.retain_mut(|wave| {
             wave.age += seconds;
+            wave.at += wave.velocity * seconds;
             wave.age < 1.1
         });
         self.step_fires(land, seconds);
+        self.step_bursts(seconds);
         let mut shards = std::mem::take(&mut self.shards);
         shards.retain_mut(|shard| {
             shard.left -= seconds;
@@ -516,7 +482,7 @@ impl Effects {
     pub fn blasts(&self) -> Vec<Bend> {
         let bend = |wave: &Wave| {
             let fade = 1. - wave.age / 1.1;
-            Bend { at: wave.at, radius: 6. + 330. * wave.age, strength: 0.034 * fade * fade * wave.size.sqrt() }
+            Bend { at: wave.at, radius: 6. + wave.pace * wave.age, strength: 0.034 * fade * fade * wave.size.sqrt() }
         };
         self.waves.iter().map(bend).collect()
     }
@@ -562,7 +528,7 @@ impl Effects {
                 }
                 let end = |p: &(Vec3, f32, f32)| {
                     let old = p.2 / life;
-                    let width = if missile { 0.55 + old * 3.6 } else { 0.10 + old * 0.75 };
+                    let width = if missile { 0.55 + old * 3.6 } else { 0.10 + old * 1.15 };
                     let solid = p.1 * (1. - old) * if missile { 0.72 } else { 0.55 };
                     (p.0.extend(width), [1.45, 1.38, 1.32, solid])
                 };

@@ -4,6 +4,7 @@ mod battlefield;
 mod camera;
 mod controls;
 mod desk;
+mod dress;
 mod effects;
 mod game;
 mod gfx;

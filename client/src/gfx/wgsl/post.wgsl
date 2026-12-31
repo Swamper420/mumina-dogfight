@@ -65,7 +65,32 @@ fn flare(uv: vec2f) -> vec3f {
 
 fn glow(uv: vec2f) -> vec3f { return textureSampleLevel(bloom, once, uv, 0.).rgb; }
 
-// Dust, smudges and drops on the glass, seen only against the light. Drawn once.
+fn hash3(p: vec2f) -> vec3f {
+    let q = fract(vec3f(p.xyx) * vec3f(0.1031, 0.1030, 0.0973));
+    let r = q + dot(q, q.yxz + 33.33);
+    return fract((r.xxy + r.yzz) * r.zyx);
+}
+
+// Soft lumps, equally strong between the points and on them.
+fn lumps(p: vec2f) -> vec3f {
+    let i = floor(p);
+    let f = p - i;
+    let w = vec4f((1. - f.x) * (1. - f.y), f.x * (1. - f.y), (1. - f.x) * f.y, f.x * f.y);
+    let sum = hash3(i) * w.x + hash3(i + vec2f(1., 0.)) * w.y + hash3(i + vec2f(0., 1.)) * w.z + hash3(i + 1.) * w.w;
+    return (sum - 0.5) / length(w);
+}
+
+// Grain of film, from -1 to 1. Mostly grey, with a hint of colour.
+fn silver(p: vec2f) -> vec3f {
+    // Turned, so that no rows show.
+    let fine = lumps(vec2f(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) * 0.95 + 900.);
+    let coarse = lumps(vec2f(p.x * 0.6 + p.y * 0.8, p.y * 0.6 - p.x * 0.8) * 0.36 + 2100.);
+    let grains = fine * 0.95 + coarse * 0.5;
+    return mix(vec3f(grains.y), grains, 0.28);
+}
+
+// Dust, smudges and drops on the glass, seen only against the light. Drawn once. Next to it the
+// grain of the film, one speck for each pixel.
 @fragment fn dirt(in: Full) -> @location(0) vec4f {
     let uv = in.uv;
     let p = uv * vec2f(s.size.z / s.size.w, 1.);
@@ -83,7 +108,7 @@ fn glow(uv: vec2f) -> vec3f { return textureSampleLevel(bloom, once, uv, 0.).rgb
         }
     }
     let smear = puff(vec3f(p * vec2f(0.35, 0.8) + p.yx * 0.2, 0.7));
-    return vec4f((sum + smoothstep(0.45, 0.85, smear) * 0.38) * 0.4);
+    return vec4f((sum + smoothstep(0.45, 0.85, smear) * 0.38) * 0.4, silver(in.at.xy) * 0.4 + 0.5);
 }
 
 // Light from around the sun that gets past planes and mountains.
@@ -153,6 +178,15 @@ fn drops(uv: vec2f) -> vec3f {
     return vec3f(bend, dark);
 }
 
+// Another piece of the film 24 times a second like in the cinema: when each frame has its own, the
+// eye sees only their mean, which is nothing. The grains are as large on every screen.
+fn grain(at: vec2f) -> vec3f {
+    let film = vec2f(textureDimensions(dust));
+    let size = max(s.size.w / 1000., 0.8);
+    let shift = hash2(vec2f(floor(s.eye.w * 24.) % 1024., 7.));
+    return (textureSampleLevel(dust, once, fract(at / size / film + shift), 0.).gba - 0.5) * 2.5;
+}
+
 @fragment fn develop(in: Full) -> @location(0) vec4f {
     let flat_out = vec2f(s.size.z / s.size.w, 1.);
     var uv = in.uv;
@@ -217,8 +251,8 @@ fn drops(uv: vec2f) -> vec3f {
     let tunnel = smoothstep(0.75 - s.mood.x * 0.75, 1.0 - s.mood.x * 0.45, edge * 1.25);
     c = mix(c, vec3f(grey) * 0.25 * (1. - tunnel), clamp(s.mood.x * (0.4 + tunnel), 0., 1.));
     c = mix(c, vec3f(0.62, 0.02, 0.0), clamp(s.mood.y * smoothstep(0.28, 1.0, edge), 0., 0.55));
-    // Grain of film, stronger in the shadows.
-    let r = hash2(in.at.xy + fract(s.eye.w * 7.13) * 531.);
-    c += (r.x + r.y - 1.) * 0.052 * sqrt(max(c, vec3f(0.0004))) * (1. - 0.55 * grey);
+    let now = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    // Strongest in dark greys, little of it in bright light.
+    c += grain(in.at.xy) * 0.115 * sqrt(max(c, vec3f(0.0006))) * (1. - 0.62 * smoothstep(0.1, 0.9, now)) * (1. + 0.5 * s.mood.w);
     return vec4f(max(c, vec3f(0.)), 1.);
 }
