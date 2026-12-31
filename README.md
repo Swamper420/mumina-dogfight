@@ -28,7 +28,7 @@ You need a Mumina server and apps of version 10.6 or newer. Players need a graph
 
 The game shows up behind the Arcade button. To update it, add the newer file the same way.
 
-**"Failed to make memory executable"?** The service of servers installed before 10.6 doesn't allow games yet. [Allow it once](https://github.com/Swamper420/mumina/blob/main/docs/DEPLOYMENT.md#4-running-with-systemd), then start the game again.
+**"Failed to make memory executable"?** The systemd service that came with Mumina 10.6.0 and older doesn't allow games yet. [Allow it once](https://github.com/Swamper420/mumina/blob/main/docs/DEPLOYMENT.md#4-running-with-systemd), then start the game again.
 
 The game runs in a sandbox. It can't reach files, the network or the voice chat, neither on the server nor on a player's device.
 
