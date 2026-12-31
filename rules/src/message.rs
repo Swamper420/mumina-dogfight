@@ -4,7 +4,7 @@ use glam::{Quat, Vec3};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Place in the list of planes: below [`crate::MOST_PLANES`].
+/// Stable pilot identifier. Late arrivals can queue while all aircraft are in use.
 pub type Slot = u8;
 
 /// Where a plane is.
@@ -47,6 +47,26 @@ pub enum Mode {
     #[default]
     Teams,
     Alone,
+    Strike,
+}
+
+/// Reserved missile destination, outside the pilot slot range.
+pub const RADAR_SITE: Slot = Slot::MAX;
+pub const RADAR_HITS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Strike {
+    pub wins: [u8; 2],
+    pub attackers: u8,
+    /// Missile impacts still needed.
+    pub remaining: u8,
+}
+
+impl Strike {
+    #[must_use]
+    pub fn finished(self) -> bool {
+        self.wins.contains(&3)
+    }
 }
 
 /// The time of day and the weather.
@@ -83,11 +103,25 @@ pub struct Settings {
     pub skill: u8,
     pub minutes: u8,
     pub sky: Sky,
+    pub no_hud: bool,
+    pub disco: bool,
+    /// Missiles, bullets and flares are Mikus. Only for the looks.
+    pub miku: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { mode: Mode::Teams, map: crate::land::Map::default(), planes: 10, skill: 1, minutes: 8, sky: Sky::Varied }
+        Self {
+            mode: Mode::Teams,
+            map: crate::land::Map::default(),
+            planes: 10,
+            skill: 1,
+            minutes: 8,
+            sky: Sky::Varied,
+            no_hud: false,
+            disco: true,
+            miku: false,
+        }
     }
 }
 
@@ -121,21 +155,43 @@ pub enum ToServer {
     Flare,
     /// I flew into something.
     Crash,
+    /// Leave the flight line, including the next round.
+    StandDown,
     /// Only from the host.
     Set(Settings),
 }
+
+/// Totals for a timed battle or a whole best-of-five.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchStats {
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub crashes: u32,
+    pub missiles: u32,
+    pub flares: u32,
+    pub radar_hits: u32,
+    pub fastest_kmh: u16,
+    /// Fictional replacement cost in millions.
+    pub claims: u32,
+}
+
+/// The insurance company's completely made-up price list, in plane order.
+pub const WRITE_OFF: [u32; crate::planes::PLANES.len()] = [85, 68, 110, 97, 12, 35, 4, 125, 185, 48, 73, 119];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pilot {
     pub slot: Slot,
     pub name: String,
     pub bot: bool,
+    pub ready: bool,
     pub team: u8,
     pub plane: u8,
     pub kills: u16,
     pub deaths: u16,
     pub assists: u16,
     pub score: u32,
+    pub stats: MatchStats,
 }
 
 /// One plane in the air.
@@ -147,6 +203,8 @@ pub struct Now {
     pub throttle: u8,
     /// In percent.
     pub health: u8,
+    /// Still on their racks.
+    pub missiles: u8,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -174,6 +232,10 @@ pub enum Weapon {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Stage {
+    Ready {
+        launch_ms: Option<u32>,
+    },
+    Strike,
     /// Until this moment.
     Fight {
         until_ms: u32,
@@ -182,6 +244,13 @@ pub enum Stage {
         until_ms: u32,
         winner: Winner,
     },
+}
+
+impl Stage {
+    #[must_use]
+    pub fn fighting(self) -> bool {
+        matches!(self, Self::Fight { .. } | Self::Strike)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +271,7 @@ pub enum ToClient {
         settings: Settings,
         host: Slot,
         stage: Stage,
+        strike: Option<Strike>,
         /// Never `Varied`.
         sky: Sky,
     },

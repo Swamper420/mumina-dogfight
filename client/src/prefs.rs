@@ -20,10 +20,8 @@ pub struct Prefs {
     pub shake: u8,
     /// Warnings and the radio speak.
     pub voices: bool,
-    /// The upper arrow key pulls the nose up instead of pushing it down.
+    /// Pushing the stick or arrow up pulls the nose up instead of pushing it down.
     pub climb: bool,
-    /// The arrow keys say where to go, and the plane does the rest. On phones always.
-    pub easy: bool,
 }
 
 impl Default for Prefs {
@@ -39,7 +37,6 @@ impl Default for Prefs {
             shake: 2,
             voices: true,
             climb: false,
-            easy: false,
         }
     }
 }

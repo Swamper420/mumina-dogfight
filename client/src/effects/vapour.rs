@@ -1,12 +1,12 @@
 //! Water that comes out of the air: over the wings, around planes near the speed of sound, over the
 //! sea, on the decks of carriers and in clouds.
 
+use dogfight_rules::flight::sound_speed;
 use dogfight_rules::{Random, smooth};
 use glam::{Quat, Vec3, Vec4, vec3, vec4};
 
 use super::{Effects, RING, SMOKE, Wave};
 use crate::gfx::{Dot, Fog};
-use crate::shake::SOUND;
 
 /// Kinds of fog in `fog.wgsl`.
 const COLLAR: f32 = 0.;
@@ -30,7 +30,7 @@ pub(super) struct Burst {
 
 /// How much of a collar the air forms at this speed.
 pub fn collar(speed: f32, height: f32) -> f32 {
-    let mach = speed / SOUND;
+    let mach = speed / sound_speed(height);
     smooth(0.89, 0.985, mach) * smooth(1.028, 1.002, mach) * (0.45 + 0.55 * smooth(6000., 2000., height))
 }
 
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn the_collar_shows_only_around_the_speed_of_sound() {
         assert_eq!(collar(265., 500.), 0.);
-        assert!(collar(SOUND * 0.995, 500.) > 0.9);
+        assert!(collar(sound_speed(500.) * 0.995, 500.) > 0.9);
         assert_eq!(collar(420., 500.), 0.);
     }
 

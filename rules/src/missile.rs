@@ -2,10 +2,17 @@
 
 use glam::{Quat, Vec3};
 
+use crate::flight::GRAVITY;
+
 pub const DAMAGE: f32 = 72.;
 /// It goes off this close to its target.
 pub const FUSE: f32 = 13.;
 pub const LIFE: f32 = 9.;
+/// Seconds it falls clear of the plane before its motor lights, and that the motor burns.
+pub const DROP: f32 = 0.32;
+pub const BURN: f32 = 2.5;
+/// How hard the rack pushes it away, in metres per second.
+const PUSH: f32 = 6.5;
 /// A lock needs the target this close and this near to the nose (radians), for this long.
 pub const RANGE: f32 = 4_200.;
 pub const CONE: f32 = 0.34;
@@ -23,19 +30,38 @@ pub struct Missile {
     pub at: Vec3,
     pub velocity: Vec3,
     pub age: f32,
+    /// The part of its velocity that comes from the push and the fall.
+    pub fall: Vec3,
 }
 
 impl Missile {
+    /// Just off its rack, under a plane at `at` that flies like this.
+    #[must_use]
+    pub fn leaving(at: Vec3, turn: Quat, velocity: Vec3, rack: Vec3) -> Self {
+        let fall = turn * Vec3::NEG_Y * PUSH;
+        Self { at: at + turn * rack, velocity: velocity + fall, age: 0., fall }
+    }
+
     /// Fly on for a moment, towards `target` (where and how fast it is) as well as it can. False
     /// when it has lost it.
     pub fn step(&mut self, target: Option<(Vec3, Vec3)>, seconds: f32) -> bool {
         self.age += seconds;
+        if self.age < DROP {
+            let pull = Vec3::NEG_Y * GRAVITY * seconds;
+            self.velocity += pull;
+            self.fall += pull;
+        } else {
+            // With speed from the motor the fins bite, and it flies where it points.
+            let bite = self.fall * (1. - (-4.5 * seconds).exp());
+            self.velocity -= bite;
+            self.fall -= bite;
+        }
         let speed = self.velocity.length().max(1.);
         let along = self.velocity / speed;
         let mut sees = true;
         let mut heading = along;
         if let Some((at, velocity)) = target
-            && self.age > 0.25
+            && self.age > DROP + 0.08
         {
             let aim = crate::lead(self.at, Vec3::ZERO, at, velocity, speed) - self.at;
             let angle = along.angle_between(aim);
@@ -47,8 +73,10 @@ impl Missile {
                 heading = Quat::from_axis_angle(axis, angle.min(most)) * along;
             }
         }
-        let gain = if self.age < 2.5 { 330. } else { -35. };
-        self.velocity = heading * (speed + gain * seconds).min(TOP);
+        if self.age >= DROP {
+            let gain = if self.age < DROP + BURN { 330. } else { -35. };
+            self.velocity = heading * (speed + gain * seconds).min(TOP);
+        }
         self.at += self.velocity * seconds;
         sees
     }
@@ -70,7 +98,7 @@ mod tests {
 
     fn chase(turn: impl Fn(f32) -> Vec3) -> f32 {
         let mut target = vec3(0., 2000., -1800.);
-        let mut missile = Missile { at: vec3(0., 2000., 0.), velocity: vec3(0., 0., -250.), age: 0. };
+        let mut missile = Missile { at: vec3(0., 2000., 0.), velocity: vec3(0., 0., -250.), age: 0., fall: Vec3::ZERO };
         let mut best = f32::MAX;
         for k in 0..(LIFE * 60.) as u32 {
             let velocity = turn(k as f32 / 60.);
@@ -81,6 +109,29 @@ mod tests {
             best = best.min(closest(missile.at, missile.velocity, target, velocity, 1. / 60.));
         }
         best
+    }
+
+    #[test]
+    fn it_falls_clear_before_the_motor_lights() {
+        // Also upside down, and in a hard turn.
+        for turn in [Quat::IDENTITY, Quat::from_rotation_z(3.), Quat::from_rotation_z(1.4)] {
+            let velocity = turn * vec3(0., 0., -250.);
+            let mut missile = Missile::leaving(Vec3::Y * 2000., turn, velocity, vec3(3., -0.5, 1.));
+            let mut plane = Vec3::Y * 2000.;
+            let own = |missile: &Missile, plane: Vec3| turn.inverse() * (missile.at - plane);
+            while missile.age < DROP {
+                missile.step(None, 1. / 60.);
+                plane += velocity / 60.;
+            }
+            let place = own(&missile, plane);
+            assert!(place.y < -1.9 && place.z.abs() < 2., "{place}");
+            for _ in 0..60 {
+                missile.step(None, 1. / 60.);
+                plane += velocity / 60.;
+            }
+            let place = own(&missile, plane);
+            assert!(place.z < -100. && place.y > -8., "{place}");
+        }
     }
 
     #[test]

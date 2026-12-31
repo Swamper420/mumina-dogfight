@@ -2,11 +2,12 @@
 
 use std::collections::VecDeque;
 
-use dogfight_rules::message::{MissileNow, Slot, Weapon};
+use dogfight_rules::message::{Slot, Weapon};
 use dogfight_rules::smooth;
 use glam::{Vec3, vec3};
 
 use crate::game::{Doing, Game};
+use crate::launches::Flown;
 use crate::sound::Cue;
 use crate::sync::Seen;
 
@@ -20,7 +21,7 @@ const STEP: f64 = 24.;
 struct Moment {
     at: f64,
     planes: Vec<Seen>,
-    missiles: Vec<MissileNow>,
+    missiles: Vec<Flown>,
 }
 
 #[derive(Clone)]
@@ -70,14 +71,13 @@ impl Clip {
                 turn: from.turn.slerp(to.turn, t),
                 velocity: from.velocity.lerp(to.velocity, t),
                 rates: from.rates.lerp(to.rates, t),
+                load: from.load + (to.load - from.load) * t,
                 ..*to
             },
             _ => *to,
         };
-        let missile = |to: &MissileNow| match a.missiles.iter().find(|m| m.id == to.id) {
-            Some(from) => {
-                MissileNow { at: from.at.lerp(to.at, t), velocity: from.velocity.lerp(to.velocity, t), ..*to }
-            }
+        let missile = |to: &Flown| match a.missiles.iter().find(|m| m.key == to.key) {
+            Some(from) => from.towards(to, t),
             None => *to,
         };
         Moment {
@@ -100,7 +100,7 @@ impl Replay {
         self.show.is_some()
     }
 
-    pub fn record(&mut self, now: f64, planes: Vec<Seen>, missiles: Vec<MissileNow>) {
+    pub fn record(&mut self, now: f64, planes: Vec<Seen>, missiles: Vec<Flown>) {
         if self.tape.back().is_some_and(|m| now - m.at < STEP) {
             return;
         }
@@ -155,13 +155,13 @@ impl Game {
     pub fn record(&mut self, own: Option<Seen>) {
         let mut planes: Vec<Seen> = self.planes.iter().filter(|p| p.slot != self.me).copied().collect();
         planes.extend(own);
-        self.replay.record(self.now, planes, self.sync.missiles(self.now));
+        self.replay.record(self.now, planes, self.launches.flown.clone());
     }
 
-    pub fn missiles_seen(&self) -> Vec<MissileNow> {
+    pub fn missiles_seen(&self) -> Vec<Flown> {
         match &self.replay.show {
             Some(show) => show.clip.see(show.clock).missiles,
-            None => self.sync.missiles(self.now),
+            None => self.launches.flown.clone(),
         }
     }
 
@@ -267,7 +267,7 @@ mod tests {
 
     fn plane(slot: Slot, x: f32) -> Seen {
         let (at, turn, velocity) = (vec3(x, 900., 0.), Quat::IDENTITY, Vec3::X * 200.);
-        Seen { slot, at, turn, velocity, rates: Vec3::ZERO, doing: 0, throttle: 90, health: 60 }
+        Seen { slot, at, turn, velocity, rates: Vec3::ZERO, load: 1., doing: 0, throttle: 90, health: 60, missiles: 4 }
     }
 
     /// Two planes behind each other, one of them gone after three seconds.

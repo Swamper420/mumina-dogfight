@@ -1,6 +1,7 @@
 //! The half of Dogfight that runs in the players' apps.
 
 mod battlefield;
+mod birds;
 mod camera;
 mod controls;
 mod desk;
@@ -9,10 +10,12 @@ mod effects;
 mod game;
 mod gfx;
 mod hud;
+mod launches;
 mod menu;
 mod news;
 mod prefs;
 mod replay;
+mod report;
 mod ride;
 mod scenery;
 mod shake;

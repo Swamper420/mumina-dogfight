@@ -9,7 +9,7 @@ use dogfight_rules::land::Land;
 use dogfight_rules::smooth;
 use glam::{Quat, Vec3, Vec4, vec3};
 
-use crate::gfx::assets::SHARD;
+use crate::gfx::assets::{MINI_MIKU, SHARD};
 use crate::gfx::{Beam, Bend, Dot, Fog, Lamp, Thing};
 use vapour::Burst;
 
@@ -361,18 +361,27 @@ impl Effects {
         self.smoke(at, velocity * 0.6, 1.3, 0.7, 0.2, 0.5);
     }
 
-    pub fn flares(&mut self, at: Vec3, turn: Quat, velocity: Vec3) {
-        self.light(at - Vec3::Y * 12., velocity * 0.72, 420., 2.8, vec3(8., 5.6, 3.8));
+    pub fn flares(&mut self, at: Vec3, turn: Quat, velocity: Vec3, disco: bool) {
+        let lamp = if disco { vec3(5., 2., 8.) } else { vec3(8., 5.6, 3.8) };
+        self.light(at - Vec3::Y * 12., velocity * 0.72, 420., 2.8, lamp);
         for i in 0..8 {
             let side = if i % 2 == 0 { 1. } else { -1. };
             let push = turn * vec3(side * (16. + i as f32 * 5.), -12. - i as f32 * 2., 14.) + self.dice.ball() * 5.;
             let life = 2.6 + self.dice.roll();
-            let mut p = self.particle(GLOW, at, velocity * 0.72 + push, 6., life, Vec4::new(10., 6.6, 4., 0.));
+            let tint = if disco {
+                // Both banks fan out from magenta through turquoise to gold.
+                let angle = (i / 2) as f32 * 1.53 + (i % 2) as f32 * 0.45;
+                let channel = |x: f32| (0.5 + 0.5 * (angle + x).cos()).powi(3);
+                vec3(channel(0.), channel(2.094), channel(-2.094)) * 11.
+            } else {
+                vec3(10., 6.6, 4.)
+            };
+            let mut p = self.particle(GLOW, at, velocity * 0.72 + push, 6., life, tint.extend(0.));
             p.rise = -9.;
             p.grow = -1.4;
             p.drag = 0.35;
             // Such a glow leaves smoke behind, see `step`.
-            p.spin = 77.;
+            p.spin = if disco { 78. } else { 77. };
             self.add(p);
         }
     }
@@ -405,16 +414,19 @@ impl Effects {
             p.velocity.y += p.rise * seconds;
             p.at += (p.velocity + if p.kind == SMOKE { wind } else { Vec3::ZERO }) * seconds;
             p.size = (p.size + p.grow * seconds * (1. - 0.5 * p.age / p.life)).max(0.);
-            if p.spin == 77. {
-                smoking.push((p.at, p.velocity, p.age));
+            if p.spin >= 77. {
+                let tint = if p.spin == 78. { p.color.truncate() / 9. + 0.1 } else { Vec3::splat(0.85) };
+                smoking.push((p.at, p.velocity, p.age, tint));
             } else {
                 p.turn += p.spin * seconds;
             }
             p.age < p.life
         });
-        for (at, velocity, age) in smoking {
+        for (at, velocity, age, tint) in smoking {
             if self.dice.roll() < seconds * 28. {
-                self.smoke(at, velocity * 0.1, 1. + age, 2.8, 0.85, 0.32);
+                let mut smoke = self.particle(SMOKE, at, velocity * 0.1, 1. + age, 2.8, tint.extend(0.42));
+                smoke.grow = (1. + age) * 1.1;
+                self.add(smoke);
             }
         }
         self.lights.retain_mut(|light| {
@@ -570,13 +582,25 @@ impl Effects {
     }
 
     /// Hand everything to the painter.
-    pub fn paint(&self, things: &mut Vec<(usize, Thing)>, dots: &mut Vec<Dot>, beams: &mut Vec<Beam>) {
+    pub fn paint(
+        &self,
+        things: &mut Vec<(usize, Thing)>,
+        dots: &mut Vec<Dot>,
+        beams: &mut Vec<Beam>,
+        miku_eye: Option<Vec3>,
+    ) {
         for p in &self.particles {
+            // Every flare carries one, tumbling down.
+            if p.kind == GLOW && p.spin >= 77. && miku_eye.is_some_and(|eye| eye.distance_squared(p.at) < 900. * 900.) {
+                let axis = vec3(p.seed.sin(), 0.6, p.seed.cos()).normalize();
+                let turn = Quat::from_axis_angle(axis, p.age * 5. + p.seed);
+                things.push((MINI_MIKU, Thing::new(p.at, turn, Vec3::splat(1.5), Vec3::ONE)));
+            }
             let t = p.age / p.life;
             let mut color = p.color;
             match p.kind {
                 SMOKE => color.w *= (t * 9.).min(1.) * (1. - t) * (1. - t * 0.4),
-                GLOW if p.spin == 77. => color *= (1. - t * t) * (0.75 + 0.25 * (p.age * 61. + p.seed).sin()),
+                GLOW if p.spin >= 77. => color *= (1. - t * t) * (0.75 + 0.25 * (p.age * 61. + p.seed).sin()),
                 GLOW | RING => color *= (1. - t) * (1. - t),
                 _ => {}
             }
@@ -596,8 +620,19 @@ impl Effects {
             if !b.bright || b.age < 0.012 {
                 continue;
             }
-            let back = b.velocity * 0.017_f32.min(b.age);
-            let color = Vec4::new(9., 4.6, 1.5, 0.) * (1. - b.age * 0.5);
+            let (length, tint) = if let Some(eye) = miku_eye {
+                if eye.distance_squared(b.at) < 450. * 450. {
+                    let rotation = crate::gfx::towards(b.velocity.normalize_or(Vec3::NEG_Z));
+                    // Larger further away, or nobody would see who it is.
+                    let size = 1.1 + b.age.min(0.4) * 6.;
+                    things.push((MINI_MIKU, Thing::new(b.at, rotation, Vec3::splat(size), Vec3::ONE)));
+                }
+                (0.008_f32, Vec4::new(0.4, 6., 5., 0.))
+            } else {
+                (0.017_f32, Vec4::new(9., 4.6, 1.5, 0.))
+            };
+            let back = b.velocity * length.min(b.age);
+            let color = tint * (1. - b.age * 0.5);
             beams.push(Beam {
                 a: (b.at - back).extend(0.05),
                 b: b.at.extend(0.16),

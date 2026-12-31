@@ -1,11 +1,16 @@
 # Credits
 
-The code and the island are made for this game. Everything below comes from others, who share it freely. Models, sounds and textures were converted, shortened or made smaller.
+The code, the island and the F-22, MiG-31, Su-35S and Su-57 meshes are made for this game. Everything below comes from others, who share it freely. Models, sounds and textures were converted, shortened or made smaller.
 
 ## Models (CC0, OpenGameArt)
 
-- Planes: ["Fighter jets"](https://opengameart.org/content/fighter-jets-0) and ["Adversary aircraft"](https://opengameart.org/content/adversary-aircraft) by captainahab62
+- The first eight planes: ["Fighter jets"](https://opengameart.org/content/fighter-jets-0) and ["Adversary aircraft"](https://opengameart.org/content/adversary-aircraft) by captainahab62
 - Carrier: "Early French aircraft carrier Bearn" by captainahab62
+
+## Miku mode (CC BY 4.0, Sketchfab)
+
+- ["Miku PDE (With Bones)"](https://sketchfab.com/3d-models/miku-pde-with-bones-3c61af36882346c68a495e4b514f659b) by [zHairezt](https://sketchfab.com/zHairezt), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Converted for this game, with a second mesh of fewer triangles and smaller pictures.
+- Hatsune Miku is a character of Crypton Future Media, INC., [piapro.net](https://piapro.net). This game is not affiliated with or endorsed by them.
 
 ## Sounds and music (CC0, OpenGameArt)
 

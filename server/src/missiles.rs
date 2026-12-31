@@ -1,6 +1,6 @@
 //! Missiles in the air.
 
-use dogfight_rules::message::{MissileNow, Slot, ToClient, Weapon};
+use dogfight_rules::message::{MissileNow, RADAR_SITE, Slot, ToClient, Weapon};
 use dogfight_rules::missile::{self, FUSE, LIFE, Missile, PAUSE, closest};
 use glam::Vec3;
 use mumina_arcade_sdk::To;
@@ -38,24 +38,35 @@ impl Dogfight {
                 && apart.length() < missile::RANGE * 1.15
                 && seat.flight.forward().angle_between(apart) < missile::CONE * 1.7
         });
-        let to = to.map(|j| self.seats[j].slot);
+        let to = if at == Some(RADAR_SITE) {
+            let Some(strike) = self.strike else { return };
+            let apart = self.settings.map.layout().radar() - seat.place(now);
+            if !self.fighting()
+                || seat.team != strike.attackers
+                || strike.remaining == 0
+                || apart.length() > missile::RANGE * 1.05
+                || seat.flight.forward().angle_between(apart) > missile::CONE * 1.3
+            {
+                return;
+            }
+            at
+        } else {
+            to.map(|j| self.seats[j].slot)
+        };
         let flight = &seat.flight;
-        let side = if (seat.missiles as u8).is_multiple_of(2) { 1. } else { -1. };
+        let (rack, _) = dogfight_rules::planes::plane(seat.plane).rack(seat.missiles as u8 - 1);
         let shot = Shot {
             id: self.next_shot,
             from: seat.slot,
             to,
             lure: None,
-            missile: Missile {
-                at: seat.place(now) + flight.right() * 3. * side - flight.up() * 1.2,
-                velocity: flight.velocity - flight.up() * 6.,
-                age: 0.,
-            },
+            missile: Missile::leaving(seat.place(now), flight.turn, flight.velocity, rack),
         };
         self.next_shot = self.next_shot.wrapping_add(1);
         self.shots.push(shot);
         let seat = &mut self.seats[i];
         seat.missiles -= 1.;
+        seat.stats.missiles += 1;
         seat.launched_at = now;
     }
 
@@ -65,17 +76,32 @@ impl Dogfight {
         let mut shots = std::mem::take(&mut self.shots);
         shots.retain_mut(|shot| {
             let target = shot.to.and_then(|slot| self.seat(slot)).filter(|j| self.seats[*j].alive);
-            let place = target.map(|j| (self.seats[j].place(now), self.seats[j].flight.velocity));
+            let ground = shot.to == Some(RADAR_SITE);
+            let place = if ground {
+                Some((self.settings.map.layout().radar(), Vec3::ZERO))
+            } else {
+                target.map(|j| (self.seats[j].place(now), self.seats[j].flight.velocity))
+            };
             let sees = shot.missile.step(place.or(shot.lure.map(|at| (at, Vec3::ZERO))), seconds);
             if !sees {
                 shot.to = None;
                 shot.lure = None;
             }
             let m = &shot.missile;
-            if let (Some(j), Some((at, velocity))) = (target, place)
-                && closest(m.at, m.velocity, at, velocity, seconds) < FUSE
+            if let Some((at, velocity)) = place
+                && closest(m.at, m.velocity, at, velocity, seconds) < if ground { 25. } else { FUSE }
             {
-                hits.push((shot.from, Some(j), at));
+                if ground
+                    && let Some(strike) = &mut self.strike
+                    && strike.remaining > 0
+                {
+                    strike.remaining -= 1;
+                    if let Some(i) = self.seat(shot.from) {
+                        self.seats[i].stats.radar_hits += 1;
+                    }
+                    self.news = true;
+                }
+                hits.push((shot.from, target, at));
                 return false;
             }
             if self.land.surface(m.at) > m.at.y {

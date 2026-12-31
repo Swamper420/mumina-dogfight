@@ -6,11 +6,11 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 
 **[Download dogfight.mgame](https://github.com/Swamper420/mumina-dogfight/releases/latest/download/dogfight.mgame)** or [watch the trailer](https://swamper420.github.io/Mumina/#dogfight) first.
 
-- Eight planes with guns, guided missiles and flares
-- Teams or everybody alone, with bots that fill the empty seats
+- Twelve planes with guns, guided missiles and flares, including the F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57
+- Teams, everyone for themselves, or Strike with an airfield radar to attack or defend
 - Day, sunset, night, storm and winter, with clouds to hide in
 - A camera that rides along with your missile
-- The last kill of every round again, in slow motion
+- Slow-motion final kills in timed battles
 - Three maps, each with two team bases and a shared airfield for repairs
 - Keyboard on the desktop, thumbs on the phone
 
@@ -60,7 +60,7 @@ The host can choose **Battle → Sky → Winter** on any map. From **Varied**, p
 
 ![Behind an enemy at 11 g, with the lock on and the orange ring ahead of it](docs/fight.jpg)
 
-It flies like the jets in Battlefield: the keys are the stick, and the plane stays the way it is when you let go. To turn, roll to the side and pull. Keep an enemy in front of you until the box says LOCK, then launch. For the gun, shoot at the orange ring, not at the plane. No mouse is needed, not even in the menu.
+Roll to the side and pull to turn. A bank tilts the lift sideways, so pull enough to hold your height. Roll back to level when you want to fly straight. Keep an enemy in front of you until the box says LOCK, then launch. For the gun, shoot at the orange ring, not at the plane. No mouse is needed, not even in the menu.
 
 | | |
 |---|---|
@@ -69,7 +69,8 @@ It flies like the jets in Battlefield: the keys are the stick, and the plane sta
 | Q, E | nose left and right with the rudder, to aim the gun |
 | W | gas |
 | Shift | afterburner |
-| S, Ctrl | airbrake, for tighter turns |
+| J | start the aircraft’s maneuver, press again to cancel |
+| S, Ctrl | airbrake, to shed speed |
 | Space | gun |
 | Enter, F, R | missile |
 | X, C, G | flares, against a missile behind you |
@@ -81,18 +82,67 @@ It flies like the jets in Battlefield: the keys are the stick, and the plane sta
 | -, + | volume, also a slider in the menu |
 | Esc | another plane, settings |
 
-With "Flying: Easy" in the menu, left and right turn at the same height and the plane banks and levels out by itself.
+On a phone, move your left thumb sideways to roll and pull down to raise the nose. **Stick up** in the menu reverses the pitch direction. Lifting your thumb centres the stick and leaves you banked. Use your right thumb for the buttons. CHASE at the top follows your missile.
 
-On a phone the left thumb flies, and the right one has the buttons. CHASE at the top follows your missile.
-
+- The missiles you have left hang under your plane, and everybody can count them. The outer ones go first. Each is pushed off its rack and falls clear before its motor lights. Racks fill up again as you reload.
 - A missile loses you if you turn hard at the last moment, or use flares.
 - Fly over your team's carrier or landing strip, or the shared airfield, for repairs and faster refills of missiles and flares.
-- Hard turns cost speed. Diving brings it back.
-- The first player chooses the map, teams or everybody alone, the number of planes, how good the bots are, the length of a round and the sky.
-- Every round ends with its last kill in slow motion. Esc skips it.
+- **CORNER** shows the speed in km/h for the fastest instantaneous level turn at your altitude. It lights up within 6% of that speed. **DEG/S** shows how fast your flight path is turning, including pulls and dives.
+- Above corner speed, ease off the throttle or use the airbrake. Below it, ease off the stick and accelerate. Holding a hard turn costs speed. Diving brings it back.
+- The host chooses the map, mode, number of planes, bot skill and sky. Teams and Alone also have a round timer.
+- Timed battles replay the last kill in slow motion. Esc skips it.
 - When you break the sound barrier, the number below the speed lights up and you hear a [double boom](docs/sonic-boom.ogg).
 - Team bases shoot at enemy planes. That is only for show and never hurts anybody.
 - The menu also has the quality of the graphics, turns the shaking of the camera down or off, and silences the voices.
+
+## Strike
+
+The host picks **Battle → Mode → Strike**. From the default settings press **Tab**, **Down**, **Right**, then **Enter** to ready up. On a phone, use the arrows and tap **Ready**. The first launch starts five seconds after both sides have pilots and at least one player is ready. Bots can fill empty seats.
+
+- **First to three wins.** There is no round clock. Teams swap attack and defense every round. The HUD shows your role, surviving aircraft on each side, rounds won and the radar's three health segments.
+- **Attack.** Follow the orange diamond to the radar beside the shared runway. Within 4.2 km, aim at the diamond until **LOCK** appears. Press **Enter**, **F**, **R** or tap **Missile**. Three guided missile impacts from your team destroy the radar. Terrain can block a shot.
+- **Defend.** Intercept the attackers before the third hit. Either team wins by eliminating the entire opposing wing. If both teams go down together, the defenders win if the radar survives.
+- **One life per round.** Downed pilots spectate a surviving teammate and fly again at the next launch. Late arrivals can select **Join next round**. Esc returns to the hangar and gives up your current plane. Ready up again to rejoin.
+
+The scoreboard appears for eight seconds between rounds and fourteen seconds after the match. The next match starts automatically if both sides are ready. Changing maps or modes starts a fresh match.
+
+## Silly settings
+
+The host finds these under **Battle** in the menu. They can change at any time without restarting the round, and none of them changes speed, damage or aim.
+
+- **Miku mode.** Missiles and bullets become Mikus, and each flare carries one down. Hold **Z** after a launch to ride along with her. Off by default.
+- **Flares.** Disco or Classic colours. Disco is the default.
+- **No HUD.** Nothing on the screen but the fight. Touch controls and the scoreboard still work.
+
+Always there:
+
+- The kill feed is not kind to anybody, and least of all to those who fly into the ground.
+- The tower comments on how you fly. Turning off **Voices** silences it.
+- Flocks of birds cross your path now and then and scatter. They never hurt your plane.
+- After a match, a report lists everybody's kills, deaths, crashes, launches and top speed, with the insurance bill for the planes they lost.
+
+## Aircraft maneuvers
+
+Press **J** or tap the named button on the right. Check the strip above the flares for **READY**, an entry requirement or the remaining cooldown. Press again to cancel. A Cobra lowers the nose before returning control. You can still fire and use flares during a maneuver.
+
+| Aircraft | Move | How to use it |
+|---|---|---|
+| Su-35S, Su-57 | Cobra | Fly level at least 250 m above the ground. Brake to about 550 km/h and press J. The nose pitches up to 110° relative to the flight path while the plane continues forward and slows sharply. Watch the angle of attack (AOA) and accelerate after recovery. |
+| F-22 Raptor | Power loop | Start level between 702 and 1152 km/h with 600 m of ground clearance, below 2600 m altitude and with at least 21 seconds of boost. The jet pulls through a vertical loop on afterburner. |
+| Eurofighter, Rafale, MiG-29, MiG-21 | Aileron roll | Roll through 360° at the aircraft’s available roll rate. Allow room to lose a little height. |
+| F-15, F-14, F-4, J-20, MiG-31 | Break | Bank hard and pull for a short turn. You take over still banked. |
+
+For a roll or break, hold left or right when you press the button. With no input the jet follows your bank, defaulting to right when level. Both require 150 m of clearance. All moves require at least 1.5 times the current one-g stall speed. The Cobra’s upper limit is 648 km/h.
+
+The [Sukhoi Cobra demonstration](https://saemobilus.sae.org/papers/analysis-su-27-flight-demonstration-1989-paris-airshow-901001) and [F-22 power loop](https://www.afimsc.af.mil/News/Art/igphoto/2002562441/) inspired the moves. The aircraft assignments, entry limits and cooldowns are game rules.
+
+## Flight model
+
+Players and bots use the same point-mass model. The stick commands lift, limited by airspeed, air density and each aircraft’s positive and negative G limits. Drag increases with speed and with the square of lift at a given airspeed. The Mach indicator, sonic boom and vapour cone use the local speed of sound.
+
+The menu shows peak instantaneous performance at sea level. In a coordinated level turn at speed `v` and load `n`, the rate in radians per second is `g × sqrt(n² − 1) / v`. The wings need enough airspeed to generate that load, as described in the [FAA Airplane Flying Handbook](https://www.faa.gov/sites/faa.gov/files/regulations_policies/handbooks_manuals/aviation/airplane_handbook/11_afh_ch10.pdf). For example, the game’s Su-35S can briefly turn at 27°/s at 670 km/h. Drag slows it down during the turn.
+
+Each plane represents a fixed combat weight. Public references include the [F-15](https://www.ang.af.mil/News/Commentaries/Article/863787/kingsley-airman-leverages-fabrication-background-to-keep-f-15s-airborne/), [Rafale](https://www.dassault-aviation.com/en/defense/rafale/specifications-and-performance-data/) and [Su-35](https://uacrussia.ru/en/aircraft/lineup/military/Su-35/) load limits and [MiG-31 low-altitude speed](https://www.aeroflight.co.uk/aircraft/types/type-details/mikoyan-gurevitch-mig-31-foxhound). Stall speeds, roll rates, thrust, drag and other airframe parameters include gameplay estimates. The nose follows the flight path except during the Cobra, which uses a timed pitch profile with reduced lift and extra drag. The model omits spins and detailed thrust vectoring.
 
 ## Build it
 
@@ -119,6 +169,14 @@ With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itse
 - `client/`: the half that runs in the players' apps. It draws straight on the graphics card with [wgpu](https://wgpu.rs); the shaders are in `client/src/gfx/wgsl/`.
 - `tools/`: makes the island, its light and the clouds (`cargo run --release -p dogfight-tools`), and turned the models and fonts into files for the game. `surfaces.py` cuts out the rudders, flaps and ailerons that move.
 - `assets/`: what `tools/` made, sounds and ground textures. See [CREDITS.md](CREDITS.md).
+
+## Rebuild the four newer aircraft
+
+Run `python3 -B tools/models.py --refresh assets/models.bin` with NumPy installed, then run `./build.sh`. This regenerates the airframes and animated hinges from `tools/fighters.py` and preserves the imported aircraft and carrier.
+
+## Rebuild Miku
+
+Download the GLB named in [CREDITS.md](CREDITS.md), install NumPy and Pillow, and run `python3 -B tools/miku.py miku_pde_with_bones.glb assets/miku`. This writes the full mesh for missiles, a lighter one for bullets and flares, and the four pictures.
 
 ## Rebuild the real-world maps
 

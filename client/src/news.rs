@@ -1,6 +1,6 @@
 //! Who got whom, and what to shout about it.
 
-use dogfight_rules::message::{Slot, Weapon};
+use dogfight_rules::message::{Slot, WRITE_OFF, Weapon};
 use glam::Vec3;
 
 use crate::game::Game;
@@ -10,7 +10,7 @@ use crate::sound::{Cue, Say};
 pub struct Line {
     pub by: Option<(String, Color)>,
     pub who: (String, Color),
-    pub weapon: Weapon,
+    pub phrase: &'static str,
     /// We had something to do with it.
     pub ours: bool,
     pub left: f32,
@@ -19,6 +19,10 @@ pub struct Line {
 #[derive(Default)]
 pub struct News {
     pub lines: Vec<Line>,
+    pub tower: Option<(&'static str, f64)>,
+    last_call: Option<&'static str>,
+    clear_at: f64,
+    downs: usize,
     /// In the middle of the screen: text, a smaller one below, seconds left.
     pub shout: Option<(String, String, f32)>,
     /// Seconds to show that we hit something.
@@ -29,6 +33,18 @@ pub struct News {
     pub streak: u32,
     quick: u32,
     quick_left: f32,
+}
+
+fn headline(weapon: Weapon, credited: bool, number: usize) -> &'static str {
+    let choices = match (weapon, credited) {
+        (_, false) => ["forgot about gravity", "inspected the terrain", "parked at cruising speed", "found the floor"],
+        (Weapon::Gun, _) => ["perforated", "installed vents in", "made confetti of", "unbolted the wings of"],
+        (Weapon::Missile, _) => {
+            ["sent express mail to", "gifted a sunburn to", "recalled the warranty on", "microwaved"]
+        }
+        (Weapon::Ground, _) => ["showed the floor to", "helped land", "found a parking spot for", "grounded"],
+    };
+    choices[number % choices.len()]
 }
 
 impl News {
@@ -55,6 +71,42 @@ impl News {
 }
 
 impl Game {
+    pub fn tower(&mut self, message: &'static str) {
+        if self.now < self.news.clear_at
+            || self.news.last_call == Some(message)
+            || !self.prefs.voices
+            || self.settings.no_hud
+            || !self.stage.fighting()
+        {
+            return;
+        }
+        self.sounds.play(Cue::Static, 0.32);
+        self.news.tower = Some((message, self.now + 4100.));
+        self.news.last_call = Some(message);
+        self.news.clear_at = self.now + 17_000.;
+    }
+
+    pub fn tower_watch(&mut self) {
+        if self.now < self.news.clear_at || self.pull_up() || self.threat().is_some() {
+            return;
+        }
+        let at = self.flight.at;
+        let clearance = at.y - self.gfx.land.surface(at);
+        if clearance < 75. {
+            self.tower("You are cleared to stop mowing the lawn.");
+        } else if self.flight.up().y < -0.85 {
+            self.tower("Your passengers would like their drinks back.");
+        } else if self.flight.load() > 7.5 {
+            self.tower("Your face is still on the previous heading.");
+        } else if self.jammed {
+            self.tower("Please allow the toaster to cool down.");
+        } else if self.leaving() {
+            self.tower("Wrong way. The war is behind you.");
+        } else if self.flight.speed() > dogfight_rules::flight::sound_speed(at.y) {
+            self.tower("That was our last quiet window.");
+        }
+    }
+
     pub fn color_of(&self, slot: Slot) -> Color {
         if slot == self.me {
             Color::WHITE
@@ -74,20 +126,24 @@ impl Game {
         let line = Line {
             by: by.map(|by| (self.name_of(by), self.color_of(by))),
             who: (self.name_of(slot), self.color_of(slot)),
-            weapon,
+            phrase: headline(weapon, by.is_some(), self.news.downs + usize::from(slot)),
             ours: slot == self.me || by == Some(self.me),
             left: 6.5,
         };
+        self.news.downs += 1;
         self.news.lines.push(line);
         if self.news.lines.len() > 6 {
             self.news.lines.remove(0);
         }
         if slot == self.me {
             self.news.streak = 0;
-            let text = by.map(|by| format!("by {}", self.name_of(by))).unwrap_or_default();
-            self.news.shout("SHOT DOWN", text);
+            let price = self.pilot(self.me).map_or(0, |p| WRITE_OFF[usize::from(p.plane)]);
+            let cause = by.map_or_else(|| "CRASHED".into(), |by| format!("DOWNED BY {}", self.name_of(by)));
+            self.news.shout(cause, format!("Insurance claim    ${price}M"));
             if by.is_none() {
-                self.news.shout("CRASHED", "Mind the ground");
+                self.tower("Nice landing. Where's the plane?");
+            } else {
+                self.tower("We've notified your insurance company.");
             }
         } else if by == Some(self.me) {
             let news = &mut self.news;

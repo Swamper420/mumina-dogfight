@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 
+use dogfight_rules::flight::sound_speed;
 use dogfight_rules::message::doing;
 use dogfight_rules::planes::plane;
 use dogfight_rules::smooth;
@@ -11,7 +12,6 @@ use crate::effects::flame;
 use crate::effects::vapour::collar;
 use crate::game::Game;
 use crate::gfx::{Beam, Dot};
-use crate::shake::SOUND;
 use crate::sound::Cue;
 use crate::surfaces;
 use crate::sync::Seen;
@@ -34,9 +34,8 @@ impl Game {
             }
         }
         let speed = p.velocity.length();
-        // How much the way it flies differs from the way it points tells how hard it turns.
-        let slip = p.forward().angle_between(p.velocity);
-        let pull = smooth(0.12, 0.27, slip) * smooth(120., 200., speed);
+        let load = p.load;
+        let pull = smooth(3., 8., load.abs()) * smooth(90., 180., speed);
         let cold = smooth(3000., 3800., p.at.y) * 0.8;
         let wing = surfaces::tip(number, plane, self.surfaces.of(p.slot));
         for (i, side) in [(0, 1.), (1, -1.)] {
@@ -49,9 +48,9 @@ impl Game {
         }
         if !inside && p.at.distance(self.camera.view.eye) < 1800. {
             let seed = f32::from(p.slot) * 1.37 % 10.;
-            let press = smooth(0.08, 0.20, slip) * smooth(120., 200., speed);
+            let press = smooth(2., 6., load.abs()) * smooth(90., 180., speed);
             if press > 0.04 {
-                let side = if p.velocity.dot(p.turn * Vec3::Y) > 0. { -1. } else { 1. };
+                let side = if load < 0. { -1. } else { 1. };
                 self.effects.sheet(p.at, p.turn, wing, press, side, seed);
             }
             let ring = collar(speed, p.at.y);
@@ -113,14 +112,15 @@ impl Game {
 
     /// Notice when a plane becomes faster than sound. It has to get well below it before it counts again.
     fn sonic(&mut self, p: &Seen, speed: f32, long: f32) {
+        let sound = sound_speed(p.at.y);
         let through = match self.ahead.entry(p.slot) {
             Entry::Vacant(new) => {
-                new.insert(speed >= SOUND);
+                new.insert(speed >= sound);
                 false
             }
             Entry::Occupied(mut ahead) => {
                 let before = *ahead.get();
-                let now = speed >= SOUND || before && speed > SOUND * 0.95;
+                let now = speed >= sound || before && speed > sound * 0.95;
                 ahead.insert(now);
                 now && !before
             }

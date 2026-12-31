@@ -1,7 +1,7 @@
 //! One plane and who flies it.
 
 use dogfight_rules::flight::Flight;
-use dogfight_rules::message::Slot;
+use dogfight_rules::message::{MatchStats, Slot};
 use dogfight_rules::planes::{PLANES, plane};
 use dogfight_rules::{HEALTH, Random, gun};
 use glam::Vec3;
@@ -25,6 +25,7 @@ pub struct Seat {
     pub plane: u8,
     pub next_plane: u8,
     pub alive: bool,
+    pub ready: bool,
     pub respawn_at: u32,
     pub flight: Flight,
     /// When the flight was right.
@@ -45,6 +46,7 @@ pub struct Seat {
     pub deaths: u16,
     pub assists: u16,
     pub score: u32,
+    pub stats: MatchStats,
     /// Won the round that just ended.
     pub won: bool,
 }
@@ -61,6 +63,7 @@ impl Seat {
             plane: 0,
             next_plane: 0,
             alive: false,
+            ready: false,
             respawn_at: 0,
             flight: Flight::new(Vec3::Y * 2000., Vec3::X, 200.),
             heard_at: 0,
@@ -78,6 +81,7 @@ impl Seat {
             deaths: 0,
             assists: 0,
             score: 0,
+            stats: MatchStats::default(),
             won: false,
         }
     }
@@ -89,7 +93,13 @@ impl Seat {
     pub fn bot(slot: Slot, team: u8, dice: &mut Random) -> Self {
         let name = NAMES[(usize::from(slot) + (dice.roll() * 1.99) as usize * 12) % NAMES.len()];
         let plane = (dice.roll() * PLANES.len() as f32) as u8;
-        Self { brain: Some(Brain::new(dice)), next_plane: plane, plane, ..Self::new(slot, team, name.into()) }
+        Self {
+            ready: true,
+            brain: Some(Brain::new(dice)),
+            next_plane: plane,
+            plane,
+            ..Self::new(slot, team, name.into())
+        }
     }
 
     /// Where it is by now.

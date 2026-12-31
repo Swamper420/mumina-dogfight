@@ -87,6 +87,12 @@ impl Map {
 }
 
 impl Layout {
+    /// Centre of the rotating array beside the shared runway.
+    #[must_use]
+    pub fn radar(&self) -> Vec3 {
+        self.field + glam::Quat::from_rotation_y(self.field_turn) * vec3(180., 54., 370.)
+    }
+
     /// Everyone can use the airfield. In teams only friendly bases help.
     pub fn repairs(&self, at: Vec3, team: Option<u8>) -> bool {
         let near = |base: Vec3| at.y < 900. && at.with_y(0.).distance(base.with_y(0.)) < crate::BASE_REACH;

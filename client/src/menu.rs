@@ -1,7 +1,7 @@
 //! Before take-off: pick a plane, and for the host, a battle.
 
 use dogfight_rules::land::Map;
-use dogfight_rules::message::{Mode, Settings, Sky};
+use dogfight_rules::message::{Mode, Settings, Sky, Stage};
 use dogfight_rules::planes::PLANES;
 use glam::{Vec2, vec2};
 use mumina_arcade_sdk::client;
@@ -30,7 +30,15 @@ impl Game {
     fn button(&self, page: &mut Page, at: Vec2, size: Vec2, name: &str, color: Color) -> bool {
         page.panel(at, size, color);
         page.frame(at, size, 1.4, Color::WHITE.fade(0.35));
-        page.text(at + vec2(size.x / 2., size.y / 2. + size.y * 0.21), size.y * 0.6, Middle, Color::WHITE, Title, name);
+        page.text_in(
+            at + vec2(size.x / 2., size.y / 2. + size.y * 0.21),
+            size.y * 0.6,
+            size.x - 20.,
+            Middle,
+            Color::WHITE,
+            Title,
+            name,
+        );
         self.tapped(page, at, size)
     }
 
@@ -61,7 +69,7 @@ impl Game {
             page.panel(corner, vec2(26., 28.), Color::WHITE.fade(0.08));
             page.text(corner + vec2(13., 21.), 21., Middle, Color::ORANGE, Title, if way < 0 { "<" } else { ">" });
             // Fingers are thick.
-            if self.tapped(page, corner - vec2(5., 2.), vec2(36., 32.)) {
+            if self.tapped(page, corner - vec2(5., 0.), vec2(36., 29.)) {
                 step = way;
             }
         }
@@ -138,12 +146,20 @@ impl Game {
         page.text(vec2(left, 74.), 62., Left, Color::WHITE, Title, "DOGFIGHT");
         let below = match self.settings.mode {
             Mode::Teams => "Two teams",
+            Mode::Strike => "STRIKE    Best of 5    One life per round",
             Mode::Alone => "Everybody for themselves",
         };
         page.text(vec2(left + 2., 98.), 18., Left, Color::ORANGE, Title, below);
 
         // ---- Planes ----
-        let row = ((size.y - 128. - 210.) / 8.).clamp(27., 40.);
+        let columns = if self.touch { 2 } else { 1 };
+        let rows = PLANES.len().div_ceil(columns) as f32;
+        let row = ((size.y - 342.) / rows).clamp(26., 40.);
+        let width = 370. / columns as f32;
+        let cell = |i: u8| {
+            vec2(left - 14. + (usize::from(i) % columns) as f32 * width, 116. + (usize::from(i) / columns) as f32 * row)
+        };
+        let button = vec2(width - 4., row - 3.);
         let step = self.walk();
         let enter = self.controls.hit(&["Enter", "Space"], None);
         let many = PLANES.len() as i32;
@@ -151,32 +167,36 @@ impl Game {
         click |= step != 0;
         // The mark slides to the new row.
         self.menu_plane += (f32::from(pick) - self.menu_plane) * (seconds * 16.).min(1.);
-        let top = 116.;
-        page.panel(
-            vec2(left - 14., top + self.menu_plane * row),
-            vec2(366., row - 3.),
-            Color::ORANGE.fade(if self.menu_row == 0 { 0.85 } else { 0.45 }),
-        );
+        let highlight = if self.touch { cell(pick) } else { cell(0) + vec2(0., self.menu_plane * row) };
+        page.panel(highlight, button, Color::ORANGE.fade(if self.menu_row == 0 { 0.85 } else { 0.45 }));
         for (i, plane) in (0_u8..).zip(&PLANES) {
-            let at = vec2(left - 14., top + f32::from(i) * row);
+            let at = cell(i);
             let on = i == pick;
             let color = if on { Color::WHITE } else { Color::DIM };
-            page.text(at + vec2(14., row * 0.68), row * 0.62, Left, color, Title, plane.name);
-            if self.tapped(page, at, vec2(366., row - 3.)) {
+            page.text_in(at + vec2(12., row * 0.68), row * 0.62, width - 24., Left, color, Title, plane.name);
+            if self.tapped(page, at, button) {
                 click |= pick != i;
                 pick = i;
             }
         }
+        let queued = matches!(self.stage, Stage::Ready { .. }) && self.pilot(self.me).is_some_and(|p| p.ready);
+        let changed = self.prefs.plane != pick;
         self.prefs.plane = pick;
+        if queued && changed {
+            self.fly();
+        }
         let plane = &PLANES[usize::from(pick)];
 
         // ---- What it can do ----
-        let mut y = top + row * 8. + 20.;
+        let mut y = 116. + row * rows + 18.;
+        let key = if self.touch { "MOVE" } else { "J" };
+        page.text(vec2(left, y), 15., Left, Color::ORANGE, Title, &format!("{key}   {}", plane.maneuver.name()));
+        y += 18.;
         page.text(vec2(left, y), 15., Left, Color::DIM, Title, plane.about);
         y += 12.;
         let bars = [
             ("Speed", (plane.top - 380.) / 100.),
-            ("Turning", (plane.pitch - 0.78) / 0.36),
+            ("Turning", (plane.peak_turn_rate().to_degrees() - 10.) / 18.),
             ("Armor", (1.35 - plane.armor) / 0.72),
             ("Missiles", f32::from(plane.missiles) / 7.),
         ];
@@ -186,11 +206,61 @@ impl Game {
             page.fill(at + vec2(56., 5.), vec2(100., 5.), Color::WHITE.fade(0.14));
             page.fill(at + vec2(56., 5.), vec2(100. * part.clamp(0.08, 1.), 5.), Color::ORANGE);
         }
-        y += 52.;
-        let fly = self.button(page, vec2(left - 14., y), vec2(366., 52.), "FLY", Color(0.80, 0.33, 0.04, 0.95));
+        y += 56.;
+        let performance = format!(
+            "{:.1} G    {:.1} DEG/S    CORNER {:.0} KM/H",
+            plane.max_g,
+            plane.peak_turn_rate().to_degrees(),
+            plane.corner_speed(0.) * 3.6
+        );
+        page.text_in(vec2(left, y), 14., 342., Left, Color::WHITE, Mono, &performance);
+        y += 14.;
+        let mut label = "FLY".to_string();
+        if self.settings.mode == Mode::Strike {
+            let wide = (size.x - 802.).min(330.);
+            if wide > 140. {
+                let at = vec2(456., 24.);
+                page.panel(at, vec2(wide, 88.), Color::GLASS);
+                let heading = if self.attacking() { "ATTACK THE RADAR" } else { "DEFEND THE RADAR" };
+                let x = at.x + wide / 2.;
+                page.text_in(vec2(x, 52.), 21., wide - 20., Middle, Color::ORANGE, Title, heading);
+                page.text_in(
+                    vec2(x, 76.),
+                    16.,
+                    wide - 20.,
+                    Middle,
+                    Color::WHITE,
+                    Title,
+                    "Three missile hits destroy the radar.",
+                );
+                page.text_in(
+                    vec2(x, 97.),
+                    16.,
+                    wide - 20.,
+                    Middle,
+                    Color::WHITE,
+                    Title,
+                    "Either side wins by wiping out the other.",
+                );
+            }
+            label = match self.stage {
+                Stage::Ready { launch_ms: Some(t) } if queued => {
+                    let seconds = ((f64::from(t) - self.sync.server_now(self.now)) / 1000.).max(0.).ceil();
+                    format!("LAUNCH IN {seconds:.0}   /   CANCEL")
+                }
+                Stage::Ready { .. } if queued => "WAITING FOR RIVAL".into(),
+                Stage::Ready { .. } => "READY".into(),
+                _ => "JOIN NEXT ROUND".into(),
+            };
+        }
+        let fly = self.button(page, vec2(left - 14., y), vec2(366., 52.), &label, Color(0.80, 0.33, 0.04, 0.95));
         if fly || enter {
             self.sounds.play(Cue::Kill, 0.8);
-            self.fly();
+            if queued {
+                self.stand_down();
+            } else {
+                self.fly();
+            }
         }
         if self.settings.map != Map::Island {
             let at = vec2(left, size.y - if self.touch { 15. } else { 34. });
@@ -228,10 +298,10 @@ impl Game {
     fn battle(&mut self, page: &mut Page) -> bool {
         let size = page.size;
         let wide = 316.;
-        let at = vec2(size.x - wide - 26., 24.);
+        let at = vec2(size.x - wide - 26., if self.touch { 8. } else { 24. });
         let host = self.me == self.host;
         let before = (self.settings, self.prefs);
-        let high = if self.touch { 466. } else { 534. };
+        let high = 516.;
         page.panel(at, vec2(wide, high), Color(0.008, 0.02, 0.032, 0.74));
         let x = at.x + 18.;
         let inner = wide - 36.;
@@ -245,30 +315,44 @@ impl Game {
         let now = Map::ALL.iter().position(|map| *map == new.map).unwrap_or(0);
         let step = self.choice(page, vec2(x, y), inner, "Map", new.map.layout().name, host);
         new.map = Map::ALL[(now as i32 + step).rem_euclid(Map::ALL.len() as i32) as usize];
-        y += 34.;
-        let mode = if new.mode == Mode::Teams { "Two teams" } else { "Alone" };
-        if self.choice(page, vec2(x, y), inner, "Mode", mode, host) != 0 {
-            new.mode = if new.mode == Mode::Teams { Mode::Alone } else { Mode::Teams };
-        }
-        y += 34.;
+        y += 29.;
+        let modes = [(Mode::Teams, "Two teams"), (Mode::Strike, "Strike"), (Mode::Alone, "Alone")];
+        let now = modes.iter().position(|(mode, _)| *mode == new.mode).unwrap_or(0);
+        let step = self.choice(page, vec2(x, y), inner, "Mode", modes[now].1, host);
+        new.mode = modes[(now as i32 + step).rem_euclid(modes.len() as i32) as usize].0;
+        y += 29.;
         let planes = if new.planes == 0 { "No bots".into() } else { format!("Up to {}", new.planes) };
         let step = self.choice(page, vec2(x, y), inner, "Planes", &planes, host);
         new.planes = (i32::from(new.planes) + step * 2).clamp(0, 16) as u8;
-        y += 34.;
+        y += 29.;
         let step = self.choice(page, vec2(x, y), inner, "Bots", SKILLS[usize::from(new.skill.min(2))], host);
         new.skill = (i32::from(new.skill) + step).clamp(0, 2) as u8;
-        y += 34.;
-        let step = self.choice(page, vec2(x, y), inner, "Minutes", &new.minutes.to_string(), host);
-        new.minutes = (i32::from(new.minutes) + step).clamp(3, 20) as u8;
-        y += 34.;
+        y += 29.;
+        if new.mode == Mode::Strike {
+            self.choice(page, vec2(x, y), inner, "Rounds", "Untimed", false);
+        } else {
+            let step = self.choice(page, vec2(x, y), inner, "Minutes", &new.minutes.to_string(), host);
+            new.minutes = (i32::from(new.minutes) + step).clamp(3, 20) as u8;
+        }
+        y += 29.;
         let now = Sky::ALL.iter().position(|sky| *sky == new.sky).unwrap_or(0);
         let step = self.choice(page, vec2(x, y), inner, "Sky", SKIES[now], host);
         new.sky = Sky::ALL[(now as i32 + step).rem_euclid(SKIES.len() as i32) as usize];
+        for (label, flag, off, on) in [
+            ("No HUD", &mut new.no_hud, "Off", "On"),
+            ("Flares", &mut new.disco, "Classic", "Disco"),
+            ("Miku mode", &mut new.miku, "Off", "On"),
+        ] {
+            y += 29.;
+            if self.choice(page, vec2(x, y), inner, label, if *flag { on } else { off }, host) != 0 {
+                *flag = !*flag;
+            }
+        }
         if new != self.settings {
             self.set(Settings { ..new });
         }
 
-        y += 58.;
+        y += 51.;
         page.text(vec2(x, y), 21., Left, Color::ORANGE, Title, "THIS DEVICE");
         y += 12.;
         let quality = QUALITIES[usize::from(self.prefs.quality.min(3))];
@@ -279,31 +363,25 @@ impl Game {
             let next = (i32::from(self.prefs.quality) + step).clamp(0, 3);
             self.set_quality(next as u8);
         }
-        y += 34.;
+        y += 29.;
         self.prefs.volume = self.slider(page, vec2(x, y), inner, "Volume", self.prefs.volume);
-        y += 34.;
+        y += 29.;
         if self.choice(page, vec2(x, y), inner, "Music", if self.prefs.music { "On" } else { "Off" }, true) != 0 {
             self.prefs.music = !self.prefs.music;
         }
-        y += 34.;
+        y += 29.;
         let shake = ["Off", "Half", "Full"][usize::from(self.prefs.shake.min(2))];
         let step = self.choice(page, vec2(x, y), inner, "Shaking", shake, true);
         self.prefs.shake = (i32::from(self.prefs.shake) + step).clamp(0, 2) as u8;
-        y += 34.;
+        y += 29.;
         if self.choice(page, vec2(x, y), inner, "Voices", if self.prefs.voices { "On" } else { "Off" }, true) != 0 {
             self.prefs.voices = !self.prefs.voices;
         }
-        if !self.touch {
-            y += 34.;
-            let flying = if self.prefs.easy { "Easy" } else { "Like a jet" };
-            if self.choice(page, vec2(x, y), inner, "Flying", flying, true) != 0 {
-                self.prefs.easy = !self.prefs.easy;
-            }
-            y += 34.;
-            let way = if self.prefs.climb { "Climbs" } else { "Dives" };
-            if self.choice(page, vec2(x, y), inner, "Up arrow", way, true) != 0 {
-                self.prefs.climb = !self.prefs.climb;
-            }
+        y += 29.;
+        let label = if self.touch { "Stick up" } else { "Up arrow" };
+        let way = if self.prefs.climb { "Climbs" } else { "Dives" };
+        if self.choice(page, vec2(x, y), inner, label, way, true) != 0 {
+            self.prefs.climb = !self.prefs.climb;
         }
         // The key that moved the focus here is used up only now.
         if self.menu_row == usize::MAX {
@@ -339,7 +417,7 @@ impl Game {
             ("Left  Right", "roll"),
             ("W  S", "faster, slower"),
             ("Shift", "afterburner"),
-            ("A  D", "roll, too"),
+            ("J", "maneuver, again to cancel"),
             ("Q  E", "nose left and right"),
             ("Space", "gun"),
             ("Enter  F", "missile, once it is locked"),

@@ -19,8 +19,6 @@ pub struct Camera {
     pub steady: View,
     /// From inside the cockpit.
     pub inside: bool,
-    /// Keep the horizon level instead of rolling with the plane.
-    pub level: bool,
 }
 
 fn towards(rate: f32, seconds: f32) -> f32 {
@@ -39,7 +37,6 @@ impl Camera {
             shake: Shake::default(),
             strength: 1.,
             inside: false,
-            level: false,
         }
     }
 
@@ -62,17 +59,17 @@ impl Camera {
 
     pub fn follow(&mut self, flight: &Flight, long: f32, ground: f32, rough: Rough, seconds: f32) {
         let nose = flight.forward();
-        self.direction = self.direction.lerp(nose, towards(5.2, seconds)).normalize_or(nose);
+        // Watch a Cobra from the rear quarter, following the momentum
+        // instead of swinging through the vertical with the nose.
+        let path = flight.path();
+        let swing = flight.alpha() * 0.46;
+        let chase = path * vec3(-swing.sin(), 0., -swing.cos());
+        self.direction = self.direction.lerp(chase, towards(5.2, seconds)).normalize_or(chase);
         let d = self.direction;
-        let up = (self.up - d * self.up.dot(d)).normalize_or(flight.up());
-        let (goal, pull) = if self.level {
-            let level = Vec3::Y - d * d.y;
-            (level.normalize_or(up), towards(2.4, seconds) * level.length_squared())
-        } else {
-            // A little late, so that rolling can be seen.
-            (flight.up(), towards(7.5, seconds))
-        };
-        self.up = (up + (goal - up) * pull).normalize_or(flight.up());
+        let vertical = path * Vec3::Y;
+        let up = (self.up - d * self.up.dot(d)).normalize_or(vertical);
+        // A little late, so that rolling can be seen.
+        self.up = up.lerp(vertical, towards(7.5, seconds)).normalize_or(vertical);
         let boost = (flight.power - 1.).max(0.);
         let goal = 1.02 + 0.20 * boost + 0.10 * ((flight.speed() - 250.) / 200.).clamp(0., 1.);
         self.fov += (goal - self.fov) * towards(2.2, seconds);
@@ -84,8 +81,8 @@ impl Camera {
             self.look(seat, nose, flight.up());
             self.view.eye += flight.turn * (shift * 0.16).clamp_length_max(0.22);
         } else {
-            let tilt = self.up.lerp(flight.up(), 0.2);
-            let back = long * (0.98 + 0.16 * boost);
+            let tilt = self.up.lerp(vertical, 0.2);
+            let back = long * (0.98 + 0.16 * boost + 0.53 * swing);
             let mut eye = flight.at - d * back + self.up * (long * 0.235);
             eye.y = eye.y.max(ground + 2.5);
             self.look(eye, d - self.up * 0.02, tilt);

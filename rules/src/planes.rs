@@ -1,19 +1,26 @@
-//! The aircraft.
+//! The aircraft. Each represents a fixed combat weight. The flight parameters
+//! mix published limits and game estimates, as described in the README.
 
-use glam::{Vec3, vec3};
+use crate::maneuver::Maneuver;
+use glam::{Vec3, Vec4, vec3, vec4};
 
 /// A type of aircraft. Lengths match `assets/models.bin`, which has them in the same order.
 #[derive(Debug)]
 pub struct Plane {
     pub name: &'static str,
     pub about: &'static str,
+    pub maneuver: Maneuver,
     /// Metres per second with full throttle, and with the afterburner.
     pub cruise: f32,
     pub top: f32,
-    /// How quickly it gets there, from 0 to 1.
+    /// Approximate thrust-to-weight ratio in afterburner.
     pub thrust: f32,
-    /// Radians per second.
-    pub pitch: f32,
+    /// Clean, one-g stall speed at sea level, in m/s.
+    pub stall: f32,
+    /// Positive and negative normal load limits, in g.
+    pub max_g: f32,
+    pub min_g: f32,
+    /// Peak roll rate in radians per second.
     pub roll: f32,
     /// Share of the damage it takes.
     pub armor: f32,
@@ -25,16 +32,35 @@ pub struct Plane {
     /// Of the right wing.
     pub tip: Vec3,
     pub nose: f32,
+    /// Where missiles hang: the middle of one, and how far above it the pylon ends in the plane. Those
+    /// on the right have a twin on the left. The first missile to leave comes from the last pair.
+    pub racks: &'static [Vec4],
 }
 
-pub const PLANES: [Plane; 8] = [
+impl Plane {
+    /// The rack of this missile, counted from 0, with the length of its pylon.
+    #[must_use]
+    pub fn rack(&self, missile: u8) -> (Vec3, f32) {
+        // One in the middle is alone, and the last to leave.
+        let alone = self.racks[0].x == 0.;
+        let place = usize::from(missile) + usize::from(alone);
+        let rack = self.racks[(place / 2).min(self.racks.len() - 1)];
+        let side = if place.is_multiple_of(2) { -1. } else { 1. };
+        (rack.truncate() * vec3(side, 1., 1.), rack.w)
+    }
+}
+
+pub const PLANES: [Plane; 12] = [
     Plane {
         name: "F-15 Eagle",
         about: "Fast and strong. Good at everything.",
+        maneuver: Maneuver::Break,
         cruise: 265.,
         top: 440.,
-        thrust: 0.9,
-        pitch: 0.98,
+        thrust: 1.15,
+        stall: 69.,
+        max_g: 9.,
+        min_g: -3.,
         roll: 3.6,
         armor: 0.92,
         missiles: 5,
@@ -43,14 +69,18 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.51,
         tip: vec3(6.61, 0.15, 4.25),
         nose: -9.8,
+        racks: &[vec4(0., -1.26, 1., 0.56), vec4(1.1, -1.37, 0.4, 0.48), vec4(3.3, -0.42, 2.7, 0.46)],
     },
     Plane {
         name: "F-14 Tomcat",
         about: "Heavy, with the most missiles.",
+        maneuver: Maneuver::Break,
         cruise: 255.,
         top: 430.,
-        thrust: 0.75,
-        pitch: 0.92,
+        thrust: 0.88,
+        stall: 72.,
+        max_g: 6.5,
+        min_g: -3.,
         roll: 2.9,
         armor: 0.85,
         missiles: 7,
@@ -59,14 +89,23 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.55,
         tip: vec3(10.17, 0.42, 4.53),
         nose: -10.15,
+        racks: &[
+            vec4(0., -0.98, 1., 0.49),
+            vec4(1.3, -1.41, 0.6, 0.48),
+            vec4(1.3, -1.44, 5.1, 0.48),
+            vec4(2.35, -0.71, 2.9, 0.7),
+        ],
     },
     Plane {
         name: "Eurofighter",
         about: "Turns tightly and climbs like a rocket.",
+        maneuver: Maneuver::Roll,
         cruise: 260.,
         top: 420.,
-        thrust: 1.,
-        pitch: 1.1,
+        thrust: 1.2,
+        stall: 64.,
+        max_g: 9.,
+        min_g: -3.,
         roll: 4.2,
         armor: 1.05,
         missiles: 4,
@@ -75,14 +114,18 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.37,
         tip: vec3(5.28, -0.21, 3.5),
         nose: -7.89,
+        racks: &[vec4(2.2, -0.67, 1.8, 0.44), vec4(3.6, -0.66, 2.3, 0.45)],
     },
     Plane {
         name: "Rafale",
         about: "Quick to point its nose. Many flares.",
+        maneuver: Maneuver::Roll,
         cruise: 255.,
         top: 405.,
-        thrust: 0.92,
-        pitch: 1.12,
+        thrust: 1.08,
+        stall: 63.,
+        max_g: 9.,
+        min_g: -3.2,
         roll: 4.4,
         armor: 1.05,
         missiles: 4,
@@ -91,14 +134,18 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.48,
         tip: vec3(5.34, -0.58, 5.42),
         nose: -7.62,
+        racks: &[vec4(2.4, -0.79, 2.5, 0.48), vec4(3.9, -0.9, 3.2, 0.47)],
     },
     Plane {
         name: "F-4 Phantom",
         about: "An old brick that takes a beating.",
+        maneuver: Maneuver::Break,
         cruise: 260.,
         top: 435.,
-        thrust: 0.7,
-        pitch: 0.86,
+        thrust: 0.82,
+        stall: 80.,
+        max_g: 7.5,
+        min_g: -3.,
         roll: 2.9,
         armor: 0.68,
         missiles: 6,
@@ -107,14 +154,18 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.45,
         tip: vec3(5.79, -0.2, 4.27),
         nose: -9.05,
+        racks: &[vec4(0.75, -1.19, 0.4, 0.5), vec4(2.1, -1.07, 1.2, 0.44), vec4(3.5, -1.06, 1.9, 0.44)],
     },
     Plane {
         name: "MiG-29",
         about: "Agile, and at home in a turning fight.",
+        maneuver: Maneuver::Roll,
         cruise: 260.,
         top: 425.,
-        thrust: 0.95,
-        pitch: 1.07,
+        thrust: 1.1,
+        stall: 66.,
+        max_g: 9.,
+        min_g: -3.,
         roll: 3.8,
         armor: 0.98,
         missiles: 4,
@@ -123,14 +174,18 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.45,
         tip: vec3(5.71, -0.16, 4.12),
         nose: -8.06,
+        racks: &[vec4(2.5, -0.47, 1.8, 0.47), vec4(3.8, -0.54, 2.5, 0.46)],
     },
     Plane {
         name: "MiG-21",
         about: "Tiny, hard to hit and easy to break.",
+        maneuver: Maneuver::Roll,
         cruise: 270.,
         top: 430.,
-        thrust: 0.88,
-        pitch: 1.,
+        thrust: 0.87,
+        stall: 77.,
+        max_g: 8.,
+        min_g: -3.,
         roll: 4.8,
         armor: 1.25,
         missiles: 3,
@@ -139,14 +194,18 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.41,
         tip: vec3(3.58, -0.59, 2.01),
         nose: -7.02,
+        racks: &[vec4(0., -1.34, 0., 0.44), vec4(1.9, -1.04, 0.6, 0.44)],
     },
     Plane {
         name: "J-20",
         about: "The fastest one. Turns like a ship.",
+        maneuver: Maneuver::Break,
         cruise: 285.,
         top: 475.,
-        thrust: 0.95,
-        pitch: 0.89,
+        thrust: 1.03,
+        stall: 76.,
+        max_g: 8.,
+        min_g: -3.,
         roll: 3.1,
         armor: 0.95,
         missiles: 6,
@@ -155,6 +214,87 @@ pub const PLANES: [Plane; 8] = [
         nozzle_radius: 0.51,
         tip: vec3(6.51, -0.13, 5.86),
         nose: -10.2,
+        racks: &[vec4(0.75, -1.49, 0., 0.44), vec4(2.7, -0.5, 3.2, 0.45), vec4(4., -0.54, 4.2, 0.45)],
+    },
+    Plane {
+        name: "F-22 Raptor",
+        about: "Strong acceleration and tight low-speed turns.",
+        maneuver: Maneuver::PowerLoop,
+        cruise: 310.,
+        top: 455.,
+        thrust: 1.24,
+        stall: 61.,
+        max_g: 9.,
+        min_g: -3.,
+        roll: 4.1,
+        armor: 1.08,
+        missiles: 4,
+        flares: 3,
+        nozzle: vec3(0.94, -0.12, 7.72),
+        nozzle_radius: 0.43,
+        tip: vec3(6.78, 0., 2.98),
+        nose: -9.45,
+        racks: &[vec4(2.7, -0.47, 1., 0.45), vec4(4.1, -0.49, 1.6, 0.47)],
+    },
+    Plane {
+        name: "MiG-31 Foxhound",
+        about: "Heavy interceptor. Make fast passes and extend.",
+        maneuver: Maneuver::Break,
+        cruise: 300.,
+        top: 417.,
+        thrust: 0.82,
+        stall: 91.,
+        max_g: 5.,
+        min_g: -2.,
+        roll: 2.1,
+        armor: 0.75,
+        missiles: 6,
+        flares: 4,
+        nozzle: vec3(1.05, -0.24, 10.1),
+        nozzle_radius: 0.73,
+        tip: vec3(6.73, 0., 4.62),
+        nose: -11.35,
+        racks: &[vec4(0.8, -1.64, 0., 0.46), vec4(2.9, -0.48, 2.2, 0.46), vec4(4.4, -0.49, 2.4, 0.45)],
+    },
+    Plane {
+        name: "Su-35S Flanker-E",
+        about: "Strong in a slow fight. Six missiles.",
+        maneuver: Maneuver::Cobra,
+        cruise: 255.,
+        top: 389.,
+        thrust: 1.15,
+        stall: 62.,
+        max_g: 9.,
+        min_g: -3.,
+        roll: 3.65,
+        armor: 0.96,
+        missiles: 6,
+        flares: 3,
+        nozzle: vec3(1.48, -0.37, 8.82),
+        nozzle_radius: 0.59,
+        tip: vec3(7.35, 0., 4.65),
+        nose: -10.95,
+        racks: &[vec4(3.2, -0.48, 1.6, 0.46), vec4(4.5, -0.49, 2., 0.46), vec4(5.8, -0.48, 2.6, 0.44)],
+    },
+    Plane {
+        name: "Su-57 Felon",
+        about: "Fast on dry thrust. Agile at medium speed.",
+        maneuver: Maneuver::Cobra,
+        cruise: 300.,
+        top: 440.,
+        thrust: 1.18,
+        stall: 65.,
+        max_g: 9.,
+        min_g: -3.,
+        roll: 3.95,
+        armor: 1.,
+        missiles: 5,
+        flares: 4,
+        nozzle: vec3(1.63, -0.28, 8.46),
+        nozzle_radius: 0.56,
+        tip: vec3(7.05, 0., 3.75),
+        nose: -10.05,
+        racks: &[vec4(0., -0.96, 0., 0.44), vec4(3.3, -0.47, 1.2, 0.45), vec4(4.7, -0.48, 1.8, 0.46)],
     },
 ];
 
@@ -162,4 +302,26 @@ pub const PLANES: [Plane; 8] = [
 #[must_use]
 pub fn plane(number: u8) -> &'static Plane {
     PLANES.get(usize::from(number)).unwrap_or(&PLANES[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_missile_has_a_rack_of_its_own() {
+        for plane in &PLANES {
+            let racks: Vec<Vec3> = (0..plane.missiles).map(|k| plane.rack(k).0).collect();
+            for (k, a) in racks.iter().enumerate() {
+                assert!(a.x.abs() < plane.tip.x, "{}", plane.name);
+                // Fins of neighbours stay apart, unless one hangs behind the other.
+                for b in &racks[..k] {
+                    assert!((a.x - b.x).abs() > 0.8 || (a.z - b.z).abs() > 4., "{} {a} {b}", plane.name);
+                }
+            }
+            // As many on the left as on the right.
+            assert!(racks.iter().map(|r| r.x).sum::<f32>().abs() < 1e-4, "{}", plane.name);
+            assert_eq!(plane.racks.len(), usize::from(plane.missiles).div_ceil(2), "{}", plane.name);
+        }
+    }
 }
