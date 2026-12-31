@@ -9,7 +9,7 @@ use dogfight_rules::land::Land;
 use dogfight_rules::smooth;
 use glam::{Quat, Vec3, Vec4, vec3};
 
-use crate::gfx::assets::{MINI_MIKU, SHARD};
+use crate::gfx::assets::{CHUTE, MINI_MIKU, PILOT, SHARD};
 use crate::gfx::{Beam, Bend, Dot, Fog, Lamp, Thing};
 use vapour::Burst;
 
@@ -21,6 +21,8 @@ pub const GLOW: f32 = 3.;
 pub const LINE: f32 = 0.;
 const FLAME: f32 = 1.;
 const VAPOUR: f32 = 2.;
+/// Air that spins, with water in its core.
+const VORTEX: f32 = 4.;
 
 #[derive(Clone, Copy)]
 struct Particle {
@@ -61,6 +63,20 @@ struct Shard {
     /// Blows up once more where it falls.
     heavy: bool,
 }
+
+/// A pilot who got out in time.
+struct Chute {
+    at: Vec3,
+    velocity: Vec3,
+    age: f32,
+    color: Vec3,
+    seed: f32,
+    /// Seconds since the feet touched the ground.
+    down: f32,
+}
+
+/// Seconds until the parachute opens.
+const OPENS: f32 = 1.3;
 
 /// A lamp that goes out.
 struct Light {
@@ -112,7 +128,28 @@ pub struct Bullet {
 }
 
 /// Points of a trail: place, strength and age.
-type Trail = VecDeque<(Vec3, f32, f32)>;
+type Trail = VecDeque<Bead>;
+
+/// A point of a trail.
+#[derive(Clone, Copy)]
+pub struct Bead {
+    pub at: Vec3,
+    /// From 0 to 1. Nothing shows at 0.
+    pub strength: f32,
+    /// How it moves on by itself.
+    pub drift: Vec3,
+    /// Seconds until it is gone.
+    pub life: f32,
+    age: f32,
+    /// Metres from the start of the trail.
+    long: f32,
+}
+
+impl Bead {
+    pub fn new(at: Vec3, strength: f32, drift: Vec3, life: f32) -> Self {
+        Self { at, strength, drift, life, age: 0., long: 0. }
+    }
+}
 
 pub struct Effects {
     dice: Random,
@@ -121,11 +158,14 @@ pub struct Effects {
     pub bullets: Vec<Bullet>,
     /// By whose they are and which one.
     trails: HashMap<(u32, u8), Trail>,
+    /// Air that spins above the wings, in this picture only.
+    strakes: Vec<Beam>,
     lights: Vec<Light>,
     waves: Vec<Wave>,
     blazes: Vec<Blaze>,
     scorches: Vec<Scorch>,
     casings: Vec<Casing>,
+    chutes: Vec<Chute>,
     fuses: Vec<Fuse>,
     fogs: Vec<Fog>,
     bursts: Vec<Burst>,
@@ -143,11 +183,13 @@ impl Effects {
             shards: Vec::new(),
             bullets: Vec::new(),
             trails: HashMap::new(),
+            strakes: Vec::new(),
             lights: Vec::new(),
             waves: Vec::new(),
             blazes: Vec::new(),
             scorches: Vec::new(),
             casings: Vec::new(),
+            chutes: Vec::new(),
             fuses: Vec::new(),
             fogs: Vec::new(),
             bursts: Vec::new(),
@@ -336,6 +378,103 @@ impl Effects {
         }
     }
 
+    /// Up and out on a rocket, before the rest blows up.
+    pub fn eject(&mut self, at: Vec3, velocity: Vec3, color: Vec3) {
+        if self.chutes.len() >= 24 {
+            self.chutes.remove(0);
+        }
+        let push = Vec3::Y * 48. + self.dice.ball().with_y(0.) * 16.;
+        let seed = self.dice.roll() * 6.3;
+        self.chutes.push(Chute {
+            at: at + Vec3::Y * 4.,
+            velocity: velocity * 0.6 + push,
+            age: 0.,
+            color,
+            seed,
+            down: 0.,
+        });
+    }
+
+    /// An open parachute, for pictures.
+    #[cfg(feature = "demo")]
+    pub fn hang(&mut self, at: Vec3, color: Vec3) {
+        self.eject(at, Vec3::ZERO, color);
+        if let Some(c) = self.chutes.last_mut() {
+            (c.at, c.velocity, c.age) = (at, Vec3::ZERO, OPENS + 2.);
+        }
+    }
+
+    fn step_chutes(&mut self, land: &Land, wind: Vec3, seconds: f32) {
+        let mut chutes = std::mem::take(&mut self.chutes);
+        chutes.retain_mut(|c| {
+            c.age += seconds;
+            if c.down > 0. {
+                c.down += seconds;
+                return c.down < 9.;
+            }
+            if c.age < 0.5 && self.dice.roll() < seconds * 40. {
+                self.smoke(c.at - Vec3::Y, c.velocity * 0.3, 0.7, 1.6, 0.8, 0.5);
+            }
+            if c.age < OPENS {
+                c.velocity *= 0.35_f32.powf(seconds);
+                c.velocity.y -= 9.8 * seconds;
+            } else {
+                // It soon hangs in the wind and sinks.
+                let goal = wind - Vec3::Y * 7.;
+                c.velocity += (goal - c.velocity) * (1. - (-2.4 * seconds).exp());
+            }
+            c.at += c.velocity * seconds;
+            let ground = land.surface(c.at);
+            if c.at.y < ground {
+                c.at.y = ground;
+                c.down = 1e-3;
+                if land.ground(c.at.x, c.at.z) < 0. {
+                    self.splash(c.at, 0.5);
+                }
+            }
+            c.age < 240.
+        });
+        self.chutes = chutes;
+    }
+
+    /// A piece of somebody else hits the plane.
+    pub fn clang(&mut self, at: Vec3, velocity: Vec3) {
+        self.sparks(at, velocity * 0.93, 26, 34.);
+        self.glow(at, velocity, 2.6, 0.08, vec3(8., 5., 2.4));
+        for _ in 0..3 {
+            let way = self.dice.ball();
+            self.smoke(at + way, velocity * 0.7 + way * 9., 0.7, 0.8, 0.12, 0.6);
+        }
+        self.shards.push(Shard {
+            at: at + Vec3::Y,
+            velocity: velocity * 0.72 + self.dice.ball() * 14. + Vec3::Y * 9.,
+            turn: Quat::IDENTITY,
+            spin: self.dice.ball() * 15.,
+            size: 0.5,
+            left: 4.,
+            burns: false,
+            heavy: false,
+        });
+    }
+
+    /// Dust or snow behind a plane that flies low over the ground.
+    pub fn kick_up(&mut self, at: Vec3, velocity: Vec3, strength: f32, snow: bool) {
+        let across = velocity.cross(Vec3::Y).normalize_or(Vec3::X);
+        let color = if snow { vec3(0.93, 0.96, 1.) } else { vec3(0.40, 0.35, 0.26) };
+        for side in [-1., 1.] {
+            let way = velocity * 0.22
+                + across * side * (7. + self.dice.roll() * 10.)
+                + Vec3::Y * (3. + self.dice.roll() * 6.) * strength;
+            let from = at + across * side * (1. + self.dice.roll() * 4.);
+            let life = 1.5 + self.dice.roll() * 1.4;
+            let solid = if snow { 0.44 } else { 0.30 } * strength;
+            let mut p = self.particle(SMOKE, from, way, 1.8 + strength * 1.6, life, color.extend(solid));
+            p.rise = -4.;
+            p.grow = 6.5;
+            self.add(p);
+        }
+    }
+
     pub fn splash(&mut self, at: Vec3, size: f32) {
         for _ in 0..(14. * size) as u32 {
             let way = self.dice.ball();
@@ -393,17 +532,18 @@ impl Effects {
     }
 
     /// Lengthen the trail of a wing tip or a missile. No strength ends the vapour there.
-    pub fn trail(&mut self, key: (u32, u8), at: Vec3, strength: f32) {
+    pub fn trail(&mut self, key: (u32, u8), mut bead: Bead, gap: f32) {
         let trail = self.trails.entry(key).or_default();
-        let last = trail.back().map(|p| p.0);
-        if last.is_some_and(|last| last.distance(at) > 500.) {
+        let last = trail.back().map(|p| p.at);
+        if last.is_some_and(|last| last.distance(bead.at) > 500.) {
             trail.clear();
         }
         // The last point stays at the wing until there is enough room for a new one.
-        if trail.len() >= 2 && trail[trail.len() - 2].0.distance(at) < 7. {
+        if trail.len() >= 2 && trail[trail.len() - 2].at.distance(bead.at) < gap {
             trail.pop_back();
         }
-        trail.push_back((at, strength, 0.));
+        bead.long = trail.back().map_or(0., |last| last.long + last.at.distance(bead.at));
+        trail.push_back(bead);
     }
 
     pub fn step(&mut self, land: &Land, wind: Vec3, seconds: f32) {
@@ -449,6 +589,7 @@ impl Effects {
             case.left > 0.
         });
         self.scorches.iter_mut().for_each(|mark| mark.age += seconds);
+        self.step_chutes(land, wind, seconds);
         self.step_fires(land, seconds);
         self.step_bursts(seconds);
         let mut shards = std::mem::take(&mut self.shards);
@@ -504,10 +645,12 @@ impl Effects {
                 }
             }
         }
-        self.trails.retain(|key, trail| {
-            let life = trail_life(key.1);
-            trail.iter_mut().for_each(|p| p.2 += seconds);
-            while trail.front().is_some_and(|p| p.2 > life) {
+        self.trails.retain(|_, trail| {
+            for p in trail.iter_mut() {
+                p.age += seconds;
+                p.at += (p.drift + wind) * seconds;
+            }
+            while trail.front().is_some_and(|p| p.age > p.life) {
                 trail.pop_front();
             }
             !trail.is_empty()
@@ -611,6 +754,21 @@ impl Effects {
             thing.state[1] = 0.7;
             things.push((SHARD, thing));
         }
+        for c in &self.chutes {
+            let open = smooth(OPENS, OPENS + 0.8, c.age);
+            // It swings below the canopy, which falls over after landing.
+            let swing = 0.22 * open * (1. - smooth(OPENS, 40., c.age) * 0.6);
+            let clock = c.age * 1.5 + c.seed;
+            let fallen = smooth(0.1, 2.2, c.down);
+            let sway = Quat::from_rotation_y(c.seed) * Quat::from_rotation_x(clock.sin() * swing * (1. - fallen));
+            things.push((PILOT, Thing::new(c.at, sway, Vec3::splat(1.7), Vec3::splat(0.07))));
+            if c.age > OPENS {
+                let tipped = sway * Quat::from_rotation_z(fallen * 1.45);
+                let wide = (0.12 + 0.88 * open) * (1. + 0.03 * (c.age * 7.).sin());
+                let size = vec3(wide, 1. - 0.2 * open, wide * (1. - 0.75 * fallen)) * 1.7;
+                things.push((CHUTE, Thing::new(c.at, tipped, size, c.color)));
+            }
+        }
         for case in &self.casings {
             let mut thing = Thing::new(case.at, case.turn, vec3(0.12, 0.12, 0.30), vec3(0.72, 0.46, 0.16));
             thing.state[3] = case.spin.x;
@@ -642,27 +800,31 @@ impl Effects {
             });
         }
         for (key, trail) in &self.trails {
-            let life = trail_life(key.1);
-            let missile = key.1 >= 10;
             for (a, b) in trail.iter().zip(trail.iter().skip(1)) {
-                if a.1 + b.1 <= 0.02 {
+                if a.strength + b.strength <= 0.02 {
                     continue;
                 }
-                let end = |p: &(Vec3, f32, f32)| {
-                    let old = p.2 / life;
-                    let width = if missile { 0.55 + old * 3.6 } else { 0.10 + old * 1.15 };
-                    let solid = p.1 * (1. - old) * if missile { 0.72 } else { 0.55 };
-                    (p.0.extend(width), [1.45, 1.38, 1.32, solid])
+                let seed = (key.0 % 97) as f32 * 1.7 + f32::from(key.1) * 3.1;
+                let end = |p: &Bead| {
+                    let old = p.age / p.life;
+                    let (width, color) = match key.1 {
+                        0 | 1 => vapour::twist(old, p.strength),
+                        // Behind engines it takes a moment until the steam freezes.
+                        2 | 3 => {
+                            let solid = p.strength * smooth(0., 0.05, old) * (1. - old);
+                            (0.7 + old * 6., [1.5, 1.5, 1.52, solid * 0.6])
+                        }
+                        _ => (0.55 + old * 3.6, [1.45, 1.38, 1.32, p.strength * (1. - old) * 0.72]),
+                    };
+                    (p.at.extend(width), color)
                 };
-                let ((a, color_a), (b, color_b)) = (end(a), end(b));
-                beams.push(Beam { a, b, color_a, color_b, more: [VAPOUR, 0., 0., 0.] });
+                let ((from, color_a), (to, color_b)) = (end(a), end(b));
+                let kind = if key.1 < 2 { VORTEX } else { VAPOUR };
+                beams.push(Beam { a: from, b: to, color_a, color_b, more: [kind, seed, a.long, b.long] });
             }
         }
+        beams.extend(self.strakes.iter());
     }
-}
-
-fn trail_life(which: u8) -> f32 {
-    if which >= 10 { 4.2 } else { 2.3 }
 }
 
 /// The flame behind a nozzle.

@@ -80,15 +80,18 @@ pub enum Sky {
     Night,
     Storm,
     Winter,
+    /// An early morning with fog in the valleys.
+    Mist,
 }
 
 impl Sky {
-    pub const ALL: [Self; 6] = [Self::Varied, Self::Day, Self::Sunset, Self::Night, Self::Storm, Self::Winter];
+    pub const ALL: [Self; 7] =
+        [Self::Varied, Self::Day, Self::Sunset, Self::Night, Self::Storm, Self::Winter, Self::Mist];
 
     /// What it is in this round.
     #[must_use]
     pub fn in_round(self, round: usize) -> Self {
-        let turns = [Self::Day, Self::Sunset, Self::Storm, Self::Night, Self::Winter];
+        let turns = [Self::Day, Self::Sunset, Self::Storm, Self::Night, Self::Winter, Self::Mist];
         if self == Self::Varied { turns[round % turns.len()] } else { self }
     }
 }
@@ -228,6 +231,8 @@ pub enum Weapon {
     Gun,
     Missile,
     Ground,
+    /// Pieces of another plane.
+    Debris,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -288,9 +293,9 @@ pub enum ToClient {
         at: Vec3,
         velocity: Vec3,
     },
-    /// You got hurt.
+    /// You got hurt, by nobody in particular if it was debris.
     Hurt {
-        by: Slot,
+        by: Option<Slot>,
         health: u8,
         weapon: Weapon,
     },

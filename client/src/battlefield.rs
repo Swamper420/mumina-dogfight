@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use dogfight_rules::debris::Cloud;
 use dogfight_rules::land::Land;
 use dogfight_rules::message::{Mode, Stage, Winner, doing};
 use dogfight_rules::{EDGE, Random, gun, lead, smooth};
@@ -22,6 +23,8 @@ pub struct Battle {
     pub flock: crate::birds::Flock,
     /// Something burns there the whole time.
     fires: Vec<Vec3>,
+    /// Scraps of planes that blew up in the air, to warn of them. The server does the damage.
+    clouds: Vec<Cloud>,
     /// How far away others were, and whether they came closer. Missiles count from 1000.
     passing: HashMap<u32, (f32, bool)>,
     shells: f32,
@@ -47,6 +50,7 @@ impl Battle {
             flock: Default::default(),
             dice: Random(0x00F1_AC00_57A7),
             fires: scenery::towns(land).into_iter().step_by(2).map(burns).collect(),
+            clouds: Vec::new(),
             passing: HashMap::new(),
             shells: 0.,
             whiz: 0.,
@@ -63,6 +67,16 @@ impl Battle {
     pub fn hurt(&mut self, hard: f32) {
         self.glitch = (self.glitch + 0.35 + hard * 0.03).min(1.);
         self.deaf = self.deaf.max((hard * 0.02).min(0.6));
+    }
+
+    pub fn wreck(&mut self, at: Vec3, velocity: Vec3) {
+        self.clouds.push(Cloud::new(at, velocity));
+    }
+
+    /// We are about to fly into scraps, or already do.
+    pub fn scraps_ahead(&self, at: Vec3, velocity: Vec3) -> bool {
+        let soon = |c: &Cloud| c.ahead(at, velocity).is_some_and(|(time, _)| time < 2.);
+        self.clouds.iter().any(|c| at.distance(c.at) < c.radius() || soon(c))
     }
 
     pub fn calm(&mut self) {
@@ -108,6 +122,7 @@ impl Game {
             self.felt(at, size * 0.7);
         }
         self.sounds.voices = self.prefs.voices;
+        self.battle.clouds.retain_mut(|cloud| cloud.step(seconds));
         self.burn();
         self.shell(seconds);
         self.pass(seconds);

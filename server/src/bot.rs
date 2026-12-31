@@ -195,6 +195,17 @@ impl Brain {
             fire = false;
         }
 
+        // Around the scraps of whoever just blew up. Beginners don't see them coming.
+        if skill > 0. {
+            let clouds = game.wrecks.iter().filter(|w| w.of != me.slot);
+            let first = clouds.filter_map(|w| w.cloud.ahead(at, me.flight.velocity));
+            if let Some((time, away)) = first.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                aim = aim
+                    .lerp((forward + away).normalize_or(forward), smooth(2.4, 1.2, time) * 0.8)
+                    .normalize_or(forward);
+            }
+        }
+
         // Stay in the battle, below the ceiling and above all, above the ground.
         if Dogfight::outside(at) {
             aim = (vec3(0., 1500., 0.) - at).normalize_or(Vec3::Y);

@@ -80,7 +80,7 @@ impl Flight {
             return Status::Blocked("CLIMB");
         }
         if matches!(kind, Cobra | PowerLoop)
-            && (self.up().y < 0.97 || self.forward().y.abs() > 0.12 || self.rates.z.abs() > 0.35)
+            && (self.up().y < 0.96 || self.velocity.y.abs() > 0.12 * speed || self.rates.z.abs() > 0.35)
         {
             return Status::Blocked("LEVEL OUT");
         }
@@ -115,13 +115,13 @@ impl Flight {
         }
     }
 
-    /// Angle between the nose and the velocity during the post-stall pitch pulse.
-    #[must_use]
-    pub fn alpha(&self) -> f32 {
+    /// How much further than usual the nose goes up during a Cobra, and how quickly that changes.
+    pub(super) fn rearing(&self, dt: f32) -> (f32, f32) {
         let Some(run) = self.run.filter(|run| run.kind == Maneuver::Cobra) else {
-            return 0.;
+            return (0., 0.);
         };
-        110_f32.to_radians() * smooth(0., RISE, run.time) * smooth(END, PEAK_END, run.time)
+        let angle = |t: f32| 107_f32.to_radians() * smooth(0., RISE, t) * smooth(END, PEAK_END, t);
+        (angle(run.time), (angle(run.time + dt) - angle(run.time)) / dt)
     }
 
     pub(super) fn commands(&self, input: &Stick) -> Stick {
@@ -156,12 +156,12 @@ impl Flight {
         let done = match run.kind {
             Maneuver::Cobra => run.time >= END,
             Maneuver::PowerLoop => {
-                run.angle += self.rates.x * dt;
-                run.angle + self.rates.x * 0.2 >= TAU || run.time >= LOOP_FUEL - 0.2
+                run.angle += self.bend.x * dt;
+                run.angle + self.bend.x * 0.2 >= TAU || run.time >= LOOP_FUEL - 0.2
             }
             Maneuver::Roll => {
                 run.angle -= self.rates.z * dt * run.direction;
-                run.angle + self.rates.z.abs() / 7. >= TAU || run.time >= 6.
+                run.angle + self.rates.z.abs() / 10. >= TAU || run.time >= 6.
             }
             Maneuver::Break => run.time >= 2.8,
         };
@@ -195,7 +195,8 @@ mod tests {
                     }
                 }
                 assert!(f.speed() < 130. && f.at.y > 1400.);
-                assert!(f.forward().dot(f.velocity.normalize()) > 0.9999);
+                // Slow planes hold their noses a little above where they go.
+                assert!(f.alpha().to_degrees().abs() < 12., "{}", f.alpha());
                 f.toggle(plane, 1500., 22., 0.);
                 assert!(matches!(f.status(plane, 1500., 22.), Status::Cooling(_)));
             }
@@ -221,7 +222,7 @@ mod tests {
         for _ in 0..60 {
             f.step(p, &Stick::default(), 1. / 60.);
         }
-        assert_eq!(f.alpha(), 0.);
+        assert!(f.alpha().abs() < 0.15);
     }
 
     #[test]
@@ -264,7 +265,7 @@ mod tests {
                     inverted |= f.up().y < -0.95;
                 }
                 assert!(peak > altitude + 700.);
-                assert!(f.forward().angle_between(Vec3::NEG_Z).to_degrees() < 2., "{altitude} {speed}");
+                assert!(f.velocity.angle_between(Vec3::NEG_Z).to_degrees() < 2.5, "{altitude} {speed}");
                 assert!(inverted && used < LOOP_FUEL);
             }
         }

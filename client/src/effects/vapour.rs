@@ -2,11 +2,12 @@
 //! sea, on the decks of carriers and in clouds.
 
 use dogfight_rules::flight::sound_speed;
+use dogfight_rules::planes::Plane;
 use dogfight_rules::{Random, smooth};
 use glam::{Quat, Vec3, Vec4, vec3, vec4};
 
-use super::{Effects, RING, SMOKE, Wave};
-use crate::gfx::{Dot, Fog};
+use super::{Effects, RING, SMOKE, VORTEX, Wave};
+use crate::gfx::{Beam, Dot, Fog};
 
 /// Kinds of fog in `fog.wgsl`.
 const COLLAR: f32 = 0.;
@@ -34,6 +35,38 @@ pub fn collar(speed: f32, height: f32) -> f32 {
     smooth(0.89, 0.985, mach) * smooth(1.028, 1.002, mach) * (0.45 + 0.55 * smooth(6000., 2000., height))
 }
 
+/// How much water comes out of the air, from 0 to 1. The pressure falls with how hard the wings pull,
+/// and in the cores of vortices even more when the plane is slow and has to pull harder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Damp {
+    /// In a sheet over the wings.
+    pub sheet: f32,
+    /// In the vortices behind the tips.
+    pub tips: f32,
+    /// In those above the roots of the wings.
+    pub roots: f32,
+}
+
+pub fn damp(load: f32, speed: f32, height: f32, humid: f32) -> Damp {
+    // Air is damp below and inside of the clouds, and dry above them.
+    let layer =
+        1. + 0.22 * smooth(1000., 1700., height) * smooth(3100., 2700., height) - 0.3 * smooth(3000., 5000., height);
+    let pull = load.abs() * humid * layer;
+    let flies = smooth(70., 130., speed);
+    let slow = (210. / speed.max(1.)).clamp(0.75, 1.5);
+    Damp {
+        sheet: smooth(2.6, 7., pull) * flies,
+        tips: smooth(2., 5., pull * slow) * flies,
+        roots: smooth(4.2, 8., pull * slow) * flies,
+    }
+}
+
+/// Half the width of a vortex this old, and what its shader wants to know.
+pub(super) fn twist(old: f32, strength: f32) -> (f32, [f32; 4]) {
+    let width = (0.14 + 0.95 * old.powf(0.7)) * (0.6 + 0.4 * strength);
+    (width, [old, strength, 0., strength.sqrt() * (1. - old).powf(1.2)])
+}
+
 fn fog(at: Vec3, size: f32, turn: Quat, strength: f32, seed: f32, shape: Vec4) -> Fog {
     Fog { at: at.extend(size), back: (turn * Vec3::Z).extend(strength), right: (turn * Vec3::X).extend(seed), shape }
 }
@@ -49,6 +82,33 @@ impl Effects {
         let size = tip.x * 1.04;
         let at = at + turn * Vec3::Y * 0.3 * side;
         self.fogs.push(fog(at, size, turn, strength, seed, vec4(SHEET, 0., tip.z / size, side)));
+    }
+
+    /// Vortices that roll up in front of the wings, lie above them and burst near the tail.
+    pub fn strakes(&mut self, plane: &Plane, at: Vec3, turn: Quat, strength: f32, clock: f32, seed: f32) {
+        const PARTS: usize = 6;
+        let start = vec3(plane.nozzle.x.max(0.4) + 0.55, 0.35, plane.nose * 0.27);
+        let end = vec3(plane.tip.x * 0.42, 1.25, plane.tip.z + 1.6);
+        for side in [-1., 1.] {
+            let shake = |t: f32| {
+                let k = clock * 31. + t * 9. + side + seed;
+                vec3(k.sin(), (k * 1.31).cos(), 0.) * t * t * 0.16
+            };
+            let point = |i: usize| {
+                let t = i as f32 / PARTS as f32;
+                let place = start.lerp(end, t) + Vec3::Y * 0.35 * (t * 3.1).sin() + shake(t);
+                // It bursts further ahead when the wings pull harder.
+                let burst = smooth(1. - 0.45 * strength, 1.05, t);
+                let width = 0.09 + 0.22 * t + 0.5 * burst;
+                let solid = strength * smooth(0., 0.12, t) * (1. - 0.55 * burst) * smooth(1., 0.85, t);
+                let place = at + turn * (place * vec3(side, 1., 1.));
+                (place.extend(width), [0.12 + 0.75 * burst, strength, 0., solid * 0.8], t * 11. - clock * 60.)
+            };
+            for i in 0..PARTS {
+                let ((a, color_a, from), (b, color_b, to)) = (point(i), point(i + 1));
+                self.strakes.push(Beam { a, b, color_a, color_b, more: [VORTEX, seed + side, from, to] });
+            }
+        }
     }
 
     /// A plane becomes faster than its own sound.
@@ -152,6 +212,7 @@ impl Effects {
 
     /// All fog of this moment. What stands around planes has to be asked for again each time.
     pub fn take_fogs(&mut self) -> Vec<Fog> {
+        self.strakes.clear();
         let mut fogs = std::mem::take(&mut self.fogs);
         for b in &self.bursts {
             let t = b.age / TORN;
@@ -194,6 +255,18 @@ mod tests {
         assert_eq!(collar(265., 500.), 0.);
         assert!(collar(sound_speed(500.) * 0.995, 500.) > 0.9);
         assert_eq!(collar(420., 500.), 0.);
+    }
+
+    #[test]
+    fn hard_turns_and_damp_air_make_vapour() {
+        let calm = damp(1., 230., 500., 1.);
+        assert_eq!((calm.sheet, calm.tips, calm.roots), (0., 0., 0.));
+        let hard = damp(9., 230., 500., 1.);
+        assert!(hard.sheet > 0.9 && hard.tips > 0.9 && hard.roots > 0.9);
+        // The tips show it first.
+        let some = damp(4., 230., 500., 1.);
+        assert!(some.tips > some.sheet && some.sheet > some.roots);
+        assert!(damp(4., 230., 500., 1.35).sheet > some.sheet && damp(4., 230., 4500., 1.).sheet < some.sheet);
     }
 
     #[test]

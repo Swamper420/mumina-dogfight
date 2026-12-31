@@ -1,6 +1,7 @@
 //! Reads what `tools` packed.
 
 use dogfight_rules::land::{Land, Layout, Map};
+use dogfight_rules::planes::PLANES;
 use dogfight_rules::smooth;
 use glam::vec2;
 use zune_jpeg::JpegDecoder;
@@ -12,7 +13,8 @@ pub struct Corner {
     pub at: [i16; 4],
     pub normal: [i8; 4],
     /// A point it turns around, and the direction of the hinge. Miku has no hinges and keeps her place
-    /// on the pictures here, see `tools/miku.py`.
+    /// on the pictures here, see `tools/miku.py`. Planes tell the shader here where their parts are, see
+    /// `fittings.rs`.
     pub hinge: [i16; 4],
     pub axis: [i8; 4],
     /// By how many degrees for each of `Thing::controls`.
@@ -46,6 +48,13 @@ pub const MINI_MIKU: usize = FAR_MIKU + 1;
 pub const GOOSE: usize = MINI_MIKU + 1;
 /// Holds a missile. One high, from the middle of the missile up to the plane.
 pub const PYLON: usize = GOOSE + 1;
+/// An open parachute, whose lines meet at the origin, and who hangs there.
+pub const CHUTE: usize = PYLON + 1;
+pub const PILOT: usize = CHUTE + 1;
+/// An arched shelter for planes with doors at both ends, along x.
+pub const HANGAR: usize = PILOT + 1;
+/// A leg with a wheel, in metres, from the ground up into the plane.
+pub const LEG: usize = HANGAR + 1;
 
 fn number<const N: usize>(bytes: &mut &[u8]) -> [u8; N] {
     let (head, tail) = bytes.split_at(N);
@@ -95,6 +104,10 @@ fn unpack(mut bytes: &[u8], corners: &mut Vec<Corner>, models: &mut Vec<Model>) 
         corners.extend(
             head.as_chunks::<{ size_of::<Corner>() }>().0.iter().map(|c| bytemuck::pod_read_unaligned::<Corner>(c)),
         );
+        if let Some(plane) = PLANES.get(models.len()) {
+            super::fittings::fit(corners, first, scale, plane);
+        }
+        let count = (corners.len() - first) as u32;
         let top = corners[first..].iter().map(|c| c.at[1]).max().unwrap_or(0);
         let top = f32::from(top) / 32_767. * scale;
         models.push(Model { first: first as u32, count, scale, top });
@@ -192,6 +205,10 @@ pub fn models() -> (Vec<Corner>, Vec<Model>) {
     unpack(include_bytes!("../../../assets/miku/models.bin"), &mut corners, &mut models);
     models.push(goose(&mut corners));
     models.push(pylon(&mut corners));
+    models.push(chute(&mut corners));
+    models.push(pilot(&mut corners));
+    models.push(hangar(&mut corners));
+    models.push(leg(&mut corners));
     (corners, models)
 }
 
@@ -229,6 +246,84 @@ impl Maker<'_> {
             mat,
         );
     }
+}
+
+fn chute(corners: &mut Vec<Corner>) -> Model {
+    use glam::{Vec3, vec3};
+    let mut m = Maker { first: corners.len(), corners, scale: 7. };
+    const GORES: i32 = 12;
+    let at = |i: i32, ring: usize| {
+        let (radius, high) = [(2.7, 4.6), (2.45, 5.5), (1.5, 6.25), (0.25, 6.55)][ring];
+        let (sin, cos) = (i as f32 * std::f32::consts::TAU / GORES as f32).sin_cos();
+        vec3(cos * radius, high, sin * radius)
+    };
+    for i in 0..GORES {
+        // Every other gore is white.
+        let cloth = if i % 2 == 0 { 14 } else { 7 };
+        for ring in 0..3 {
+            m.quad(at(i, ring), at(i, ring + 1), at(i + 1, ring + 1), at(i + 1, ring), cloth);
+        }
+        if i % 2 == 0 {
+            let edge = at(i, 0);
+            let aside = edge.cross(Vec3::Y).normalize() * 0.018;
+            m.triangle([edge - aside, edge + aside, vec3(0., 0.5, 0.)], 16);
+        }
+    }
+    m.done()
+}
+
+fn pilot(corners: &mut Vec<Corner>) -> Model {
+    use glam::vec3;
+    let mut m = Maker { first: corners.len(), corners, scale: 1. };
+    m.badge(vec3(0., 0.12, 0.), vec3(0.17, 0.27, 0.11), 14);
+    m.badge(vec3(0., 0.52, 0.), vec3(0.12, 0.13, 0.13), 7);
+    for side in [-1., 1.] {
+        m.badge(vec3(side * 0.10, -0.42, 0.), vec3(0.075, 0.32, 0.08), 14);
+        m.badge(vec3(side * 0.24, 0.32, 0.), vec3(0.055, 0.25, 0.06), 14);
+    }
+    m.done()
+}
+
+fn hangar(corners: &mut Vec<Corner>) -> Model {
+    use glam::vec3;
+    let mut m = Maker { first: corners.len(), corners, scale: 1. };
+    const BAYS: usize = 10;
+    let arch = |k: usize, x: f32, k_in: f32| {
+        let (sin, cos) = (k as f32 / BAYS as f32 * std::f32::consts::PI).sin_cos();
+        // Straight walls at first, round above.
+        vec3(x, (sin.powf(0.72) * k_in).max(-0.1), cos * 0.5 * k_in)
+    };
+    for k in 0..BAYS {
+        let (a, b) = (arch(k, 0.5, 1.), arch(k + 1, 0.5, 1.));
+        let (c, d) = (arch(k + 1, -0.5, 1.), arch(k, -0.5, 1.));
+        m.quad(a, d, c, b, 21);
+        for x in [-0.48, 0.48] {
+            let (a, b, foot) = (arch(k, x, 0.985), arch(k + 1, x, 0.985), vec3(x, 0., 0.));
+            if x > 0. { m.triangle([a, b, foot], 22) } else { m.triangle([b, a, foot], 22) }
+        }
+    }
+    m.done()
+}
+
+fn leg(corners: &mut Vec<Corner>) -> Model {
+    use glam::vec3;
+    let mut m = Maker { first: corners.len(), corners, scale: 3. };
+    let round = |i: i32, r: f32, x: f32, y: f32| {
+        let (sin, cos) = (i as f32 * std::f32::consts::TAU / 8.).sin_cos();
+        vec3(x, y + sin * r, cos * r)
+    };
+    for i in 0..8 {
+        for (r, wide, mat) in [(0.36, 0.13, 16), (0.19, 0.14, 8)] {
+            let (a, b) = (round(i, r, wide, 0.36), round(i + 1, r, wide, 0.36));
+            let (c, d) = (round(i + 1, r, -wide, 0.36), round(i, r, -wide, 0.36));
+            m.quad(a, d, c, b, mat);
+            m.triangle([b, a, vec3(wide, 0.36, 0.)], mat);
+            m.triangle([d, c, vec3(-wide, 0.36, 0.)], mat);
+        }
+    }
+    m.badge(vec3(0.2, 1.35, 0.), vec3(0.055, 1.05, 0.055), 8);
+    m.badge(vec3(0.2, 1.5, 0.4), vec3(0.02, 0.4, 0.26), 8);
+    m.done()
 }
 
 fn pylon(corners: &mut Vec<Corner>) -> Model {
@@ -460,12 +555,11 @@ pub fn relief(land: &Land) -> Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dogfight_rules::planes::PLANES;
 
     #[test]
     fn models_are_whole_and_as_long_as_the_rules_say() {
         let (corners, models) = models();
-        assert_eq!(models.len(), PYLON + 1);
+        assert_eq!(models.len(), LEG + 1);
         let end = models.last().unwrap();
         assert_eq!(corners.len() as u32, end.first + end.count);
         // The light ones are for the many.
@@ -498,7 +592,7 @@ mod tests {
             for c in mine.iter().filter(|c| c.moves != [0; 4]) {
                 let far = (0..3).map(|i| f32::from(c.at[i]) - f32::from(c.hinge[i])).map(|d| d * d).sum::<f32>().sqrt();
                 assert!(far / 32_767. * model.scale < 8.5, "{}", plane.name);
-                assert!(c.axis.iter().map(|a| i32::from(*a).pow(2)).sum::<i32>().abs_diff(127 * 127) < 500);
+                assert!(c.axis[..3].iter().map(|a| i32::from(*a).pow(2)).sum::<i32>().abs_diff(127 * 127) < 500);
             }
         }
     }

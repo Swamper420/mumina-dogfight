@@ -7,7 +7,7 @@ use dogfight_rules::flight::{Flight, Stick, steer};
 use dogfight_rules::land::Map;
 use dogfight_rules::maneuver::Status;
 use dogfight_rules::message::{
-    Ace, Mode, Pilot, Pose, RADAR_SITE, Settings, Slot, Stage, Strike, ToClient, ToServer, doing, pack, unpack,
+    Ace, Mode, Pilot, Pose, RADAR_SITE, Settings, Slot, Stage, Strike, ToClient, ToServer, Weapon, doing, pack, unpack,
 };
 use dogfight_rules::planes::{PLANES, Plane, plane};
 use dogfight_rules::{EDGE, gun, lead, missile, smooth};
@@ -17,9 +17,9 @@ use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, clie
 use crate::battlefield::Battle;
 use crate::camera::Camera;
 use crate::controls::{Controls, Pad};
-use crate::effects::{Effects, flame, vapour};
+use crate::effects::{Bead, Effects, flame, vapour};
 use crate::gfx::ui::Page;
-use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Thing};
+use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Stir, Thing};
 use crate::launches::{self, Launches, Load};
 use crate::news::News;
 use crate::prefs::Prefs;
@@ -139,8 +139,8 @@ impl ClientGame for Game {
         let battle = Battle::new(&gfx.land);
         #[cfg(feature = "demo")]
         {
-            // Behind the hangars and the tower.
-            let town = still.get(30).map_or(Vec3::ZERO, |t| t.1.at);
+            let town = scenery::towns(&gfx.land)[0];
+            let town = town.with_y(gfx.land.surface(town));
             // From where there is no mountain in the way.
             let ways = (0..16).map(|k| Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_8) * Vec3::X);
             let worst =
@@ -379,6 +379,14 @@ impl Game {
                     let seen = self.planes.iter().find(|p| p.slot == slot);
                     at = seen.map_or(at, |p| p.at);
                     self.effects.wreck(at, velocity);
+                    if weapon != Weapon::Ground {
+                        self.battle.wreck(at, velocity);
+                    }
+                }
+                // Whoever has the time gets out.
+                if weapon != Weapon::Ground && at.y > self.gfx.land.surface(at) + 60. {
+                    let color = if self.foe(slot) { RED } else { BLUE };
+                    self.effects.eject(at, if slot == self.me { self.flight.velocity } else { velocity }, color);
                 }
                 if at.y < 25. && self.gfx.land.ground(at.x, at.z) < 0. {
                     self.effects.splash(at.with_y(0.), 2.6);
@@ -394,20 +402,27 @@ impl Game {
                 self.felt(at, 1.);
                 self.down_news(slot, by, weapon);
             }
-            ToClient::Hurt { by, health, .. } => {
+            ToClient::Hurt { by, health, weapon } => {
                 let hard = self.health - f32::from(health);
                 self.health = f32::from(health);
                 self.red = (self.red + hard * 0.025).min(1.);
                 self.camera.shake.shock(0.35 + hard * 0.02);
-                let from = self.planes.iter().find(|p| p.slot == by).map_or(Vec3::ZERO, |p| p.at - self.flight.at);
+                let who = self.planes.iter().find(|p| Some(p.slot) == by).map(|p| p.at);
+                let from = who.map_or(Vec3::ZERO, |at| at - self.flight.at);
                 let away = self.flight.turn.inverse() * -from.normalize_or(Vec3::Y);
                 self.camera.shake.kick(away * (1.2 + hard * 0.09).min(6.));
                 self.sounds.play(Cue::Hurt, (0.3 + hard * 0.02).min(1.2));
                 self.sounds.play(Cue::Hit, 0.4);
                 self.sounds.play(Cue::Static, 0.5);
                 self.battle.hurt(hard);
-                if let Some(from) = self.planes.iter().find(|p| p.slot == by) {
-                    self.news.hurt_from = Some((from.at, 1.4));
+                if weapon == Weapon::Debris {
+                    let Flight { at, turn, velocity, .. } = self.flight;
+                    self.effects.clang(at + turn * vec3(0., 0.6, self.plane().nose * 0.3), velocity);
+                    self.sounds.play(Cue::Crack, 0.7);
+                    self.sounds.play(Cue::Thud, 1.1);
+                }
+                if let Some(at) = who {
+                    self.news.hurt_from = Some((at, 1.4));
                 }
             }
             ToClient::Hurting { weapon, .. } => self.hit_news(weapon),
@@ -579,10 +594,34 @@ impl Game {
             self.camera.jump(&self.flight);
         }
         #[cfg(feature = "demo")]
-        for (key, sky) in ["1", "2", "3", "4", "6"].into_iter().zip(&dogfight_rules::message::Sky::ALL[1..]) {
+        for (key, sky) in ["1", "2", "3", "4", "6", "F12"].into_iter().zip(&dogfight_rules::message::Sky::ALL[1..]) {
             if hit(&[key], None) {
                 self.gfx.set_sky(*sky);
                 tell(&ToServer::Set(Settings { sky: *sky, ..self.settings }));
+            }
+        }
+        #[cfg(feature = "demo")]
+        if hit(&["7"], None) {
+            // Down to the tops of the trees.
+            let ahead = self.flight.forward().with_y(0.).normalize_or(Vec3::X);
+            let at = self.flight.at.with_y(self.gfx.land.surface(self.flight.at) + 24.);
+            self.flight = Flight::new(at, ahead, 230.);
+            self.camera.jump(&self.flight);
+        }
+        #[cfg(feature = "demo")]
+        if hit(&["8"], None) {
+            let now = Map::ALL.iter().position(|map| *map == self.settings.map).unwrap_or(0);
+            tell(&ToServer::Set(Settings { map: Map::ALL[(now + 1) % Map::ALL.len()], ..self.settings }));
+        }
+        #[cfg(feature = "demo")]
+        if hit(&["9"], None) {
+            // Somebody under a parachute, and what a low plane leaves behind.
+            let (ahead, right) = (self.flight.forward(), self.flight.right());
+            self.effects.hang(self.flight.at + ahead * 130. + right * 9., RED);
+            for k in 4..40 {
+                let at = self.flight.at + ahead * k as f32 * 8. - right * 25.;
+                let at = at.with_y(self.gfx.land.surface(at) + 0.5);
+                self.effects.kick_up(at, ahead * 230., 1., self.gfx.sky() == dogfight_rules::message::Sky::Winter);
             }
         }
         #[cfg(feature = "demo")]
@@ -598,6 +637,8 @@ impl Game {
             let at = self.flight.at + self.flight.forward() * 420. + self.flight.right() * 60.;
             let at = at.with_y(at.y.max(self.gfx.land.surface(at) + 25.));
             self.effects.wreck(at, self.flight.velocity * 0.8);
+            self.battle.wreck(at, self.flight.velocity * 0.8);
+            self.effects.eject(at, self.flight.velocity * 0.8, RED);
             self.felt(at, 1.);
         }
         #[cfg(feature = "demo")]
@@ -1052,14 +1093,26 @@ impl Game {
         }
     }
 
-    fn plane_thing(&self, number: u8, at: Vec3, turn: Quat, color: Vec3, heat: f32, damage: f32) -> (usize, Thing) {
+    fn plane_thing(
+        &self,
+        number: u8,
+        slot: Slot,
+        pose: (Vec3, Quat),
+        color: Vec3,
+        heat: f32,
+        damage: f32,
+    ) -> (usize, Thing) {
+        let (at, turn) = pose;
+        let slot = usize::from(slot);
         let index = usize::from(number).min(PLANES.len() - 1);
         let model = &self.gfx.models[index];
         let mut thing = Thing::new(at, turn, Vec3::splat(model.scale), color);
         thing.paint[3] = model.top;
         const PAINT: [f32; PLANES.len()] = [0., 0., 0., 3., 2., 1., 2., 3., 3., 0., 1., 0.];
         let camouflage = PAINT[index];
-        thing.state = [heat, damage, camouflage, plane(number).tip.x];
+        // With the number on its fins.
+        let seen = 10 + (index * 23 + slot * 37) % 90;
+        thing.state = [heat, damage, camouflage + 8. * seen as f32, plane(number).tip.x];
         (index, thing)
     }
 
@@ -1093,7 +1146,8 @@ impl Game {
             let number = self.pilot(p.slot).map_or(0, |q| q.plane);
             let color = if self.foe(p.slot) { RED } else { BLUE };
             let heat = if p.doing & doing::BOOST != 0 { 1. } else { 0.15 };
-            let mut thing = self.plane_thing(number, p.at, p.turn, color, heat, 1. - f32::from(p.health) / 100.);
+            let mut thing =
+                self.plane_thing(number, p.slot, (p.at, p.turn), color, heat, 1. - f32::from(p.health) / 100.);
             thing.1.controls = self.surfaces.step(p.slot, surfaces::seen(number, plane(number), p), seconds).to_array();
             things.push(thing);
             let load = Load { slot: p.slot, number, left: p.missiles, at: p.at, turn: p.turn };
@@ -1108,7 +1162,8 @@ impl Game {
             let controls = self.surfaces.step(self.me, asked, seconds);
             if !inside {
                 let heat = 0.12 + (self.flight.power - 0.9).max(0.) * 0.8;
-                let mut thing = self.plane_thing(number, own.at, own.turn, BLUE, heat, 1. - self.health / 100.);
+                let mut thing =
+                    self.plane_thing(number, self.me, (own.at, own.turn), BLUE, heat, 1. - self.health / 100.);
                 thing.1.controls = controls.to_array();
                 things.push(thing);
                 let load = Load { slot: self.me, number, left: own.missiles, at: own.at, turn: own.turn };
@@ -1125,7 +1180,7 @@ impl Game {
         }
         if self.doing == Doing::Menu {
             let (at, turn) = self.show_place();
-            let mut thing = self.plane_thing(self.prefs.plane, at, turn, BLUE, 1., 0.);
+            let mut thing = self.plane_thing(self.prefs.plane, self.me, (at, turn), BLUE, 1., 0.);
             thing.1.controls = surfaces::check((self.now / 1000.) as f32).to_array();
             things.push(thing);
             let plane = plane(self.prefs.plane);
@@ -1155,7 +1210,8 @@ impl Game {
             if power <= 0. {
                 continue;
             }
-            self.effects.trail((flown.key, 10), m.at - way * 2., power.sqrt());
+            let bead = Bead::new(m.at - way * 2., power.sqrt(), Vec3::ZERO, 4.2);
+            self.effects.trail((flown.key, 10), bead, 7.);
             // Its fire would blind a camera right behind it.
             let near = flown.known && self.ride.as_ref().is_some_and(|ride| ride.id == m.id);
             let (power, glow) = if near { (0.30 * power, 1.1) } else { (1.3 * power, 7. * power.sqrt()) };
@@ -1189,6 +1245,7 @@ impl Game {
             lamps.push(Lamp { at: at - forward * 11., reach: 75., color: vec3(3.0, 1.8, 2.0) });
         }
 
+        let stirs = self.stirs();
         let mut page = self.page.take().expect("it is always put back");
         page.clear(self.gfx.size(), self.controls.scale);
         match self.doing {
@@ -1229,6 +1286,8 @@ impl Game {
             dots: &mut dots,
             beams: &beams,
             fogs: &fogs,
+            wind: WIND,
+            stirs: &stirs,
             mood,
             sun_shows,
             lamps: &mut lamps,
@@ -1238,6 +1297,23 @@ impl Game {
             ink: &page.ink,
         });
         self.page = Some(page);
+    }
+
+    /// Who moves the mist: low planes and explosions.
+    fn stirs(&self) -> Vec<Stir> {
+        let own = self.aboard().then_some((self.flight.at, self.flight.velocity));
+        let film = self.replay.plays();
+        let others = self.planes.iter().filter(|p| film || p.slot != self.me).map(|p| (p.at, p.velocity));
+        let low = |at: Vec3| at.y - self.gfx.land.surface(at) < 220.;
+        let planes = others.chain(own).filter(|(at, _)| low(*at));
+        let planes = planes.map(|(at, velocity)| {
+            let force = smooth(20., 120., velocity.length());
+            Stir { at, reach: 17., velocity, force }
+        });
+        let blasts = self.effects.blasts().into_iter().filter(|b| low(b.at));
+        // Those that are half as strong are over already.
+        let blasts = blasts.map(|b| Stir { at: b.at, reach: 42., velocity: Vec3::ZERO, force: -b.strength * 26. });
+        planes.chain(blasts).filter(|stir| stir.force != 0.).collect()
     }
 
     /// Flies by itself, for pictures and tests.

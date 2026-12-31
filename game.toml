@@ -1,7 +1,7 @@
 api = 1
 id = "dogfight"
 name = "Dogfight"
-version = "1.2.1"
+version = "1.3.0"
 summary = "Fighter jets over an island, Ylitornio-Aavasaksa or Toholampi, with friends and bots."
 author = "Mumina"
 max_players = 16

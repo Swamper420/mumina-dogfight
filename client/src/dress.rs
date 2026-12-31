@@ -3,13 +3,13 @@
 use std::collections::hash_map::Entry;
 
 use dogfight_rules::flight::sound_speed;
-use dogfight_rules::message::doing;
+use dogfight_rules::message::{Sky, doing};
 use dogfight_rules::planes::plane;
 use dogfight_rules::smooth;
 use glam::{Vec3, vec3};
 
-use crate::effects::flame;
-use crate::effects::vapour::collar;
+use crate::effects::vapour::{collar, damp};
+use crate::effects::{Bead, flame};
 use crate::game::Game;
 use crate::gfx::{Beam, Dot};
 use crate::sound::Cue;
@@ -35,21 +35,43 @@ impl Game {
         }
         let speed = p.velocity.length();
         let load = p.load;
-        let pull = smooth(3., 8., load.abs()) * smooth(90., 180., speed);
-        let cold = smooth(3000., 3800., p.at.y) * 0.8;
+        let damp = damp(load, speed, p.at.y, self.gfx.air.mist.w);
+        let far = p.at.distance(self.camera.view.eye);
+        let clock = (self.now / 1000.) as f32;
+        let seed = f32::from(p.slot) * 1.37 % 10.;
+        let up = p.turn * Vec3::Y;
         let wing = surfaces::tip(number, plane, self.surfaces.of(p.slot));
         for (i, side) in [(0, 1.), (1, -1.)] {
             let tip = p.at + p.turn * (wing * vec3(side, 1., 1.));
-            self.effects.trail((u32::from(p.slot), i), tip, pull.max(cold));
+            // Lift pushes the air down, and the two vortices swing around each other.
+            let swing = clock * 5.5 + side + seed;
+            let drift =
+                up * (-0.9 * load.clamp(-9., 9.) + swing.sin() * 1.1) + p.turn * Vec3::X * (swing * 0.83).cos() * 1.3;
+            let life = 2.2 + 1.8 * damp.tips;
+            self.effects.trail(
+                (u32::from(p.slot), i),
+                Bead::new(tip, damp.tips, drift, life),
+                if far < 700. { 6. } else { 15. },
+            );
+        }
+        // High up the steam of the engines freezes at once.
+        let cold = smooth(3000., 3800., p.at.y) * 0.85;
+        for (i, side) in (2..).zip(sides) {
+            let at = p.at + p.turn * (plane.nozzle * vec3(*side, 1., 1.) + Vec3::Z * 9.);
+            self.effects.trail((u32::from(p.slot), i), Bead::new(at, cold, Vec3::ZERO, 6.), 16.);
         }
         let inside = self.inside() && p.slot == self.me;
         if !inside {
             self.night_lights(p, wing, plane.nozzle.z, dots);
         }
-        if !inside && p.at.distance(self.camera.view.eye) < 1800. {
-            let seed = f32::from(p.slot) * 1.37 % 10.;
-            let press = smooth(2., 6., load.abs()) * smooth(90., 180., speed);
-            if press > 0.04 {
+        if !inside && damp.roots > 0.04 && load > 0. && far < 900. {
+            self.effects.strakes(plane, p.at, p.turn, damp.roots, clock, seed);
+        }
+        if !inside && far < 1800. {
+            // Air that hits the wings this hard never flows evenly.
+            let shakes = (clock * 23. + seed).sin() * (clock * 14.3 + seed * 2.).sin();
+            let press = damp.sheet * (1. + 0.14 * shakes);
+            if press > 0.03 {
                 let side = if load < 0. { -1. } else { 1. };
                 self.effects.sheet(p.at, p.turn, wing, press, side, seed);
             }
@@ -61,6 +83,13 @@ impl Game {
         self.sonic(p, speed, -plane.nose * 2.);
         if puff && p.at.y < 32. && speed > 90. && self.over_sea(p.at) {
             self.effects.spray((p.at - back * 14.).with_y(0.3), p.velocity, smooth(32., 6., p.at.y));
+        }
+        let ground = self.gfx.land.ground(p.at.x, p.at.z);
+        if puff && ground > 0.5 && p.at.y - ground < 30. && speed > 90. {
+            let at = p.at - back * 12.;
+            let at = at.with_y(self.gfx.land.surface(at) + 0.5);
+            let snow = self.gfx.sky() == Sky::Winter;
+            self.effects.kick_up(at, p.velocity, smooth(30., 6., p.at.y - ground), snow);
         }
         if puff && p.health < 48 {
             let bad = 1. - f32::from(p.health) / 48.;

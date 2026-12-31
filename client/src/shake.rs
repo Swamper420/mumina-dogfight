@@ -120,7 +120,9 @@ impl Shake {
         rumble += (1. - (speed - sound_speed(flight.at.y)).abs() / 24.).max(0.) * 0.55;
         rumble += smooth(130., 12., rough.height) * self.fast * 0.42;
         rumble += (flight.power - 1.).max(0.) * 0.16;
-        rumble += smooth(105., 72., speed) * 0.7;
+        rumble += smooth(105., 72., speed) * 0.5;
+        // Shortly before the stall the air tears at the wings.
+        rumble += smooth(0.6, 1., flight.strain()) * smooth(60., 160., speed) * 0.6;
         rumble += if rough.brake { smooth(90., 260., speed) * 0.45 } else { 0. };
         rumble += if rough.shooting { 0.42 } else { 0. };
         rumble += rough.damage * rough.damage * 0.4;

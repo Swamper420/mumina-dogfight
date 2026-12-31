@@ -25,6 +25,9 @@ pub struct Air {
     pub core: Vec4,
     /// Light from everywhere, compared to a day, and how long the film is exposed.
     pub dim: Vec4,
+    /// How much of the light one metre of mist swallows, how much higher than usual it lies, and how
+    /// patchy it is. Then how damp the air is, for vapour around planes.
+    pub mist: Vec4,
 }
 
 impl Air {
@@ -40,6 +43,7 @@ impl Air {
                 halo: vec4(0.374, 0.211, 0.102, 1.),
                 core: vec4(0.975, 0.7125, 0.465, 0.),
                 dim: vec4(1., 1., 1., 1.),
+                mist: vec4(0.0026, -16., 1., 1.0),
             },
             Sky::Sunset => Self {
                 sun: way(-0.80, 0.125, 0.52).extend(0.),
@@ -50,6 +54,7 @@ impl Air {
                 halo: vec4(0.95, 0.30, 0.07, 1.5),
                 core: vec4(2.1, 0.95, 0.35, 0.),
                 dim: vec4(0.74, 0.62, 0.76, 1.12),
+                mist: vec4(0.0048, -8., 0.9, 1.05),
             },
             Sky::Night => Self {
                 sun: way(-0.52, 0.52, 0.67).extend(1.),
@@ -60,6 +65,7 @@ impl Air {
                 halo: vec4(0.020, 0.032, 0.060, 1.),
                 core: vec4(0.10, 0.14, 0.22, 0.),
                 dim: vec4(0.092, 0.130, 0.210, 1.75),
+                mist: vec4(0.0055, -6., 0.8, 1.1),
             },
             Sky::Storm => Self {
                 sun: way(-0.62, 0.62, 0.48).extend(0.),
@@ -70,6 +76,7 @@ impl Air {
                 halo: vec4(0.05, 0.05, 0.05, 2.7),
                 core: vec4(0.03, 0.03, 0.03, 0.),
                 dim: vec4(0.46, 0.50, 0.55, 1.12),
+                mist: vec4(0.0060, -2., 1., 1.35),
             },
             Sky::Winter => Self {
                 sun: way(-0.74, 0.23, -0.63).extend(0.),
@@ -80,6 +87,19 @@ impl Air {
                 halo: vec4(0.48, 0.28, 0.16, 1.85),
                 core: vec4(1.12, 0.70, 0.39, 0.),
                 dim: vec4(0.72, 0.83, 1.04, 0.98),
+                mist: vec4(0.0050, -8., 0.9, 0.95),
+            },
+            // Early in the morning: the sun just came over the hills, and the valleys are full.
+            Sky::Mist => Self {
+                sun: way(0.66, 0.21, 0.72).extend(0.),
+                sunlight: vec4(3.7, 2.45, 1.42, 0.45),
+                rim: vec4(0.58, 0.60, 0.68, 0.),
+                warm: vec4(1.40, 0.88, 0.54, -0.03),
+                zenith: vec4(0.085, 0.190, 0.38, 0.),
+                halo: vec4(0.62, 0.34, 0.15, 1.7),
+                core: vec4(1.5, 0.86, 0.42, 0.),
+                dim: vec4(0.76, 0.76, 0.86, 1.04),
+                mist: vec4(0.0125, 9., 0.42, 1.3),
             },
         }
     }

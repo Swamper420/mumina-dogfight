@@ -25,12 +25,17 @@ struct Scene {
     halo: vec4f,     // mist
     core: vec4f,     // lightning
     dim: vec4f,      // exposure
+    mist: vec4f,     // how thick, how much higher than usual, how patchy
     // From near the eye to the wide shadow map.
     wide: mat4x4f,
     scorch: array<vec4f, 8>, // burnt ground: near x and z, radius, and how much still glows
     field: vec4f, // runway x, z, angle and width of the map in metres
     bases: array<vec4f, 2>, // x, z, angle
-    flags: vec4f,    // valley, carrier bases, winter, unused
+    flags: vec4f,    // valley, carrier bases, winter, corners in the shade
+    sight: vec4f,    // how quickly the eye gets used to the light, steps through mist
+    drift: vec4f,    // corner of the moving air, width of its squares, top of the highest mist
+    shift: vec4f,    // how many squares it moved, and seconds of this step
+    stirs: array<vec4f, 16>, // who stirs it: place and reach, then speed and force
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 @group(0) @binding(1) var tiles: sampler;
@@ -95,7 +100,10 @@ fn haze(color: vec3f, d: vec3f, far: f32) -> vec3f {
         let p = abs(s.eye.xz + d.xz * far);
         mist = max(mist, smoothstep(13800., s.field.w * 0.5 - 32., max(p.x, p.y)));
     }
-    return mix(color, away, mist);
+    // Air scatters blue light the most: far mountains turn blue before they fade, and what is bright
+    // behind them turns warmer.
+    let through = exp(log(max(1. - mist, 1e-4)) * vec3f(0.78, 0.98, 1.34));
+    return mix(away, color, through);
 }
 
 fn puff(p: vec3f) -> f32 {

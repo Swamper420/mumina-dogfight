@@ -3,7 +3,9 @@
 
 pub mod air;
 pub mod assets;
+mod fittings;
 mod land;
+mod mist;
 mod pipes;
 mod plating;
 mod targets;
@@ -21,6 +23,8 @@ use mumina_arcade_sdk::{ClientStart, Screen, wgpu};
 use air::Air;
 use assets::Model;
 use land::Pieces;
+pub use mist::Stir;
+use mist::{Drift, MOST_STIRS, Stirred};
 use pipes::{MOST_WOODS, Pipes, WIDE_SHADOW_SIDE};
 use targets::Targets;
 
@@ -86,6 +90,10 @@ struct Scene {
     field: Vec4,
     bases: [Vec4; 2],
     flags: Vec4,
+    sight: Vec4,
+    drift: Vec4,
+    shift: Vec4,
+    stirs: [Vec4; MOST_STIRS * 2],
 }
 
 /// One copy of a model.
@@ -98,7 +106,7 @@ pub struct Thing {
     pub stretch: Vec3,
     /// Colour, and for planes the height of the fins.
     pub paint: [f32; 4],
-    /// Heat, damage, camouflage, and half the wing span or a seed.
+    /// Heat, damage, camouflage and 8 times the number on the fins, and half the wing span or a seed.
     pub state: [f32; 4],
     /// Nose up, right wing down, nose right, and airbrake or swept wings.
     pub controls: [f32; 4],
@@ -207,6 +215,9 @@ pub struct Shot<'a> {
     pub dots: &'a mut Vec<Dot>,
     pub beams: &'a [Beam],
     pub fogs: &'a [Fog],
+    /// Which way the mist drifts, and who stirs it.
+    pub wind: Vec3,
+    pub stirs: &'a [Stir],
     pub mood: Mood,
     pub sun_shows: f32,
     pub lamps: &'a mut Vec<Lamp>,
@@ -244,6 +255,7 @@ pub struct Gfx {
     pub air: Air,
     pipes: Pipes,
     targets: Targets,
+    mist: Stirred,
     pieces: Pieces,
     pub land: Land,
     pub models: Vec<Model>,
@@ -258,7 +270,8 @@ impl Gfx {
         let land = Map::default().detailed();
         let canvas = Canvas::new(&device, start.screen);
         let (pipes, models) = Pipes::new(&device, &queue, &land);
-        let targets = Targets::new(&device, &pipes, &canvas, quality.scale(start.screen.touch));
+        let mist = Stirred::new(&device, &queue, &land);
+        let targets = Targets::new(&device, &pipes, &canvas, &mist, quality.scale(start.screen.touch));
         Self {
             pieces: Pieces::new(&land),
             device,
@@ -270,6 +283,7 @@ impl Gfx {
             air: Air::of(Sky::Day),
             pipes,
             targets,
+            mist,
             land,
             models,
             #[cfg(feature = "demo")]
@@ -296,6 +310,7 @@ impl Gfx {
         self.sky = sky;
         self.air = Air::of(sky);
         self.pipes.replace_land(&self.queue, &self.land);
+        self.mist.settle(&self.queue, &self.land);
         self.pipes.shine(&self.queue, &self.land, sky, self.air.sun.truncate());
     }
 
@@ -317,10 +332,15 @@ impl Gfx {
         self.screen = screen;
         self.canvas = Canvas::new(&self.device, screen);
         let scale = self.quality.scale(screen.touch);
-        self.targets = Targets::new(&self.device, &self.pipes, &self.canvas, scale);
+        self.targets = Targets::new(&self.device, &self.pipes, &self.canvas, &self.mist, scale);
     }
 
-    fn scene(&self, shot: &Shot<'_>) -> Scene {
+    /// Corners get less light from the sky than open places. Too much for phones and old cards.
+    fn corners(&self) -> bool {
+        self.quality.0 >= if self.screen.touch { 3 } else { 2 }
+    }
+
+    fn scene(&mut self, shot: &Shot<'_>, drift: Drift) -> Scene {
         let view = shot.view;
         let on_screen = |bend: &Bend| {
             let (at, ahead) = view.project(bend.at);
@@ -376,8 +396,9 @@ impl Gfx {
                 flag(self.land.map != Map::Island),
                 flag(layout.carriers),
                 flag(self.sky == Sky::Winter),
-                0.,
+                flag(self.corners()),
             ),
+            sight: Vec4::new(self.targets.blink(shot.seconds), quality.pick([4., 7., 12., 20.]), 0., 0.),
             view: matrix,
             back: matrix.inverse(),
             shade,
@@ -394,16 +415,19 @@ impl Gfx {
             air,
             wide: self.wide_shade(&view),
             scorch,
+            drift: drift.drift,
+            shift: drift.shift,
+            stirs: drift.stirs,
         }
     }
 
     /// The sun looks at what is on the ground ahead of the eye. Moves in whole points of the shadow
     /// map, or its edges would crawl.
     fn wide_shade(&self, view: &View) -> Mat4 {
-        const REACH: f32 = 900.;
+        const REACH: f32 = WIDE_REACH;
         const DEEP: f32 = 2600.;
         let sunward = self.air.sun.truncate();
-        let ahead = view.eye + view.forward.with_y(0.).normalize_or(Vec3::X) * REACH * 0.6;
+        let ahead = shot_middle(view);
         let ground = ahead.with_y(self.land.surface(ahead));
         let turn = Mat4::look_to_rh(Vec3::ZERO, -sunward, Vec3::Y);
         let middle = turn.transform_point3(ground);
@@ -418,16 +442,21 @@ impl Gfx {
     pub fn draw(&mut self, shot: &mut Shot<'_>) {
         let eye = shot.view.eye;
         shot.lamps.sort_by(|a, b| b.weight(eye).total_cmp(&a.weight(eye)));
-        let scene = self.scene(shot);
+        let (moves, drift) = self.mist.step(eye, shot.wind, shot.seconds, self.air.mist.y, shot.stirs);
+        let scene = self.scene(shot, drift);
         self.pieces.reach = self.quality.pick([520., 750., 1000., 1300.]);
         let pieces = self.pieces.choose(&shot.view);
-        let (mut woods, mut near) = if eye.y - self.land.surface(eye) < scene.quality.z {
-            self.pieces.woods(&shot.view, scene.quality.z)
+        let close = self.quality.pick([0., 150., 240., 340.]) * if scene.quality.w > 0.5 { 0.6 } else { 1. };
+        let (mut woods, starts) = if eye.y - self.land.surface(eye) < scene.quality.z {
+            self.pieces.woods(&shot.view, close, scene.quality.z)
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), [0; 2])
         };
         woods.truncate(MOST_WOODS);
-        near = near.min(woods.len());
+        // Trees throw shadows as far as the map of them reaches.
+        let shady = self.quality.0 >= if self.screen.touch { 2 } else { 1 } && !woods.is_empty();
+        let shades = if shady { self.pieces.shades(&shot.view, shot_middle(&shot.view)) } else { Vec::new() };
+        let [near, far] = starts.map(|start| start.min(woods.len()) as u32);
 
         let mut casters = shot.things.clone();
         casters.retain(|(_, t)| {
@@ -453,6 +482,7 @@ impl Gfx {
         };
         fill(&pipes.scene, bytemuck::bytes_of(&scene));
         fill(&pipes.woods, bytemuck::cast_slice(&woods));
+        fill(&pipes.shades, bytemuck::cast_slice(&shades));
         fill(&pipes.pieces, bytemuck::cast_slice(&pieces));
         fill(&pipes.things, bytemuck::cast_slice(&things));
         fill(&pipes.casters, bytemuck::cast_slice(&casters));
@@ -473,6 +503,17 @@ impl Gfx {
             }
         };
         let targets = &mut self.targets;
+        if moves && self.air.mist.x > 0. {
+            {
+                let mut pass =
+                    targets::pass(&mut encoder, &[(&self.mist.next_view, None, Some(wgpu::Color::BLACK))], None);
+                pass.set_pipeline(&pipes.stir);
+                pass.set_bind_group(0, &pipes.scene_group, &[]);
+                pass.set_bind_group(1, &targets.depth_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.mist.keep(&mut encoder);
+        }
         {
             let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.shadow_view, Some(1.))));
             pass.set_pipeline(&pipes.shade);
@@ -484,6 +525,12 @@ impl Gfx {
             pass.set_pipeline(&pipes.shade_wide);
             pass.set_bind_group(0, &pipes.shade_group, &[]);
             models(&mut pass, &pipes.casters, &shaded);
+            if !shades.is_empty() {
+                pass.set_pipeline(&pipes.trees_wide);
+                pass.set_bind_group(0, &pipes.cast_group, &[]);
+                pass.set_vertex_buffer(0, pipes.shades.slice(..));
+                pass.draw(0..12 * 16 * 16, 0..shades.len() as u32);
+            }
         }
         {
             let color = (&targets.color, None, Some(wgpu::Color::BLACK));
@@ -500,8 +547,10 @@ impl Gfx {
                 const TREES: u32 = 16 * 16;
                 pass.set_pipeline(&pipes.trees);
                 pass.set_vertex_buffer(0, pipes.woods.slice(..));
-                pass.draw(0..45 * TREES, 0..near as u32);
-                pass.draw(0..15 * TREES, near as u32..woods.len() as u32);
+                // Corners of one tree, as in `trees.wgsl`.
+                pass.draw(0..(6 * 8 * 3 + 9) * TREES, 0..near);
+                pass.draw(0..(3 * 5 * 3 + 9) * TREES, near..far);
+                pass.draw(0..5 * 3 * TREES, far..woods.len() as u32);
             }
             pass.set_pipeline(&pipes.sea);
             pass.draw(0..12, 0..1);
@@ -510,7 +559,8 @@ impl Gfx {
         }
         {
             let color = (&targets.small, None, Some(wgpu::Color { r: 0., g: 0., b: 0., a: 1. }));
-            let mut pass = targets::pass(&mut encoder, &[color], None);
+            let open = (&targets.open, None, Some(wgpu::Color::WHITE));
+            let mut pass = targets::pass(&mut encoder, &[color, open], None);
             pass.set_pipeline(&pipes.clouds);
             pass.set_bind_group(0, &pipes.scene_group, &[]);
             pass.set_bind_group(1, &targets.depth_group, &[]);
@@ -566,6 +616,14 @@ impl Gfx {
         self.queue.submit([encoder.finish()]);
         self.canvas.present();
     }
+}
+
+/// Metres from the middle of the wide shadow map to its edges.
+const WIDE_REACH: f32 = 900.;
+
+/// The middle of the wide shadow map.
+fn shot_middle(view: &View) -> Vec3 {
+    view.eye + view.forward.with_y(0.).normalize_or(Vec3::X) * WIDE_REACH * 0.6
 }
 
 /// Model, and from which copy to which.

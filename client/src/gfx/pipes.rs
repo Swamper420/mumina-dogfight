@@ -11,6 +11,8 @@ use super::assets::{self, Corner, Model, Picture};
 use super::{Beam, Dot, Fog, MOST_BEAMS, MOST_DOTS, MOST_FOGS, MOST_INK, MOST_THINGS, Scene, Thing, text, ui};
 
 pub const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// How open to the sky a pixel is.
+pub const OPEN: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 pub const DUST: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
@@ -29,6 +31,7 @@ pub struct Pipes {
     pub grid_order: wgpu::Buffer,
     pub pieces: wgpu::Buffer,
     pub woods: wgpu::Buffer,
+    pub shades: wgpu::Buffer,
     pub things: wgpu::Buffer,
     /// Things that throw a wide shadow.
     pub casters: wgpu::Buffer,
@@ -43,8 +46,10 @@ pub struct Pipes {
     daylight: wgpu::Texture,
     pub scene_group: wgpu::BindGroup,
     pub shade_group: wgpu::BindGroup,
+    /// Like the one of the scene, for drawing into the wide shadow map.
+    pub cast_group: wgpu::BindGroup,
     pub page_group: wgpu::BindGroup,
-    pub depth_layout: wgpu::BindGroupLayout,
+    /// Depths and two pictures: of clouds, or of mist.
     pub cloud_layout: wgpu::BindGroupLayout,
     pub post_layout: wgpu::BindGroupLayout,
     pub shade: wgpu::RenderPipeline,
@@ -52,8 +57,11 @@ pub struct Pipes {
     pub model: wgpu::RenderPipeline,
     pub land: wgpu::RenderPipeline,
     pub trees: wgpu::RenderPipeline,
+    pub trees_wide: wgpu::RenderPipeline,
     pub sea: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
+    /// Moves the air that carries the mist.
+    pub stir: wgpu::RenderPipeline,
     pub clouds: wgpu::RenderPipeline,
     pub melt: wgpu::RenderPipeline,
     pub lay: wgpu::RenderPipeline,
@@ -64,6 +72,7 @@ pub struct Pipes {
     pub down: wgpu::RenderPipeline,
     pub up: wgpu::RenderPipeline,
     pub streak: wgpu::RenderPipeline,
+    pub adapt: wgpu::RenderPipeline,
     pub dirt: wgpu::RenderPipeline,
     pub develop: wgpu::RenderPipeline,
     pub write: wgpu::RenderPipeline,
@@ -192,6 +201,8 @@ struct Pipe<'a> {
     target: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
     samples: u32,
+    /// Of a second picture that is drawn at the same time.
+    also: Option<wgpu::TextureFormat>,
     /// Compare, and whether to write.
     depth: Option<(wgpu::CompareFunction, bool)>,
 }
@@ -203,8 +214,9 @@ fn pipeline(device: &wgpu::Device, pipe: &Pipe<'_>) -> wgpu::RenderPipeline {
         bind_group_layouts: &layouts,
         immediate_size: 0,
     });
-    let targets =
-        [Some(wgpu::ColorTargetState { format: pipe.target, blend: pipe.blend, write_mask: wgpu::ColorWrites::ALL })];
+    let to = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
+    let mut targets = vec![to(pipe.target, pipe.blend)];
+    targets.extend(pipe.also.map(|format| to(format, None)));
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&layout),
@@ -251,6 +263,7 @@ fn stride<T>(
 struct Grounds {
     layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
+    cast_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     wide_shadow_view: wgpu::TextureView,
     heights: wgpu::Texture,
@@ -354,28 +367,30 @@ fn grounds(device: &wgpu::Device, queue: &wgpu::Queue, scene: &wgpu::Buffer, lan
             texture_type(soft, View::D2Array, false),
         ],
     );
-    let view = wgpu::BindingResource::TextureView;
-    let group = group(
-        device,
-        &layout,
-        vec![
+    let flats = [&heights, &relief].map(|texture| view_of(texture, View::D2));
+    let arrays = [&colors, &bumps, &plates, &miku].map(|texture| view_of(texture, View::D2Array));
+    // A map can't be read while it is drawn, so that pass gets the other one in its place.
+    let [group, cast_group] = [&wide_shadow_view, &shadow_view].map(|wide| {
+        let view = wgpu::BindingResource::TextureView;
+        let all = vec![
             scene.as_entire_binding(),
             wgpu::BindingResource::Sampler(&tiles),
             wgpu::BindingResource::Sampler(&once),
-            view(&view_of(&heights, View::D2)),
-            view(&view_of(&relief, View::D2)),
+            view(&flats[0]),
+            view(&flats[1]),
             view(&light),
             view(&puffs),
-            view(&view_of(&colors, View::D2Array)),
-            view(&view_of(&bumps, View::D2Array)),
+            view(&arrays[0]),
+            view(&arrays[1]),
             view(&shadow_view),
             wgpu::BindingResource::Sampler(&compares),
-            view(&view_of(&plates, View::D2Array)),
-            view(&wide_shadow_view),
-            view(&view_of(&miku, View::D2Array)),
-        ],
-    );
-    Grounds { layout, group, shadow_view, wide_shadow_view, heights, relief, daylight }
+            view(&arrays[2]),
+            view(wide),
+            view(&arrays[3]),
+        ];
+        group(device, &layout, all)
+    });
+    Grounds { layout, group, cast_group, shadow_view, wide_shadow_view, heights, relief, daylight }
 }
 
 const UNIFORM: wgpu::BindingType = wgpu::BindingType::Buffer {
@@ -423,8 +438,9 @@ impl Pipes {
         let model_shader = with_common(include_str!("wgsl/model.wgsl"));
         let sky_shader = with_common(include_str!("wgsl/sky.wgsl"));
         let sea_shader = with_common(concat!(include_str!("wgsl/water.wgsl"), include_str!("wgsl/sea.wgsl")));
-        let cloud_shader = with_common(include_str!("wgsl/clouds.wgsl"));
-        let effect_shader = with_common(include_str!("wgsl/effects.wgsl"));
+        let cloud_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/clouds.wgsl")));
+        let stir_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/stir.wgsl")));
+        let effect_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/effects.wgsl")));
         let fog_shader = with_common(include_str!("wgsl/fog.wgsl"));
         let post_shader = with_common(include_str!("wgsl/post.wgsl"));
         let ui_shader = shader(include_str!("wgsl/ui.wgsl").into());
@@ -435,9 +451,8 @@ impl Pipes {
         let depths = texture_type(wgpu::TextureSampleType::Depth, flat, true);
         let picture = texture_type(soft, flat, false);
         let shade_layout = layout(device, &[UNIFORM]);
-        let depth_layout = layout(device, &[depths]);
-        let cloud_layout = layout(device, &[depths, picture]);
-        let post_layout = layout(device, &[picture; 4]);
+        let cloud_layout = layout(device, &[depths, picture, picture]);
+        let post_layout = layout(device, &[picture; 5]);
         let filtering = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let page_layout = layout(device, &[UNIFORM, picture, filtering]);
 
@@ -466,6 +481,7 @@ impl Pipes {
             target: HDR,
             blend: None,
             samples: SAMPLES,
+            also: None,
             depth: nearer,
         };
         let shade = |vertex| {
@@ -492,6 +508,18 @@ impl Pipes {
         let trees = pipeline(
             device,
             &Pipe { module: &tree_shader, vertex: "grow", fragment: Some("leaves"), buffers: &tree_buffers, ..solid },
+        );
+        let trees_wide = pipeline(
+            device,
+            &Pipe {
+                module: &tree_shader,
+                vertex: "shade",
+                fragment: None,
+                buffers: &tree_buffers,
+                samples: 1,
+                depth: Some((wgpu::CompareFunction::Less, true)),
+                ..solid
+            },
         );
         let sea = pipeline(
             device,
@@ -532,7 +560,17 @@ impl Pipes {
             &Pipe {
                 module: &cloud_shader,
                 fragment: Some("march"),
-                layouts: &[&grounds.layout, &depth_layout],
+                also: Some(OPEN),
+                layouts: &[&grounds.layout, &cloud_layout],
+                ..screen
+            },
+        );
+        let stir = pipeline(
+            device,
+            &Pipe {
+                module: &stir_shader,
+                fragment: Some("stir"),
+                layouts: &[&grounds.layout, &cloud_layout],
                 ..screen
             },
         );
@@ -572,7 +610,7 @@ impl Pipes {
                     module,
                     vertex,
                     fragment: Some(fragment),
-                    layouts: &[&grounds.layout, &depth_layout],
+                    layouts: &[&grounds.layout, &cloud_layout],
                     buffers,
                     strip: true,
                     blend: over,
@@ -637,6 +675,7 @@ impl Pipes {
             grid: filled(bytemuck::cast_slice(&points), Usage::VERTEX),
             grid_order: filled(bytemuck::cast_slice(&order), Usage::INDEX),
             woods: buffer(device, MOST_WOODS * 16, Usage::VERTEX),
+            shades: buffer(device, MOST_WOODS * 16, Usage::VERTEX),
             pieces: buffer(device, MOST_PIECES * 16, Usage::VERTEX),
             things: buffer(device, MOST_THINGS * size_of::<Thing>(), Usage::VERTEX),
             casters: buffer(device, MOST_THINGS * size_of::<Thing>(), Usage::VERTEX),
@@ -654,12 +693,13 @@ impl Pipes {
             relief: grounds.relief,
             daylight: grounds.daylight,
             scene_group: grounds.group,
-            depth_layout,
+            cast_group: grounds.cast_group,
             cloud_layout,
             bright: post("bright", None, HDR),
             down: post("down", None, HDR),
             up: post("up", add, HDR),
             streak: post("streak", None, HDR),
+            adapt: post("adapt", Some(wgpu::BlendState::ALPHA_BLENDING), HDR),
             dirt: post("dirt", None, DUST),
             develop: post("develop", None, Canvas::FORMAT),
             post_layout,
@@ -668,8 +708,10 @@ impl Pipes {
             model,
             land: land_pipe,
             trees,
+            trees_wide,
             sea,
             sky,
+            stir,
             clouds,
             melt,
             lay,
@@ -728,8 +770,9 @@ mod tests {
             ("model", include_str!("wgsl/model.wgsl")),
             ("sea", concat!(include_str!("wgsl/water.wgsl"), include_str!("wgsl/sea.wgsl"))),
             ("sky", include_str!("wgsl/sky.wgsl")),
-            ("clouds", include_str!("wgsl/clouds.wgsl")),
-            ("effects", include_str!("wgsl/effects.wgsl")),
+            ("clouds", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/clouds.wgsl"))),
+            ("stir", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/stir.wgsl"))),
+            ("effects", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/effects.wgsl"))),
             ("fog", include_str!("wgsl/fog.wgsl")),
             ("post", include_str!("wgsl/post.wgsl")),
         ];

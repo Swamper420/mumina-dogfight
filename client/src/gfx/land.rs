@@ -6,6 +6,9 @@ use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use super::View;
 
 const LEVELS: usize = 7;
+/// Trees along each side of a block, and its metres.
+const CELLS: f32 = 16.;
+const BLOCK: f32 = 13. * CELLS;
 
 /// Lowest and highest point of every piece, smallest pieces first.
 pub struct Pieces {
@@ -43,15 +46,13 @@ impl Pieces {
         Self { levels, reach: 1000., size: land.map.layout().size, piece }
     }
 
-    /// Blocks of trees in sight: corner in cells, nothing, and whether they are far away. The far
-    /// ones come last. Returns how many are near, too.
-    pub fn woods(&self, view: &View, reach: f32) -> (Vec<[f32; 4]>, usize) {
-        const CELLS: f32 = 16.;
-        const BLOCK: f32 = 13. * CELLS;
+    /// Blocks of trees in sight: corner in cells, nothing, and how far away they are, from 0 to 2.
+    /// Those up to `close` metres away come first. Also returns where the other two kinds start.
+    pub fn woods(&self, view: &View, close: f32, reach: f32) -> (Vec<[f32; 4]>, [usize; 2]) {
         let n = (self.size / self.piece) as usize;
         let around = (reach / BLOCK).ceil() as i32;
         let middle = (vec2(view.eye.x, view.eye.z) / BLOCK).floor();
-        let (mut near, mut far) = (Vec::new(), Vec::new());
+        let mut lists = [Vec::new(), Vec::new(), Vec::new()];
         for k in 0..(2 * around + 1).pow(2) {
             let (i, j) = (k % (2 * around + 1) - around, k / (2 * around + 1) - around);
             let block = middle + vec2(i as f32, j as f32);
@@ -66,13 +67,37 @@ impl Pieces {
             if high < 1. || !view.sees(at, BLOCK + (high - low) / 2.) {
                 continue;
             }
-            let distant = away > reach * 0.33;
-            let list = if distant { &mut far } else { &mut near };
-            list.push([block.x * CELLS, block.y * CELLS, 0., f32::from(u8::from(distant))]);
+            // From high above nobody sees the branches.
+            let over = away.max(0.).hypot(view.eye.y - high);
+            let level = if view.eye.y > high && over > close || away > close { 1 } else { 0 };
+            let level = if away > reach * 0.33 { 2 } else { level };
+            lists[level].push([block.x * CELLS, block.y * CELLS, 0., level as f32]);
         }
-        let count = near.len();
-        near.extend(far);
-        (near, count)
+        let starts = [lists[0].len(), lists[0].len() + lists[1].len()];
+        (lists.concat(), starts)
+    }
+
+    /// Blocks whose trees may throw a shadow into the picture, around the middle of the wide shadow
+    /// map.
+    pub fn shades(&self, view: &View, middle: Vec3) -> Vec<[f32; 4]> {
+        const AROUND: i32 = (super::WIDE_REACH / BLOCK) as i32 + 1;
+        let n = (self.size / self.piece) as usize;
+        let from = (vec2(middle.x, middle.z) / BLOCK).floor();
+        let mut out = Vec::new();
+        for (j, i) in (-AROUND..=AROUND).flat_map(|j| (-AROUND..=AROUND).map(move |i| (j, i))) {
+            let block = from + vec2(i as f32, j as f32);
+            let center = (block + 0.5) * BLOCK;
+            let cell = (center + self.size / 2.) / self.piece;
+            if cell.min_element() < 0. || cell.max_element() >= n as f32 {
+                continue;
+            }
+            let (low, high) = self.levels[0][cell.y as usize * n + cell.x as usize];
+            let at = vec3(center.x, f32::midpoint(low, high), center.y);
+            if high >= 1. && view.sees(at, BLOCK + (high - low) / 2.) {
+                out.push([block.x * CELLS, block.y * CELLS, 0., 0.]);
+            }
+        }
+        out
     }
 
     /// Corner, size and reach of each piece in sight, the nearest first.

@@ -4,7 +4,8 @@ use glam::{Vec2, vec2};
 use mumina_arcade_sdk::gpu::Canvas;
 use mumina_arcade_sdk::wgpu;
 
-use super::pipes::{DUST, HDR, Pipes, SAMPLES, texture_group};
+use super::mist::Stirred;
+use super::pipes::{DUST, HDR, OPEN, Pipes, SAMPLES, texture_group};
 
 const HALVES: usize = 6;
 /// The half that streaks are made from.
@@ -16,12 +17,19 @@ pub struct Targets {
     pub depth: wgpu::TextureView,
     pub scene: wgpu::TextureView,
     pub small: wgpu::TextureView,
+    /// How much of the sky each pixel sees.
+    pub open: wgpu::TextureView,
     pub melted: wgpu::TextureView,
     streaks: wgpu::TextureView,
+    /// One pixel: how far the pupils are open.
+    pupil: wgpu::TextureView,
+    /// When the last picture was.
+    looked: Option<f32>,
     dust: wgpu::TextureView,
     /// The dust on the lens is there already.
     dusty: bool,
     halves: Vec<wgpu::TextureView>,
+    /// Depths, moving air and pools of mist.
     pub depth_group: wgpu::BindGroup,
     pub march_group: wgpu::BindGroup,
     pub cloud_group: wgpu::BindGroup,
@@ -86,37 +94,49 @@ pub fn pass<'a>(
 }
 
 impl Targets {
-    pub fn new(device: &wgpu::Device, pipes: &Pipes, canvas: &Canvas, scale: f32) -> Self {
+    pub fn new(device: &wgpu::Device, pipes: &Pipes, canvas: &Canvas, air: &Stirred, scale: f32) -> Self {
         let (width, height) = canvas.size();
         let size = (vec2(width as f32, height as f32) * scale).round();
         let color = target(device, size, HDR, SAMPLES);
         let depth = target(device, size, wgpu::TextureFormat::Depth32Float, SAMPLES);
         let scene = target(device, size, HDR, 1);
         let small = target(device, (size / 2.).ceil(), HDR, 1);
+        let open = target(device, (size / 2.).ceil(), OPEN, 1);
+        let pupil = target(device, Vec2::ONE, HDR, 1);
         let melted = target(device, (size / 2.).ceil(), HDR, 1);
         let dust = target(device, (size / 2.).ceil(), DUST, 1);
         let half = |k| target(device, (size / (2 << k) as f32).ceil(), HDR, 1);
         let halves: Vec<_> = (0..HALVES).map(half).collect();
         let streaks = half(WIDE);
-        let source = |view| texture_group(device, &pipes.post_layout, &[view; 4]);
+        let source = |view| texture_group(device, &pipes.post_layout, &[view; 5]);
         let sources = [&scene].into_iter().chain(&halves).map(source).collect();
+        let [flow, pools] = [&air.flow, &air.pools].map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
         Self {
-            depth_group: texture_group(device, &pipes.depth_layout, &[&depth]),
-            cloud_group: texture_group(device, &pipes.cloud_layout, &[&depth, &melted]),
-            march_group: texture_group(device, &pipes.cloud_layout, &[&depth, &small]),
-            develop_group: texture_group(device, &pipes.post_layout, &[&scene, &halves[0], &streaks, &dust]),
+            depth_group: texture_group(device, &pipes.cloud_layout, &[&depth, &flow, &pools]),
+            cloud_group: texture_group(device, &pipes.cloud_layout, &[&depth, &melted, &melted]),
+            march_group: texture_group(device, &pipes.cloud_layout, &[&depth, &small, &open]),
+            develop_group: texture_group(device, &pipes.post_layout, &[&scene, &halves[0], &streaks, &dust, &pupil]),
             size,
             color,
             depth,
             scene,
             small,
+            open,
             melted,
             streaks,
+            pupil,
+            looked: None,
             dust,
             dusty: false,
             halves,
             sources,
         }
+    }
+
+    /// How much of the way the eye goes towards the new light in this picture. All of it at first.
+    pub fn blink(&mut self, seconds: f32) -> f32 {
+        let before = self.looked.replace(seconds);
+        before.map_or(1., |before| 1. - (-(seconds - before).clamp(0., 0.25) * 1.6).exp())
     }
 
     /// What is bright shines onto its surroundings.
@@ -138,6 +158,7 @@ impl Targets {
             step(&pipes.up, k + 1, k - 1, None);
         }
         draw(&pipes.streak, WIDE + 1, &self.streaks, black);
+        draw(&pipes.adapt, 0, &self.pupil, None);
         if !self.dusty {
             draw(&pipes.dirt, 0, &self.dust, black);
             self.dusty = true;
