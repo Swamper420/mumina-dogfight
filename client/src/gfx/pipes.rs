@@ -415,11 +415,11 @@ impl Pipes {
             })
         };
         let with_common = |wgsl: &str| shader([include_str!("wgsl/common.wgsl"), wgsl].concat());
-        let land_shader = with_common(include_str!("wgsl/land.wgsl"));
+        let land_shader = with_common(concat!(include_str!("wgsl/water.wgsl"), include_str!("wgsl/land.wgsl")));
         let tree_shader = with_common(include_str!("wgsl/trees.wgsl"));
         let model_shader = with_common(include_str!("wgsl/model.wgsl"));
         let sky_shader = with_common(include_str!("wgsl/sky.wgsl"));
-        let sea_shader = with_common(include_str!("wgsl/sea.wgsl"));
+        let sea_shader = with_common(concat!(include_str!("wgsl/water.wgsl"), include_str!("wgsl/sea.wgsl")));
         let cloud_shader = with_common(include_str!("wgsl/clouds.wgsl"));
         let effect_shader = with_common(include_str!("wgsl/effects.wgsl"));
         let fog_shader = with_common(include_str!("wgsl/fog.wgsl"));
@@ -720,10 +720,10 @@ mod tests {
     fn every_shader_is_sound() {
         let common = include_str!("wgsl/common.wgsl");
         let scene = [
-            ("land", include_str!("wgsl/land.wgsl")),
+            ("land", concat!(include_str!("wgsl/water.wgsl"), include_str!("wgsl/land.wgsl"))),
             ("trees", include_str!("wgsl/trees.wgsl")),
             ("model", include_str!("wgsl/model.wgsl")),
-            ("sea", include_str!("wgsl/sea.wgsl")),
+            ("sea", concat!(include_str!("wgsl/water.wgsl"), include_str!("wgsl/sea.wgsl"))),
             ("sky", include_str!("wgsl/sky.wgsl")),
             ("clouds", include_str!("wgsl/clouds.wgsl")),
             ("effects", include_str!("wgsl/effects.wgsl")),

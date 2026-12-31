@@ -11,8 +11,8 @@ struct Ground {
     let far = length(vec3f(at.x, h, at.y) - s.eye.xyz);
     let slide = clamp((far / piece.w - 0.72) / 0.25, 0., 1.);
     at -= fract(grid * 0.5) * 2. * slide * piece.z / 32.;
-    // Keep the banks above water even when the mesh is coarse. Cut the river
-    // out with the full land-cover mask below, so its bends survive at distance.
+    // Keep the banks above water even when the mesh is coarse. Draw the river
+    // by the full land-cover mask below, so its bends survive at distance.
     let height = max(land_height(at), select(-200., 0.15, valley()));
     let near = vec3f(at.x - s.eye.x, height - s.eye.y, at.y - s.eye.z);
     return Ground(s.view * vec4f(near, 1.), near);
@@ -36,13 +36,13 @@ fn bump(uv: vec2f, dx: vec2f, dy: vec2f, which: i32) -> vec2f {
 }
 
 // The airfield: concrete, asphalt and paint, by metres across and along the runway.
-fn airfield(p: vec2f, color: vec3f) -> vec3f {
+fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
     let turn = s.field.z;
     let q = p - s.field.xy;
     let across = q.x * cos(turn) - q.y * sin(turn);
     let along = q.x * sin(turn) + q.y * cos(turn);
     if abs(across) > 330. || abs(along) > 1500. { return color; }
-    let soft = max(length(fwidth(p)) * 0.6, 0.05);
+    let soft = max(length(pixel) * 0.6, 0.05);
     let box = vec2f(abs(across), abs(along));
     var c = color;
     let inside = 1. - smoothstep(-soft, soft, max(box.x - 30., box.y - 1300.));
@@ -71,11 +71,12 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
 
     let map = on_land(p.xz);
     let baked = textureSampleGrad(relief, once, map, dpx.xz / s.field.w, dpy.xz / s.field.w);
-    var river = false;
     if valley() && p.y < 11. && baked.b < 0.45 {
         // Blend in the next coarser mask to round off steps along narrow bends.
         let bank = mix(baked.b, textureSampleLevel(relief, once, map, 1.).b, 0.56);
-        river = bank < 0.25;
+        // Not a discard that lets the sea show through: with that, AMD's Vulkan
+        // driver for Windows loses the graphics card.
+        if bank < 0.25 { return vec4f(water(d), 1.); }
     }
     let slope = baked.xy * 2. - 1.;
     var n = normalize(vec3f(slope.x, sqrt(max(1. - dot(slope, slope), 0.02)), slope.y));
@@ -146,7 +147,7 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
         c = mix(c, vec3f(0.012, 0.042, 0.048), lake);
         tilt *= 1. - max(road, lake);
     }
-    c = airfield(p.xz, c);
+    c = airfield(p.xz, abs(dpx.xz) + abs(dpy.xz), c);
     if !carriers() {
         // Short paved strips and aprons at the two inland service bases.
         for (var i = 0; i < 2; i++) {
@@ -201,9 +202,5 @@ fn airfield(p: vec2f, color: vec3f) -> vec3f {
         let spark = step(0.985, cell.x) * smoothstep(0.93, 1., sin(cell.y * 90. + dot(d, vec3f(140., 90., 170.))));
         c += s.sunlight.rgb * lit.r * spark * snowy * smoothstep(700., 150., far) * 1.6;
     }
-    let color = haze(c + vec3f(5.5, 1.15, 0.16) * embers, d, far);
-    // Only here at the very end: with a discard further up, AMD's Vulkan driver
-    // for Windows loses the graphics card as soon as a valley comes into view.
-    if river { discard; }
-    return vec4f(color, 1.);
+    return vec4f(haze(c + vec3f(5.5, 1.15, 0.16) * embers, d, far), 1.);
 }
