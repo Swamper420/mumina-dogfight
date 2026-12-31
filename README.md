@@ -1,19 +1,40 @@
 # Dogfight
 
-![An F-15 pulls 11 g behind an enemy, on fire](docs/fight.jpg)
+![An F-15 banks over the island in a storm while lightning strikes behind the cliffs](docs/storm.webp)
 
-Fighter jets over an island, for up to 16 players and bots: eight planes, guns, guided missiles, flares, clouds to hide in, and two carriers and an airfield to repair at.
+Fighter jets over an island, for up to 16 players and bots. It is a game for the arcade of a [Mumina](https://github.com/Swamper420/mumina) server, so you keep talking to your friends while you shoot at them.
 
-This is a game for the arcade of a [Mumina](https://github.com/Swamper420/mumina) server (10.6 or newer). It runs in the desktop and Android apps, in a sandbox: it can't reach files, the network or anything else on a player's device. It needs a graphics card.
+**[Download dogfight.mgame](https://github.com/Swamper420/mumina-dogfight/releases/latest/download/dogfight.mgame)** or [watch the trailer](https://swamper420.github.io/Mumina/#dogfight) first.
+
+- Eight planes with guns, guided missiles and flares
+- Teams or everybody alone, with bots that fill the empty seats
+- Day, sunset, night and storm, with clouds to hide in
+- A camera that rides along with your missile
+- The last kill of every round again, in slow motion
+- Two carriers and an airfield to repair at
+- Keyboard on the desktop, thumbs on the phone
+
+| | |
+|---|---|
+| ![The same turn by day](docs/day.webp) | ![The same turn at sunset](docs/sunset.webp) |
+| ![The same turn at night](docs/night.webp) | ![A fireball in slow motion under the words Final kill](docs/kill.webp) |
 
 ## Add it to a server
 
-1. Get `dogfight.mgame`, or build it as below.
-2. In Mumina, open Settings, Server, Arcade and add the file. Or put it into the `arcade` folder in the server's data directory, or run `mumina-server arcade add dogfight.mgame`.
+You need a Mumina server and apps of version 10.6 or newer. Players need a graphics card, and nobody has to install anything: the app gets the game from the server.
 
-The game shows up behind the Arcade button. Replace the file to update it.
+1. Download [dogfight.mgame](https://github.com/Swamper420/mumina-dogfight/releases/latest/download/dogfight.mgame).
+2. In Mumina, open **Settings → Server → Arcade → Add or Update a Game** and pick the file. You have to be a SuperUser for that. On the server itself, `mumina-server arcade add dogfight.mgame` does the same.
+
+The game shows up behind the Arcade button. To update it, add the newer file the same way.
+
+**"Failed to make memory executable"?** The service of servers installed before 10.6 doesn't allow games yet. [Allow it once](https://github.com/Swamper420/mumina/blob/main/docs/DEPLOYMENT.md#4-running-with-systemd), then start the game again.
+
+The game runs in a sandbox. It can't reach files, the network or the voice chat, neither on the server nor on a player's device.
 
 ## How to play
+
+![Behind an enemy at 11 g, with the lock on and the orange ring ahead of it](docs/fight.jpg)
 
 It flies like the jets in Battlefield: the keys are the stick, and the plane stays the way it is when you let go. To turn, roll to the side and pull. Keep an enemy in front of you until the box says LOCK, then launch. For the gun, shoot at the orange ring, not at the plane. No mouse is needed, not even in the menu.
 
@@ -29,14 +50,16 @@ It flies like the jets in Battlefield: the keys are the stick, and the plane sta
 | Enter, F, R | missile |
 | X, C, G | flares, against a missile behind you |
 | V | cockpit |
-| Z, B | hold to fly along with your missile and see it hit |
+| Z, B | hold to fly along with your [missile](docs/missile.webp) and see it hit |
 | T | next target |
 | Tab | scores |
 | M | music |
 | -, + | volume, also a slider in the menu |
 | Esc | another plane, settings |
 
-With "Flying: Easy" in the menu, left and right turn at the same height and the plane banks and levels out by itself. On a phone the left thumb flies, and the right one has the buttons. CHASE at the top follows your missile.
+With "Flying: Easy" in the menu, left and right turn at the same height and the plane banks and levels out by itself.
+
+On a phone the left thumb flies, and the right one has the buttons. CHASE at the top follows your missile.
 
 - A missile loses you if you turn hard at the last moment, or use flares.
 - Fly over your carrier or the airfield to be repaired and get new missiles and flares faster.
@@ -72,3 +95,7 @@ With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itse
 - `client/`: the half that runs in the players' apps. It draws straight on the graphics card with [wgpu](https://wgpu.rs); the shaders are in `client/src/gfx/wgsl/`.
 - `tools/`: makes the island, its light and the clouds (`cargo run --release -p dogfight-tools`), and turned the models and fonts into files for the game. `surfaces.py` cuts out the rudders, flaps and ailerons that move.
 - `assets/`: what `tools/` made, sounds and ground textures. See [CREDITS.md](CREDITS.md).
+
+## Licence
+
+The code is under MIT or Apache 2.0, whichever you prefer. Models, sounds, textures and fonts come from others, see [CREDITS.md](CREDITS.md).
