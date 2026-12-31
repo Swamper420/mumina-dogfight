@@ -1,8 +1,9 @@
-"""The supplied Miku model -> assets/miku: a full mesh for missiles, a light one for bullets.
+"""The supplied Miku model -> assets/miku: a full and a light mesh for missiles, a light one for bullets.
 
     python3 -B tools/miku.py miku_pde_with_bones.glb assets/miku
 
-Needs NumPy and Pillow. Shape, pose and textures stay those of the file.
+Needs NumPy and Pillow. Shape and textures stay those of the file, and so does the pose for bullets.
+Missiles have the arms at the sides, or they would not fit next to each other under a wing.
 """
 import io, json, struct, sys
 from pathlib import Path
@@ -20,6 +21,8 @@ WRAPS = 4.0
 MATERIAL = 17
 # White in the last picture, for the one part without any.
 PLAIN = (3, (0.08, 0.56))
+# The nodes of both upper arms, and by how many degrees to lower them.
+ARMS, LOWER = (40, 64), 54
 
 
 class File:
@@ -41,8 +44,8 @@ class File:
         return np.ndarray((a["count"], wide), kind, data, a.get("byteOffset", 0),
                           (stride or kind.itemsize * wide, kind.itemsize)).copy()
 
-    def places(self):
-        """Where each node is in the scene."""
+    def places(self, lower=0):
+        """Where each node is in the scene, with the arms lowered by so many degrees."""
         nodes, out = self.json["nodes"], {}
 
         def own(node):
@@ -60,6 +63,14 @@ class File:
 
         def walk(i, above):
             out[i] = above @ own(nodes[i])
+            if i in ARMS:
+                # Around the shoulder, in the plane that she faces out of.
+                at = out[i][:3, 3].copy()
+                angle = -np.sign(at[0]) * np.radians(lower)
+                turn = np.eye(4)
+                turn[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+                turn[:3, 3] = at - turn[:3, :3] @ at
+                out[i] = turn @ out[i]
             for child in nodes[i].get("children", []):
                 walk(child, out[i])
 
@@ -68,9 +79,9 @@ class File:
         return out
 
 
-def triangles(file):
+def triangles(file, lower=0):
     """Places, normals, places on the picture (three corners each), and the picture."""
-    skin, places = file.json["skins"][0], file.places()
+    skin, places = file.json["skins"][0], file.places(lower)
     back = file.numbers(skin["inverseBindMatrices"]).reshape(-1, 4, 4).transpose(0, 2, 1)
     joints = np.array([places[i] for i in skin["joints"]]) @ back
     v, n, uv, layer = [], [], [], []
@@ -130,10 +141,11 @@ def packed(v, n, uv, layer):
 if __name__ == "__main__":
     file, out = File(Path(sys.argv[1])), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    whole = triangles(file)
-    light = lighter(*whole, 0.07)
-    print(f"{len(whole[0])} triangles, {len(light[0])} in the light one, size {np.ptp(whole[0], (0, 1)).round(2)}")
-    (out / "models.bin").write_bytes(struct.pack("<I", 2) + packed(*whole) + packed(*light))
+    whole = triangles(file, LOWER)
+    far = lighter(*whole, 0.07)
+    light = lighter(*triangles(file), 0.07)
+    print(f"{len(whole[0])} triangles, {len(far[0])} from afar, {len(light[0])} for bullets, size {np.ptp(whole[0], (0, 1)).round(2)}")
+    (out / "models.bin").write_bytes(struct.pack("<I", 3) + b"".join(packed(*mesh) for mesh in (whole, far, light)))
     for i, image in enumerate(file.json["images"]):
         picture = Image.open(io.BytesIO(file.view(image["bufferView"])[0])).convert("RGB")
         picture.resize((256, 256), Image.Resampling.LANCZOS).save(out / f"{i}.jpg", quality=90, subsampling=0)

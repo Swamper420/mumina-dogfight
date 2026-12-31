@@ -110,7 +110,7 @@ The scoreboard appears for eight seconds between rounds and fourteen seconds aft
 
 The host finds these under **Battle** in the menu. They can change at any time without restarting the round, and none of them changes speed, damage or aim.
 
-- **Miku mode.** Missiles and bullets become Mikus, and each flare carries one down. Hold **Z** after a launch to ride along with her. Off by default.
+- **Miku mode.** Missiles become Mikus that hang under the wings and fly head first. Bullets are small ones, and each flare carries one down. Hold **Z** after a launch to ride along with her. Off by default.
 - **Flares.** Disco or Classic colours. Disco is the default.
 - **No HUD.** Nothing on the screen but the fight. Touch controls and the scoreboard still work.
 
@@ -176,7 +176,7 @@ Run `python3 -B tools/models.py --refresh assets/models.bin` with NumPy installe
 
 ## Rebuild Miku
 
-Download the GLB named in [CREDITS.md](CREDITS.md), install NumPy and Pillow, and run `python3 -B tools/miku.py miku_pde_with_bones.glb assets/miku`. This writes the full mesh for missiles, a lighter one for bullets and flares, and the four pictures.
+Download the GLB named in [CREDITS.md](CREDITS.md), install NumPy and Pillow, and run `python3 -B tools/miku.py miku_pde_with_bones.glb assets/miku`. This writes the full mesh for missiles, lighter ones for the distance and for bullets and flares, and the four pictures.
 
 ## Rebuild the real-world maps
 

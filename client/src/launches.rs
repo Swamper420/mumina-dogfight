@@ -1,7 +1,7 @@
 //! Missiles on their racks, and how they leave them: pushed off, a short fall, then the motor.
 
 use std::collections::HashMap;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, PI};
 
 use dogfight_rules::message::{MissileNow, RADAR_SITE, Slot};
 use dogfight_rules::missile::{BURN, DROP, Missile};
@@ -10,7 +10,7 @@ use dogfight_rules::smooth;
 use glam::{Quat, Vec3, vec3};
 
 use crate::game::Game;
-use crate::gfx::assets::{MISSILE, PYLON};
+use crate::gfx::assets::{FAR_MIKU, MIKU, MISSILE, PYLON};
 use crate::gfx::{self, Thing};
 use crate::sound::Cue;
 
@@ -18,6 +18,9 @@ use crate::sound::Cue;
 pub const SIZE: f32 = 2.2;
 /// From the middle of a missile to its nozzle.
 pub const TAIL: f32 = 1.76;
+/// The same for Miku, who is as long as a missile.
+const MIKU_SIZE: f32 = 1.9;
+pub const MIKU_TAIL: f32 = 1.95;
 /// Racks further away than this are too small to see.
 const REACH: f32 = 1800.;
 /// Seconds after which our own guess has become what the server says.
@@ -173,6 +176,20 @@ impl Launches {
     }
 }
 
+/// A missile, or Miku with her head first and her face down.
+pub fn missile(at: Vec3, turn: Quat, size: f32, miku: bool, eye: Vec3) -> (usize, Thing) {
+    if !miku {
+        return (MISSILE, Thing::new(at, turn, Vec3::splat(SIZE * size), Vec3::ONE));
+    }
+    let model = if at.distance_squared(eye) < 70. * 70. { MIKU } else { FAR_MIKU };
+    (model, Thing::new(at, turn * head_first(), Vec3::splat(MIKU_SIZE * size), Vec3::ONE))
+}
+
+/// The model stands upright and looks back.
+fn head_first() -> Quat {
+    Quat::from_rotation_z(PI) * Quat::from_rotation_x(-FRAC_PI_2)
+}
+
 impl Game {
     /// Everything between the rack and the hit. Comes before the camera, which may ride along.
     pub fn fly_missiles(&mut self, seconds: f32) {
@@ -220,14 +237,14 @@ impl Game {
         if at.distance_squared(self.camera.view.eye) > REACH * REACH {
             return;
         }
-        let plane = plane(number);
+        let (plane, miku, eye) = (plane(number), self.settings.miku, self.camera.view.eye);
         for k in 0..plane.missiles {
             let (rack, pylon) = plane.rack(k);
             let place = at + turn * rack;
             things.push((PYLON, Thing::new(place, turn, vec3(1., pylon, 1.), vec3(0.17, 0.19, 0.21))));
             let there = smooth(0., 1., hung - f32::from(k));
             if there > 0.02 {
-                things.push((MISSILE, Thing::new(place, turn, Vec3::splat(SIZE * there), Vec3::ONE)));
+                things.push(missile(place, turn, there, miku, eye));
             }
         }
     }
@@ -301,6 +318,12 @@ mod tests {
             assert!((launches.flown[0].age - age).abs() < 1e-6);
             assert_eq!(launches.flown[0].power() > 0.5, far > 30.);
         }
+    }
+
+    #[test]
+    fn miku_flies_head_first_and_face_down() {
+        assert!((head_first() * Vec3::Y - Vec3::NEG_Z).length() < 1e-5);
+        assert!((head_first() * Vec3::Z - Vec3::NEG_Y).length() < 1e-5);
     }
 
     #[test]
