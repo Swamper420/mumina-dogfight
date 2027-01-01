@@ -3,11 +3,13 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use dogfight_rules::flight::{Flight, Stick, steer};
+use dogfight_rules::damage::{Damage, bits};
+use dogfight_rules::flight::{Env, Flight, Stick, steer};
 use dogfight_rules::land::Map;
 use dogfight_rules::maneuver::Status;
 use dogfight_rules::message::{
-    Ace, Mode, Pilot, Pose, RADAR_SITE, Settings, Slot, Stage, Strike, ToClient, ToServer, Weapon, doing, pack, unpack,
+    Ace, Mode, Pilot, Pose, RADAR_SITE, Settings, Sky, Slot, Stage, Strike, ToClient, ToServer, Weapon, doing, pack,
+    unpack,
 };
 use dogfight_rules::planes::{PLANES, Plane, plane};
 use dogfight_rules::{EDGE, gun, lead, missile, smooth};
@@ -86,6 +88,10 @@ pub struct Game {
     pub target: Option<Slot>,
     /// Seconds in the sight.
     pub lock: f32,
+    /// True when locked target is inside the high-probability "SHOOT" kill envelope.
+    pub lock_in_envelope: bool,
+    /// True when seeker acquisition is degraded by stealth, NOE ground clutter, or clouds.
+    pub lock_slowed: bool,
     /// Last lock target sent to server (for pre-launch RWR warnings).
     locked_sent: Option<Slot>,
     /// True when an enemy radar/IR seeker is currently locking onto us.
@@ -194,6 +200,8 @@ impl ClientGame for Game {
             firing: false,
             target: None,
             lock: 0.,
+            lock_in_envelope: false,
+            lock_slowed: false,
             locked_sent: None,
             rwr_locked: false,
             launched: 0.,
@@ -396,6 +404,7 @@ impl Game {
                 let here = world.planes.iter().find(|p| p.slot == self.me);
                 if let Some(here) = here {
                     self.health = f32::from(here.health);
+                    self.flight.damage = Damage::from_net(here.damage, self.health);
                     self.rwr_locked = here.doing & doing::LOCKED != 0;
                     self.missing = None;
                 } else if self.doing == Doing::Fly {
@@ -478,14 +487,28 @@ impl Game {
                 self.felt(at, 1.);
                 self.down_news(slot, by, weapon);
             }
-            ToClient::Hurt { by, health, weapon } => {
-                let hard = self.health - f32::from(health);
+            ToClient::Hurt { by, health, damage, newly_broken, weapon, from } => {
+                let hard = (self.health - f32::from(health)).max(0.);
                 self.health = f32::from(health);
+                self.flight.damage = Damage::from_net(damage, self.health);
                 self.red = (self.red + hard * 0.025).min(1.);
                 self.camera.shake.shock(0.35 + hard * 0.02);
-                let who = self.planes.iter().find(|p| Some(p.slot) == by).map(|p| p.at);
-                let from = who.map_or(Vec3::ZERO, |at| at - self.flight.at);
-                let away = self.flight.turn.inverse() * -from.normalize_or(Vec3::Y);
+                let hit_pos = from.or_else(|| self.planes.iter().find(|p| Some(p.slot) == by).map(|p| p.at));
+                let to_hit = hit_pos.map_or(Vec3::Z, |at| (at - self.flight.at).normalize_or(Vec3::Z));
+                let local_hit = (self.flight.turn.inverse() * to_hit).normalize_or(Vec3::Z);
+                // Physical ballistic/blast impact impulse rocks the airframe!
+                let kick_mag = match weapon {
+                    Weapon::Missile => 15.0,
+                    Weapon::Debris => 8.5,
+                    _ => (hard * 0.28).clamp(1.2, 6.5),
+                };
+                let vel_kick = -to_hit * kick_mag;
+                let rate_kick = vec3(local_hit.y * 0.42, -local_hit.x * 0.48, local_hit.x * 1.15) * (kick_mag * 0.085);
+                self.flight.impulse(vel_kick, rate_kick);
+                if let Some(msg) = Damage::callout(newly_broken) {
+                    self.news.caution = Some((msg, 3.2));
+                }
+                let away = self.flight.turn.inverse() * -to_hit;
                 self.camera.shake.kick(away * (1.2 + hard * 0.09).min(6.));
                 self.sounds.play(Cue::Hurt, (0.3 + hard * 0.02).min(1.2));
                 self.sounds.play(Cue::Hit, 0.4);
@@ -497,7 +520,7 @@ impl Game {
                     self.sounds.play(Cue::Crack, 0.7);
                     self.sounds.play(Cue::Thud, 1.1);
                 }
-                if let Some(at) = who {
+                if let Some(at) = hit_pos {
                     self.news.hurt_from = Some((at, 1.4));
                 }
             }
@@ -546,8 +569,11 @@ impl Game {
         self.jammed = false;
         self.target = None;
         self.lock = 0.;
+        self.lock_in_envelope = false;
+        self.lock_slowed = false;
         self.locked_sent = None;
         self.rwr_locked = false;
+        self.news.caution = None;
         self.camera.jump(&self.flight);
         self.battle.calm();
         self.sounds.say(Say::Go, self.now);
@@ -858,15 +884,30 @@ impl Game {
                 self.sounds.play(Cue::Click, 0.65);
             }
         }
+        let agl = (self.flight.at.y - self.gfx.land.surface(self.flight.at)).max(0.);
+        let storm = if self.gfx.sky() == Sky::Storm { 0.45 } else { 0. };
+        let cloud = smooth(1600., 1850., self.flight.at.y) * smooth(3050., 2750., self.flight.at.y) * 0.22;
+        let ridge = smooth(160., 20., agl) * 0.10;
+        let env = Env { agl, turbulence: (storm + cloud + ridge).min(1.) };
         let dt = seconds / 2.;
         for _ in 0..2 {
-            self.stick = self.flight.step(plane, &stick, dt);
+            self.stick = self.flight.step_env(plane, &stick, env, dt);
             self.fuel =
                 if self.stick.boost { (self.fuel - dt).max(0.) } else { (self.fuel + dt * FUEL / REFUEL).min(FUEL) };
+            if self.flight.take_over_g_event() {
+                self.camera.shake.shock(0.55);
+                self.sounds.play(Cue::Crack, 0.75);
+                self.sounds.play(Cue::Thud, 0.9);
+                self.news.caution = Some(("OVER-G  -  AIRFRAME STRESS", 2.8));
+                if fighting {
+                    tell(&ToServer::OverG);
+                }
+            }
         }
         let stick = self.stick;
         let load = self.flight.load();
-        self.grey = self.grey.max(smooth(6.5, 9.5, load) * 0.55);
+        self.grey = self.grey.max(self.flight.blackout());
+        self.red = self.red.max(self.flight.redout() * 0.92);
 
         self.seek(seconds);
         self.shoot(trigger, seconds);
@@ -902,7 +943,8 @@ impl Game {
             let flags = (u8::from(stick.boost) * doing::BOOST)
                 | (u8::from(self.firing) * doing::FIRE)
                 | (u8::from(stick.brake) * doing::BRAKE)
-                | (u8::from(self.maneuver_status() == Status::Active) * doing::MANEUVER);
+                | (u8::from(self.maneuver_status() == Status::Active) * doing::MANEUVER)
+                | (u8::from(self.flight.high_g() > 0.25) * doing::HIGH_G);
             tell(&ToServer::Here {
                 pose: Pose::new(self.flight.at, self.flight.turn, self.flight.velocity),
                 doing: flags,
@@ -911,7 +953,8 @@ impl Game {
         }
         let speed = self.flight.speed();
         let loud = if self.camera.inside { 0.5 } else { 0.75 };
-        self.sounds.engine(self.flight.power, loud, smooth(120., 420., speed) * 0.5 + smooth(4., 9., load) * 0.25);
+        let engine_power = self.flight.power * (1. - 0.35 * self.flight.sputter());
+        self.sounds.engine(engine_power, loud, smooth(120., 420., speed) * 0.5 + smooth(4., 9., load) * 0.25);
         let alarm = self.threat().map_or(0., |far| 1. - (far / 2600.).min(0.99));
         let rwr = if self.rwr_locked && alarm <= 0. { 1. } else { 0. };
         let lock = (self.lock / missile::LOCK_SECONDS).min(1.);
@@ -945,22 +988,48 @@ impl Game {
             (_, best) => best,
         };
         let site = self.settings.map.layout().radar() - self.flight.at;
-        let (slot, seen) = if self.attacking() && site.length() < missile::RANGE && forward.angle_between(site) < 0.18 {
-            (Some(RADAR_SITE), Some(site))
-        } else {
-            (next.map(|p| p.slot), next.map(|p| p.at - self.flight.at))
-        };
+        let (slot, seen, target_plane) =
+            if self.attacking() && site.length() < missile::RANGE && forward.angle_between(site) < 0.18 {
+                (Some(RADAR_SITE), Some(site), None)
+            } else {
+                (next.map(|p| p.slot), next.map(|p| p.at - self.flight.at), next.copied())
+            };
         if slot != self.target {
             self.target = slot;
             self.lock = 0.;
         }
-        let in_sight = seen.is_some_and(|apart| {
-            apart.length() < missile::RANGE
-                && forward.angle_between(apart) < missile::CONE
-                && self.gfx.land.visible(self.flight.at, self.flight.at + apart)
-        });
-        self.lock = if in_sight {
-            (self.lock + seconds).min(missile::LOCK_SECONDS)
+        let mut rate = 0_f32;
+        let mut in_env = false;
+        if let Some(apart) = seen {
+            let far = apart.length();
+            let visible = forward.angle_between(apart) < missile::CONE
+                && self.gfx.land.visible(self.flight.at, self.flight.at + apart);
+            if visible {
+                if let Some(foe) = target_plane {
+                    let foe_num = self.pilot(foe.slot).map_or(0, |p| p.plane);
+                    let foe_stealth = plane(foe_num).stealth;
+                    let foe_agl = (foe.at.y - self.gfx.land.surface(foe.at)).max(0.);
+                    rate = missile::lock_rate(
+                        far,
+                        apart,
+                        foe.forward(),
+                        foe.doing & doing::BOOST != 0,
+                        foe_stealth,
+                        foe_agl,
+                        foe.at.y,
+                    );
+                    let closing = (self.flight.velocity - foe.velocity).dot(apart.normalize_or_zero());
+                    in_env = rate > 0. && missile::in_envelope(far, apart, foe.forward(), closing);
+                } else if far < missile::RANGE {
+                    rate = 1.;
+                    in_env = far < missile::RANGE * 0.85;
+                }
+            }
+        }
+        self.lock_in_envelope = in_env;
+        self.lock_slowed = rate > 0. && rate < 0.78;
+        self.lock = if rate > 0. {
+            (self.lock + seconds * rate).min(missile::LOCK_SECONDS)
         } else {
             (self.lock - seconds * 2.5).max(0.)
         };
@@ -1217,9 +1286,12 @@ impl Game {
             velocity: self.flight.velocity,
             rates: self.flight.rates,
             load: self.flight.load(),
-            doing: (u8::from(self.stick.boost) * doing::BOOST) | (u8::from(self.firing) * doing::FIRE),
-            throttle: 90,
+            doing: (u8::from(self.stick.boost) * doing::BOOST)
+                | (u8::from(self.firing) * doing::FIRE)
+                | (u8::from(self.flight.high_g() > 0.25) * doing::HIGH_G),
+            throttle: (self.flight.power.min(1.) * 100.) as u8,
             health: self.health as u8,
+            damage: self.flight.damage.bits,
             missiles: self.missiles as u8,
         }
     }
@@ -1246,73 +1318,52 @@ impl Game {
         (index, thing)
     }
 
-    /// Dynamically shear off peripheral surfaces (wingtips, fins, stabilizers/canards) when an
-    /// aircraft crosses damage thresholds while still flying. Restores parts if repaired at base.
+    /// Synchronize sheared 3D structural surfaces directly with the authoritative damage bitmask.
+    /// Detached parts dynamically break away with sparks & smoke; base repairs restore them.
     fn update_breakdown(&mut self, seen: &Seen, number: u8, color: Vec3, controls: [f32; 4]) {
         if self.replay.plays() {
             return;
         }
         let (slot, health, at, turn, velocity) = (seen.slot, seen.health, seen.at, seen.turn, seen.velocity);
-        if health >= 98 {
-            self.broken.remove(&slot);
+        let desired = Damage::from_net(seen.damage, f32::from(health)).visual_mask();
+        let current = self.broken.get(&slot).copied().unwrap_or(0);
+        if desired == current {
             self.prev_health.insert(slot, health);
             return;
         }
-        let prev = self.prev_health.insert(slot, health).unwrap_or(100);
-        if health >= prev {
-            return;
-        }
-        // Up to 4 peripheral surfaces can dynamically tear off in flight at 78 / 56 / 34 / 16% HP.
-        let target_lost = [78_u8, 56, 34, 16].iter().filter(|&&t| health <= t).count();
-        let entry = self.broken.entry(slot).or_insert(0);
-        let mut broken = *entry;
-        let already = broken.count_ones() as usize;
-        if target_lost <= already {
-            return;
-        }
-        let index = usize::from(number).min(PLANES.len() - 1);
-        let seed = *self
-            .break_seed
-            .entry(slot)
-            .or_insert_with(|| u32::from(slot).wrapping_mul(2_654_435_761) ^ (index as u32 * 40_503));
-        // Build a per-plane dynamic break order over available breakable surfaces.
-        let mut order = BREAKABLE;
-        let mut rng = seed ^ 0xA5A5_5A5A;
-        for i in (1..order.len()).rev() {
-            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let j = ((rng >> 16) as usize) % (i + 1);
-            order.swap(i, j);
-        }
-        let (_, base_thing) = self.plane_thing(number, slot, (at, turn), color, 0., 1. - f32::from(health) / 100.);
-        let frame = AirframeState {
-            plane: index,
-            at,
-            turn,
-            velocity,
-            scale: base_thing.stretch.x,
-            paint: base_thing.paint,
-            state: base_thing.state,
-            controls,
-        };
-        let mut shed_any = false;
-        for &part_idx in &order {
-            if broken.count_ones() as usize >= target_lost {
-                break;
+        self.prev_health.insert(slot, health);
+        let newly_lost = desired & !current;
+        if newly_lost != 0 {
+            let index = usize::from(number).min(PLANES.len() - 1);
+            let (_, base_thing) = self.plane_thing(number, slot, (at, turn), color, 0., 1. - f32::from(health) / 100.);
+            let frame = AirframeState {
+                plane: index,
+                at,
+                turn,
+                velocity,
+                scale: base_thing.stretch.x,
+                paint: base_thing.paint,
+                state: base_thing.state,
+                controls,
+            };
+            let mut shed_any = false;
+            for &part_idx in &BREAKABLE {
+                if newly_lost & (1 << part_idx) != 0 {
+                    let part = self.gfx.parts[index][part_idx];
+                    if part.count > 0 {
+                        self.effects.shed_part(frame, part_idx, part);
+                        shed_any = true;
+                    }
+                }
             }
-            if broken & (1 << part_idx) != 0 {
-                continue;
+            if shed_any {
+                self.sounds.play_at(Cue::Crack, 0.85, at, &self.camera.view);
             }
-            let part = self.gfx.parts[index][part_idx];
-            if part.count == 0 {
-                continue;
-            }
-            broken |= 1 << part_idx;
-            self.effects.shed_part(frame, part_idx, part);
-            shed_any = true;
         }
-        *self.broken.entry(slot).or_insert(0) = broken;
-        if shed_any {
-            self.sounds.play_at(Cue::Crack, 0.85, at, &self.camera.view);
+        if desired == 0 {
+            self.broken.remove(&slot);
+        } else {
+            self.broken.insert(slot, desired);
         }
     }
 
@@ -1360,7 +1411,9 @@ impl Game {
             let number = self.pilot(p.slot).map_or(0, |q| q.plane);
             let color = if self.foe(p.slot) { RED } else { BLUE };
             let heat = if p.doing & doing::BOOST != 0 { 1. } else { 0.15 };
-            let controls = self.surfaces.step(p.slot, surfaces::seen(number, plane(number), p), seconds).to_array();
+            let hyd = if p.damage & bits::HYDRAULICS != 0 { 0.55 } else { 1. };
+            let controls =
+                self.surfaces.step(p.slot, surfaces::seen(number, plane(number), p), hyd, seconds).to_array();
             self.update_breakdown(p, number, color, controls);
             let mut thing =
                 self.plane_thing(number, p.slot, (p.at, p.turn), color, heat, 1. - f32::from(p.health) / 100.);
@@ -1374,8 +1427,10 @@ impl Game {
             let own = self.own();
             let inside = self.inside();
             let number = self.pilot(self.me).map_or(self.prefs.plane, |p| p.plane);
-            let asked = surfaces::asked(number, &self.stick, self.flight.speed());
-            let controls = self.surfaces.step(self.me, asked, seconds);
+            let mut asked = surfaces::asked(number, &self.stick, self.flight.speed());
+            asked.x = (asked.x * (1. + 0.25 * self.flight.high_g())).clamp(-1., 1.);
+            let hyd = if self.flight.damage.has(bits::HYDRAULICS) { 0.55 } else { 1. };
+            let controls = self.surfaces.step(self.me, asked, hyd, seconds);
             self.update_breakdown(&own, number, BLUE, controls.to_array());
             if !inside {
                 let heat = 0.12 + (self.flight.power - 0.9).max(0.) * 0.8;

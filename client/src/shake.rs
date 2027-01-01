@@ -123,10 +123,13 @@ impl Shake {
         rumble += smooth(105., 72., speed) * 0.5;
         // Shortly before the stall the air tears at the wings.
         rumble += smooth(0.6, 1., flight.strain()) * smooth(60., 160., speed) * 0.6;
+        rumble += flight.high_g() * 0.55;
+        rumble += flight.buffet() * 0.50;
+        rumble += flight.sputter() * 0.45;
         rumble += if rough.brake { smooth(90., 260., speed) * 0.45 } else { 0. };
         rumble += if rough.shooting { 0.42 } else { 0. };
         rumble += rough.damage * rough.damage * 0.4;
-        self.rumble += (rumble.min(1.5) - self.rumble) * (1. - (-9. * seconds).exp());
+        self.rumble += (rumble.min(1.7) - self.rumble) * (1. - (-9. * seconds).exp());
         self.sway()
     }
 

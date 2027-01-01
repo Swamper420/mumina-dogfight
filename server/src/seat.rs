@@ -1,5 +1,6 @@
 //! One plane and who flies it.
 
+use dogfight_rules::damage::Damage;
 use dogfight_rules::flight::Flight;
 use dogfight_rules::message::{MatchStats, Slot};
 use dogfight_rules::planes::{PLANES, plane};
@@ -33,10 +34,12 @@ pub struct Seat {
     pub doing: u8,
     pub throttle: u8,
     pub health: f32,
+    pub damage: Damage,
     pub missiles: f32,
     pub flares: f32,
     pub launched_at: u32,
     pub flared_at: u32,
+    pub over_g_at: u32,
     /// How many hits it may still report, and when it did.
     pub rounds: f32,
     pub hits_at: u32,
@@ -80,10 +83,12 @@ impl Seat {
             doing: 0,
             throttle: 0,
             health: 0.,
+            damage: Damage::PRISTINE,
             missiles: 0.,
             flares: 0.,
             launched_at: 0,
             flared_at: 0,
+            over_g_at: 0,
             rounds: 0.,
             hits_at: 0,
             hurt_by: Vec::new(),
@@ -130,6 +135,8 @@ impl Seat {
         self.alive = true;
         self.heard_at = now;
         self.health = HEALTH;
+        self.damage = Damage::PRISTINE;
+        self.flight.damage = Damage::PRISTINE;
         self.missiles = f32::from(plane.missiles);
         self.flares = f32::from(plane.flares);
         self.rounds = gun::RATE;
@@ -139,6 +146,7 @@ impl Seat {
         self.load = 1.;
         self.streak = 0;
         self.maneuver_until = 0;
+        self.damage = Damage::PRISTINE;
     }
 
     pub fn new_round(&mut self, now: u32) {
@@ -155,5 +163,6 @@ impl Seat {
         self.streak = 0;
         self.nemesis = None;
         self.maneuver_until = 0;
+        self.damage = Damage::PRISTINE;
     }
 }

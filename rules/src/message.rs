@@ -44,6 +44,8 @@ pub mod doing {
     pub const LOCKED: u8 = 16;
     /// Actively flying a pilot-triggered maneuver (Cobra, Power Loop, etc.).
     pub const MANEUVER: u8 = 32;
+    /// Pulling a High-G / AoA-Drift turn.
+    pub const HIGH_G: u8 = 64;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +172,8 @@ pub enum ToServer {
     Lock {
         at: Option<Slot>,
     },
+    /// Structural over-G airframe stress event from pushing past rated G limits.
+    OverG,
 }
 
 /// Totals for a timed battle or a whole best-of-five.
@@ -214,6 +218,8 @@ pub struct Now {
     pub throttle: u8,
     /// In percent.
     pub health: u8,
+    /// Authoritative airframe & subsystem damage bits (`crate::damage::bits`).
+    pub damage: u8,
     /// Still on their racks.
     pub missiles: u8,
 }
@@ -282,6 +288,7 @@ pub enum Bonus {
     Savior,
     Bounty,
     RadarHit,
+    Evaded,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -316,7 +323,11 @@ pub enum ToClient {
     Hurt {
         by: Option<Slot>,
         health: u8,
+        damage: u8,
+        newly_broken: u8,
         weapon: Weapon,
+        /// World position the hit came from (for directional knockback & indicators).
+        from: Option<Vec3>,
     },
     /// You hurt somebody.
     Hurting {

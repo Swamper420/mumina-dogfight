@@ -35,9 +35,10 @@ impl Dogfight {
             let target = &self.seats[*j];
             let target_at = target.place(now);
             let apart = target_at - origin;
+            let stealth = dogfight_rules::planes::plane(target.plane).stealth;
             target.alive
                 && self.enemies(seat, target)
-                && apart.length() < missile::RANGE * 1.15
+                && apart.length() < missile::lock_range(stealth) * 1.15
                 && seat.flight.forward().angle_between(apart) < missile::CONE * 1.7
                 && self.land.visible(origin, target_at)
         });
@@ -78,6 +79,7 @@ impl Dogfight {
     pub(crate) fn move_shots(&mut self, seconds: f32) {
         let now = self.now;
         let mut hits = Vec::new();
+        let mut evaded: Vec<usize> = Vec::new();
         let mut shots = std::mem::take(&mut self.shots);
         shots.retain_mut(|shot| {
             let target = shot.to.and_then(|slot| self.seat(slot)).filter(|j| self.seats[*j].alive);
@@ -87,16 +89,28 @@ impl Dogfight {
             } else {
                 target.map(|j| (self.seats[j].place(now), self.seats[j].flight.velocity))
             };
+            let dist_before = place.map_or(f32::MAX, |(at, _)| shot.missile.at.distance(at));
             // Diving behind a mountain ridge breaks the seeker's line of sight.
             let masked = !ground
                 && shot.missile.age > missile::DROP + 0.12
                 && place.is_some_and(|(at, _)| !self.land.visible(shot.missile.at, at));
             if masked {
                 shot.to = None;
+                if let Some(j) = target
+                    && dist_before < 1600.
+                {
+                    evaded.push(j);
+                }
             }
             let guided = if masked { None } else { place };
             let sees = shot.missile.step(guided.or(shot.lure.map(|at| (at, Vec3::ZERO))), seconds);
             if !sees {
+                if let Some(j) = target
+                    && !masked
+                    && dist_before < 1100.
+                {
+                    evaded.push(j);
+                }
                 shot.to = None;
                 shot.lure = None;
             }
@@ -133,10 +147,13 @@ impl Dogfight {
             m.age < LIFE
         });
         self.shots = shots;
+        for j in evaded {
+            self.award_evaded(j);
+        }
         for (from, to, at) in hits {
             send(To::Everyone, &ToClient::Boom { at });
             if let (Some(to), Some(by)) = (to, self.seat(from)) {
-                self.hurt(to, by, missile::DAMAGE, Weapon::Missile);
+                self.hurt(to, by, missile::DAMAGE, Weapon::Missile, Some(at));
             }
         }
     }

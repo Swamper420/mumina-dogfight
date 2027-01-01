@@ -317,7 +317,7 @@ impl Dogfight {
                 }
                 let dt = (now.saturating_sub(seat.heard_at) as f32 / 1000.).clamp(0.016, 0.25);
                 let accel = (pose.velocity - seat.flight.velocity) / dt + Vec3::Y * dogfight_rules::flight::GRAVITY;
-                let g = (accel.length() / dogfight_rules::flight::GRAVITY).clamp(0., 14.);
+                let g = (accel.length() / dogfight_rules::flight::GRAVITY).clamp(0., 16.);
                 seat.load += (g - seat.load) * 0.45;
                 seat.heard_at = now;
                 seat.flight.at = pose.at;
@@ -325,7 +325,7 @@ impl Dogfight {
                 seat.flight.velocity = pose.velocity;
                 let client_flags = doing & !(doing::REPAIR | doing::LOCKED);
                 seat.doing = (seat.doing & doing::REPAIR) | client_flags;
-                if client_flags & doing::MANEUVER != 0 {
+                if client_flags & (doing::MANEUVER | doing::HIGH_G) != 0 {
                     seat.maneuver_until = now + 2_500;
                 }
                 seat.throttle = throttle;
@@ -333,6 +333,11 @@ impl Dogfight {
             ToServer::Lock { at } => {
                 let seat = &mut self.seats[i];
                 seat.locking = if seat.alive { at } else { None };
+            }
+            ToServer::OverG => {
+                if self.seats[i].alive && self.fighting() && now >= self.seats[i].over_g_at + 1_200 {
+                    self.over_g_stress(i);
+                }
             }
             ToServer::Hit { who, rounds } => {
                 let Some(j) = self.seat(who) else { return };
@@ -351,7 +356,8 @@ impl Dogfight {
                 let rounds = f32::from(rounds).min(shooter.rounds).floor();
                 shooter.rounds -= rounds;
                 if rounds > 0. {
-                    self.hurt(j, i, rounds * gun::DAMAGE, Weapon::Gun);
+                    let shooter_at = self.seats[i].place(now);
+                    self.hurt(j, i, rounds * gun::DAMAGE, Weapon::Gun, Some(shooter_at));
                 }
             }
             ToServer::Missile { at } => self.launch(i, at),
@@ -428,34 +434,95 @@ impl Dogfight {
         seat.stats.flares += 1;
         seat.flared_at = now;
         let (slot, at, boosting, load) = (seat.slot, seat.place(now), seat.doing & doing::BOOST != 0, seat.load);
+        let agl = (at.y - self.land.surface(at)).max(0.);
         send(To::Everyone, &ToClient::Flares { slot });
+        let mut evaded = false;
         for shot in &mut self.shots {
             let far = shot.missile.at.distance(at);
-            let chance = missile::flare_chance(far, boosting, load);
+            let chance = missile::flare_chance_env(far, boosting, load, agl);
             if shot.to == Some(slot) && chance > 0. && self.dice.roll() < chance {
                 shot.to = None;
                 shot.lure = Some(at + self.dice.ball() * 30. - Vec3::Y * 40.);
+                if far < 1500. {
+                    evaded = true;
+                }
             }
+        }
+        if evaded {
+            self.award_evaded(i);
         }
     }
 
-    fn hurt(&mut self, to: usize, by: usize, amount: f32, weapon: Weapon) {
+    pub(crate) fn award_evaded(&mut self, i: usize) {
+        if !self.fighting() {
+            return;
+        }
+        let seat = &mut self.seats[i];
+        seat.score += 30;
+        if let Some(id) = seat.player {
+            send(To::One(id), &ToClient::Bonus { kind: Bonus::Evaded, points: 30 });
+        }
+        self.news = true;
+    }
+
+    /// Apply non-lethal structural airframe fatigue from prolonged over-G maneuvers.
+    pub(crate) fn over_g_stress(&mut self, i: usize) {
+        let now = self.now;
+        let seed = self.dice.roll().to_bits() ^ now ^ u32::from(self.seats[i].slot);
+        let seat = &mut self.seats[i];
+        seat.over_g_at = now;
+        // Over-G fatigue damages wing/hydraulic integrity (down to 12% min — never spontaneously explodes a healthy plane).
+        if seat.health > 14. {
+            seat.health = (seat.health - 9.).max(12.);
+        }
+        let side = if seed & 1 == 0 { 1. } else { -1. };
+        let newly_broken = seat.damage.inflict(vec3(side, 0.2, 0.1), seat.health, seat.health < 45., seed);
+        seat.flight.damage = seat.damage;
+        let health = seat.health.max(0.).ceil() as u8;
+        let damage = seat.damage.bits;
+        if let Some(id) = seat.player {
+            send(
+                To::One(id),
+                &ToClient::Hurt { by: None, health, damage, newly_broken, weapon: Weapon::Debris, from: None },
+            );
+        }
+    }
+
+    pub(crate) fn hurt(&mut self, to: usize, by: usize, amount: f32, weapon: Weapon, from: Option<Vec3>) {
         if !self.seats[to].alive || !self.fighting() {
             return;
         }
         let now = self.now;
         let attacker = self.seats[by].slot;
+        let hit_from = from.unwrap_or_else(|| self.seats[by].place(now));
+        let seed = (self.dice.roll().to_bits()) ^ now ^ u32::from(self.seats[to].slot);
         let victim = &mut self.seats[to];
-        victim.health -= amount * dogfight_rules::planes::plane(victim.plane).armor;
+        let victim_at = victim.place(now);
+        let to_hit = (hit_from - victim_at).normalize_or(Vec3::Z);
+        let local_dir = (victim.flight.turn.inverse() * to_hit).normalize_or(Vec3::Z);
+        let dealt = amount * dogfight_rules::planes::plane(victim.plane).armor;
+        victim.health -= dealt;
+        let newly_broken = victim.damage.inflict(local_dir, victim.health, weapon == Weapon::Missile, seed);
+        victim.flight.damage = victim.damage;
+        if victim.brain.is_some() {
+            let kick = if weapon == Weapon::Missile { 16. } else { (dealt * 0.25).min(6.) };
+            let vel_kick = -to_hit * kick;
+            let rate_kick = vec3(local_dir.y * 0.4, -local_dir.x * 0.5, local_dir.x * 1.1) * (kick * 0.08);
+            victim.flight.impulse(vel_kick, rate_kick);
+        }
         victim.hurt_by.retain(|(slot, _)| *slot != attacker);
         victim.hurt_by.push((attacker, now));
         if let Some(brain) = &mut victim.brain {
             brain.hurt(attacker);
         }
         let health = victim.health.max(0.).ceil() as u8;
+        let damage = victim.damage.bits;
         let (who, player) = (victim.slot, victim.player);
         if let Some(id) = player {
-            send(To::One(id), &ToClient::Hurt { by: Some(attacker), health, weapon });
+            send(
+                To::One(id),
+                &ToClient::Hurt { by: Some(attacker), health, damage, newly_broken, weapon, from: Some(hit_from) },
+            );
         }
         if let Some(id) = self.seats[by].player {
             send(To::One(id), &ToClient::Hurting { who, health, weapon });
@@ -660,6 +727,8 @@ impl Dogfight {
             seat.doing &= !doing::REPAIR;
             if at_base && seat.health < HEALTH {
                 seat.health = (seat.health + 14. * seconds).min(HEALTH);
+                seat.damage.repair(seat.health);
+                seat.flight.damage = seat.damage;
                 seat.doing |= doing::REPAIR;
             }
             // Players say it themselves, but not all of them might.
@@ -696,7 +765,8 @@ impl Dogfight {
             if let Some((slot, rounds)) = acts.hit
                 && let Some(j) = self.seat(slot)
             {
-                self.hurt(j, i, rounds * gun::DAMAGE, Weapon::Gun);
+                let shooter_at = self.seats[i].place(self.now);
+                self.hurt(j, i, rounds * gun::DAMAGE, Weapon::Gun, Some(shooter_at));
             }
         }
     }
@@ -712,6 +782,7 @@ impl Dogfight {
                 doing: flags,
                 throttle: s.throttle,
                 health: s.health.max(0.).ceil() as u8,
+                damage: s.damage.bits,
                 missiles: s.missiles as u8,
             }
         });

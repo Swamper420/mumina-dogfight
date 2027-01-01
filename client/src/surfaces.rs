@@ -57,13 +57,14 @@ pub fn check(seconds: f32) -> Vec4 {
 }
 
 impl Surfaces {
-    /// Move towards `goal` as quickly as hydraulics can.
-    pub fn step(&mut self, slot: Slot, goal: Vec4, seconds: f32) -> Vec4 {
+    /// Move towards `goal` as quickly as hydraulics allow (`hydraulics` in `0.4..=1.0`).
+    pub fn step(&mut self, slot: Slot, goal: Vec4, hydraulics: f32, seconds: f32) -> Vec4 {
         let now = self.now.entry(slot).or_default();
         let goal = goal.clamp(Vec4::NEG_ONE, Vec4::ONE);
+        let h = hydraulics.clamp(0.4, 1.);
         // Wings as large as those take their time.
         let quick = |rate: f32| 1. - (-rate * seconds).exp();
-        *now += (goal - *now) * vec4(quick(13.), quick(13.), quick(11.), quick(3.));
+        *now += (goal - *now) * vec4(quick(13. * h), quick(13. * h), quick(11. * h), quick(3. * h));
         *now
     }
 
@@ -100,7 +101,7 @@ mod tests {
         let mut surfaces = Surfaces::default();
         let goal = asked(0, &Stick { pitch: 1., roll: -1., brake: true, ..Stick::default() }, 200.);
         for _ in 0..60 {
-            surfaces.step(3, goal, 1. / 60.);
+            surfaces.step(3, goal, 1., 1. / 60.);
         }
         assert!((surfaces.of(3) - vec4(1., -1., 0., 1.)).length() < 0.1, "{}", surfaces.of(3));
     }

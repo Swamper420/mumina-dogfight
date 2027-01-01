@@ -297,7 +297,19 @@ mod tests {
 
     fn plane(slot: Slot, x: f32) -> Seen {
         let (at, turn, velocity) = (vec3(x, 900., 0.), Quat::IDENTITY, Vec3::X * 200.);
-        Seen { slot, at, turn, velocity, rates: Vec3::ZERO, load: 1., doing: 0, throttle: 90, health: 60, missiles: 4 }
+        Seen {
+            slot,
+            at,
+            turn,
+            velocity,
+            rates: Vec3::ZERO,
+            load: 1.,
+            doing: 0,
+            throttle: 90,
+            health: 60,
+            damage: 0,
+            missiles: 4,
+        }
     }
 
     /// Two planes behind each other, one of them gone after three seconds.

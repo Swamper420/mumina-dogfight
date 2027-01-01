@@ -188,10 +188,11 @@ impl Game {
         let plane = &PLANES[usize::from(pick)];
 
         // ---- What it can do ----
-        let mut y = 116. + row * rows + 18.;
+        let mut y = 116. + row * rows + 16.;
         let key = if self.touch { "MOVE" } else { "J" };
-        page.text(vec2(left, y), 15., Left, Color::ORANGE, Title, &format!("{key}   {}", plane.maneuver.name()));
-        y += 18.;
+        page.text(vec2(left, y), 14., Left, Color::ORANGE, Title, &format!("{key}   {}", plane.maneuver.name()));
+        page.text_in(vec2(left + 344., y), 12., 190., Right, Color::HUD, Mono, plane.capability());
+        y += 17.;
         page.text(vec2(left, y), 15., Left, Color::DIM, Title, plane.about);
         y += 12.;
         let bars = [
@@ -415,7 +416,8 @@ impl Game {
         let keys = [
             ("Up  Down", "pitch"),
             ("Left  Right", "roll"),
-            ("W  S", "faster, slower"),
+            ("W  S", "faster, airbrake"),
+            ("S + Pull", "High-G / G-override"),
             ("Shift", "afterburner"),
             ("J", "maneuver, again to cancel"),
             ("Q  E", "nose left and right"),

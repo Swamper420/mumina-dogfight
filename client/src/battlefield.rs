@@ -262,9 +262,9 @@ impl Game {
             self.battle.wet = (self.battle.wet + spray * seconds * 1.6).min(1.);
         }
         let rough = self.camera.shake.rumble();
-        let strain = smooth(5.5, 9.5, self.flight.load());
-        let wound = smooth(38., 12., self.health);
-        self.sounds.body(rough, strain, wound, self.battle.deaf.max(self.grey * 0.8));
+        let strain = smooth(5.2, 11.5, self.flight.load()).max(f32::from(u8::from(self.flight.gloc())));
+        let wound = smooth(38., 12., self.health).max(self.flight.redout() * 0.65);
+        self.sounds.body(rough, strain, wound, self.battle.deaf.max(self.grey * 0.92));
     }
 
     /// The ground comes closer too quickly.

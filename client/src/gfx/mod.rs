@@ -388,7 +388,7 @@ impl Gfx {
         let touch = self.screen.touch;
         let quality = self.quality;
         let steps = quality.pick([18., 26., 36., 64.]);
-        let trees = quality.pick([500., 900., 1500., 2100.]) * if touch { 0.6 } else { 1. };
+        let trees = quality.pick([550., 1050., 1800., 2500.]) * if touch { 0.6 } else { 1. };
         let layout = self.land.map.layout();
         let flag = |on: bool| f32::from(u8::from(on));
         Scene {
@@ -446,9 +446,9 @@ impl Gfx {
         shot.lamps.sort_by(|a, b| b.weight(eye).total_cmp(&a.weight(eye)));
         let (moves, drift) = self.mist.step(eye, shot.wind, shot.seconds, self.air.mist.y, shot.stirs);
         let scene = self.scene(shot, drift);
-        self.pieces.reach = self.quality.pick([520., 750., 1000., 1300.]);
+        self.pieces.reach = self.quality.pick([560., 840., 1220., 1680.]);
         let pieces = self.pieces.choose(&shot.view);
-        let close = self.quality.pick([0., 150., 240., 340.]) * if scene.quality.w > 0.5 { 0.6 } else { 1. };
+        let close = self.quality.pick([0., 180., 300., 440.]) * if scene.quality.w > 0.5 { 0.6 } else { 1. };
         let (mut woods, starts) = if eye.y - self.land.surface(eye) < scene.quality.z {
             self.pieces.woods(&shot.view, close, scene.quality.z)
         } else {

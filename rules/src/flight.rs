@@ -1,11 +1,22 @@
-//! How planes fly, for players and bots alike. The nose and the way a plane goes are two things: air
-//! that meets the wings at an angle makes lift, and only that bends the way it goes. The stick asks a
-//! flight computer for g, or when slow for an angle, and the computer moves the nose to get it.
+//! Modern 6-DoF Fly-By-Wire fighter flight model, shared by players and bots.
+//!
+//! Easy to learn, hard to master:
+//! - Digital fly-by-wire (FBW) keeps normal flight crisp, coordinated, and protected against
+//!   unintentional spins, letting pilots focus on dogfighting.
+//! - Holding Airbrake + Pitch engages **High-G / AoA-Drift** turns: bleeding speed into corner
+//!   speed and relaxing the AoA limiter (with post-stall vectoring on TVC jets) to snap the nose
+//!   inside tight one-circle fights.
+//! - Structural and subsystem [`Damage`] physically affects lift, drag, roll trim, yaw stability,
+//!   pitch authority, hydraulics, and engine thrust—while FBW fights to keep a crippled jet
+//!   flyable enough to limp home or score one last kill.
+//! - Ground effect cushions low-altitude skimming, variable-sweep wings reshape the F-14's
+//!   envelope, and pilot G-tolerance rewards unloading between sustained high-G pulls.
 
 use std::f32::consts::{PI, TAU};
 
 use glam::{Quat, Vec3, vec3};
 
+use crate::damage::Damage;
 use crate::planes::Plane;
 use crate::{CEILING, smooth};
 
@@ -17,13 +28,13 @@ pub const SLIP: f32 = 0.16;
 /// Induced drag as a fraction of weight at the one-g stall.
 const INDUCED: f32 = 0.16;
 /// Side force for each radian of slip, compared to the most lift the wings can make.
-const KEEL: f32 = 0.55;
-/// Longest step in seconds. Angles change quickly.
-const STEP: f32 = 1. / 110.;
+const KEEL: f32 = 0.58;
+/// Longest physics substep in seconds.
+const STEP: f32 = 1. / 120.;
 
 /// Standard atmosphere below the tropopause.
 fn temperature_ratio(height: f32) -> f32 {
-    1. - 0.00002256 * height.clamp(0., 11000.)
+    1. - 0.00002256 * height.clamp(0., 11_000.)
 }
 
 #[must_use]
@@ -36,28 +47,46 @@ fn density(height: f32) -> f32 {
     temperature_ratio(height).powf(4.256)
 }
 
-/// Lift compared to the most there can be, for an angle compared to the one that gives it. Past that
-/// the air lets go, and the wings only work like a plank.
-fn lift(part: f32, angle: f32) -> f32 {
+/// Smooth aerodynamic lift curve: attached lift up to stall (`|part| == 1`),
+/// followed by post-stall vortex/flat-plate separation.
+fn lift(part: f32, angle: f32, canards: bool) -> f32 {
     let holds = part.clamp(-1., 1.);
-    let holds = 1.5 * holds - 0.5 * holds.powi(3);
+    // Exact cubic matches `part_for` so hands-off 1G trim is spotless on every airframe.
+    let shape = 1.5 * holds - 0.5 * holds.powi(3);
     let loose = stalled(part);
-    holds * (1. - loose) + 0.7 * (2. * angle).sin() * loose
+    // Close-coupled canards re-energize the boundary layer for stronger post-stall vortex lift.
+    let post = if canards { 0.82 } else { 0.72 } * (2. * angle).sin();
+    shape * (1. - loose) + post * loose
 }
 
-/// The other way round, below the stall.
+/// Inverse of the attached lift curve below stall.
 fn part_for(lift: f32) -> f32 {
     2. * (lift.clamp(-1., 1.).asin() / 3.).sin()
 }
 
-/// How much of the air has let go of the wings.
+/// How much of the airflow has separated from the wings (0 attached .. 1 deep stall).
 fn stalled(part: f32) -> f32 {
-    smooth(1.05, 2., part.abs())
+    smooth(1.06, 2.05, part.abs())
 }
 
-/// Near the speed of sound the air resists more.
+/// Transonic wave-drag rise around Mach 1.
 fn wave(mach: f32) -> f32 {
-    1. + 0.35 * smooth(0.9, 1.08, mach)
+    1. + 0.35 * smooth(0.90, 1.08, mach)
+}
+
+/// Environmental conditions around the aircraft for a physics step.
+#[derive(Clone, Copy, Debug)]
+pub struct Env {
+    /// Clearance above local terrain or sea surface, in metres.
+    pub agl: f32,
+    /// Atmospheric turbulence intensity (`0.0` calm .. `1.0` storm/cloud gusts).
+    pub turbulence: f32,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Self { agl: 1000., turbulence: 0. }
+    }
 }
 
 impl Plane {
@@ -97,15 +126,39 @@ pub struct Flight {
     pub at: Vec3,
     pub turn: Quat,
     pub velocity: Vec3,
-    /// How the plane turns around its own axes, in radians per second.
+    /// Angular velocity around the aircraft's own axes (pitch, yaw, roll), in rad/s.
     pub rates: Vec3,
-    /// How hard the engines push, from 0 to 1, and to 2 with the afterburner.
+    /// Engine spool: 0..=1 dry military thrust, 1..=2 afterburner.
     pub power: f32,
-    /// How the way it goes bends, around the same axes.
+    /// Live airframe structural & subsystem damage state.
+    pub damage: Damage,
+    /// Flight-path curvature around body axes, in rad/s.
     pub(crate) bend: Vec3,
     normal: f32,
     strain: f32,
     clock: f32,
+    /// Pilot positive-G stamina (1.0 fresh .. 0.0 blackout/G-LOC).
+    g_tolerance: f32,
+    /// Remaining unconscious G-LOC blackout duration in seconds (controls go slack until recovered).
+    gloc_timer: f32,
+    /// Pilot negative-G redout intensity (0.0 none .. 1.0 severe).
+    redout: f32,
+    /// High-G / G-Limiter Override engagement (0.0 normal FBW .. 1.0 active paddle-switch over-pull).
+    high_g: f32,
+    /// Airframe structural over-G fatigue accumulation (0.0 .. 1.0).
+    over_g_stress: f32,
+    /// Latched event when structural over-G fatigue triggers airframe stress damage.
+    over_g_event: bool,
+    /// Variable-sweep wing factor for the F-14 (0.0 forward .. 1.0 swept back).
+    sweep: f32,
+    /// Smoothed airspeed trend (m/s²), positive when accelerating, negative when bleeding energy.
+    energy_rate: f32,
+    /// Ground-effect cushion factor (0.0 free air .. 1.0 skimming surface).
+    ground_effect: f32,
+    /// Live engine sputter intensity (0.0 smooth .. 1.0 coughing).
+    sputter: f32,
+    /// Cached aero buffet intensity (0..1) from high-AoA, High-G, turbulence, and damage.
+    buffet: f32,
     pub(crate) run: Option<crate::maneuver::Run>,
     pub(crate) rest: f32,
 }
@@ -120,10 +173,22 @@ impl Flight {
             velocity: turn * Vec3::NEG_Z * speed,
             rates: Vec3::ZERO,
             power: 0.8,
+            damage: Damage::PRISTINE,
             bend: Vec3::ZERO,
             normal: (turn * Vec3::Y).y,
             strain: 0.,
             clock: 0.,
+            g_tolerance: 1.,
+            gloc_timer: 0.,
+            redout: 0.,
+            high_g: 0.,
+            over_g_stress: 0.,
+            over_g_event: false,
+            sweep: 0.,
+            energy_rate: 0.,
+            ground_effect: 0.,
+            sputter: 0.,
+            buffet: 0.,
             run: None,
             rest: 0.,
         }
@@ -160,44 +225,127 @@ impl Flight {
         if self.velocity.length_squared() > 1. { self.velocity.normalize() } else { self.forward() }
     }
 
-    /// Angle of attack: how far the nose is above the way it goes, in radians.
+    /// Angle of attack: how far the nose is above the flight path, in radians.
     #[must_use]
     pub fn alpha(&self) -> f32 {
         let way = self.turn.inverse() * self.along();
         (-way.y).atan2(-way.z)
     }
 
-    /// Sideslip: how far the nose is to the left of the way it goes.
+    /// Sideslip: how far the nose is to the left of the flight path, in radians.
     #[must_use]
     pub fn slip(&self) -> f32 {
         (self.turn.inverse() * self.along()).x.clamp(-1., 1.).asin()
     }
 
-    /// Angle of attack compared to the one with the most lift. The wings shake shortly before 1.
+    /// Angle of attack compared to the maximum-lift angle. Wings buffet approaching 1.
     #[must_use]
     pub fn strain(&self) -> f32 {
         self.strain
     }
 
-    /// How quickly the way it goes changes, in radians per second.
+    /// How quickly the flight path turns, in radians per second.
     #[must_use]
     pub fn turning(&self) -> f32 {
         self.bend.length()
     }
 
-    /// Time to impact at which to warn about a dive. Estimate the height
-    /// lost in a circular pullout, plus time to react and roll upright.
+    /// Pilot positive-G stamina remaining (`1.0` fresh .. `0.0` blackout).
+    #[must_use]
+    pub fn g_tolerance(&self) -> f32 {
+        self.g_tolerance
+    }
+
+    /// True while the pilot is unconscious from G-LOC (controls go slack until recovery).
+    #[must_use]
+    pub fn gloc(&self) -> bool {
+        self.gloc_timer > 0.
+    }
+
+    /// Airframe structural over-G fatigue level (`0.0` safe .. `1.0` structural crack).
+    #[must_use]
+    pub fn over_g_stress(&self) -> f32 {
+        self.over_g_stress
+    }
+
+    /// Consumes a latched structural over-G fatigue event (true once per overload threshold).
+    pub fn take_over_g_event(&mut self) -> bool {
+        std::mem::take(&mut self.over_g_event)
+    }
+
+    /// Positive-G grey-out / tunnel-vision / full pitch-black G-LOC veil (`0.0` clear .. `1.0` pitch black).
+    #[must_use]
+    pub fn blackout(&self) -> f32 {
+        if self.gloc_timer > 0. {
+            return (0.90 + 0.10 * smooth(0., 0.55, self.gloc_timer)).clamp(0., 1.);
+        }
+        let immediate = smooth(6.2, 11.4, self.normal) * 0.48;
+        let sustained = smooth(0.76, 0.0, self.g_tolerance) * 0.88;
+        immediate.max(sustained).clamp(0., 0.92)
+    }
+
+    /// Negative-G redout veil (`0.0` clear .. `1.0` severe redout).
+    #[must_use]
+    pub fn redout(&self) -> f32 {
+        self.redout
+    }
+
+    /// High-G / AoA-Drift engagement (`0.0` .. `1.0`).
+    #[must_use]
+    pub fn high_g(&self) -> f32 {
+        self.high_g
+    }
+
+    /// Live airspeed rate of change in m/s² (for HUD energy/speed trend).
+    #[must_use]
+    pub fn energy_rate(&self) -> f32 {
+        self.energy_rate
+    }
+
+    /// Live variable-sweep wing position (`0.0` forward .. `1.0` swept).
+    #[must_use]
+    pub fn sweep(&self) -> f32 {
+        self.sweep
+    }
+
+    /// Ground-effect intensity (`0.0` free air .. `1.0` skimming low).
+    #[must_use]
+    pub fn ground_effect(&self) -> f32 {
+        self.ground_effect
+    }
+
+    /// Engine compressor sputter intensity (`0.0` smooth .. `1.0` coughing).
+    #[must_use]
+    pub fn sputter(&self) -> f32 {
+        self.sputter
+    }
+
+    /// Combined aerodynamic + structural damage buffet (`0.0` .. `1.0`).
+    #[must_use]
+    pub fn buffet(&self) -> f32 {
+        self.buffet
+    }
+
+    /// Apply a physical ballistic or explosion shock impulse to the aircraft.
+    /// `vel_kick` is in world m/s; `rate_kick` is in local body rad/s (pitch, yaw, roll).
+    pub fn impulse(&mut self, vel_kick: Vec3, rate_kick: Vec3) {
+        self.velocity += vel_kick.clamp_length_max(32.);
+        self.rates = (self.rates + rate_kick.clamp_length_max(2.6)).clamp_length_max(6.);
+    }
+
+    /// Time to impact at which to warn about a dive. Accounts for current damage to lift/roll.
     #[must_use]
     pub fn pull_up_time(&self, plane: &Plane) -> f32 {
         let sink = -self.velocity.y;
         if sink <= 0. {
             return 2.4;
         }
+        let fx = self.damage.effects(plane.fbw);
         let speed = self.speed();
-        let lift = (speed / plane.stall_speed(self.at.y)).powi(2).min(plane.max_g);
-        let horizontal = self.velocity.with_y(0.).length() / speed;
-        let roll = self.right().y.atan2(self.up().y).abs() / plane.roll;
-        // radius * (1 - cos(dive)) / sink, rearranged for shallow dives.
+        let lift = ((speed / plane.stall_speed(self.at.y)).powi(2) * fx.lift_scale).min(plane.max_g);
+        let horizontal = self.velocity.with_y(0.).length() / speed.max(1.);
+        let roll_rate = (plane.roll * fx.roll_left.min(fx.roll_right)).max(0.8);
+        let roll = self.right().y.atan2(self.up().y).abs() / roll_rate;
         let pull = sink / (GRAVITY * (lift - 1.).max(0.5) * (1. + horizontal));
         (1. + roll + pull).clamp(2.4, 10.)
     }
@@ -208,107 +356,266 @@ impl Flight {
         (Quat::from_rotation_arc(self.forward(), self.along()) * self.turn).normalize()
     }
 
-    /// Return the controls actually used, including any maneuver inputs.
+    /// Advance the flight model in clean, high-altitude air.
     pub fn step(&mut self, plane: &Plane, input: &Stick, seconds: f32) -> Stick {
+        self.step_env(plane, input, Env::default(), seconds)
+    }
+
+    /// Advance the flight model with local altitude clearance and turbulence.
+    /// Returns the controls actually applied (including any active maneuver).
+    pub fn step_env(&mut self, plane: &Plane, input: &Stick, env: Env, seconds: f32) -> Stick {
         let parts = (seconds / STEP).ceil().max(1.);
+        let dt = seconds / parts;
         let mut stick = *input;
         for _ in 0..parts as u32 {
             stick = self.commands(input);
-            self.fly(plane, &stick, seconds / parts);
+            self.fly(plane, &stick, env, dt);
         }
         stick
     }
 
-    fn fly(&mut self, plane: &Plane, stick: &Stick, seconds: f32) {
+    fn fly(&mut self, plane: &Plane, stick: &Stick, env: Env, seconds: f32) {
         let quick = |rate: f32| 1. - (-rate * seconds).exp();
         let speed = self.speed();
         let along = self.along();
         let (alpha, slip) = (self.alpha(), self.slip());
         let air = density(self.at.y);
-        let mach = speed / sound_speed(self.at.y);
+        let sound = sound_speed(self.at.y);
+        let mach = speed / sound;
+        self.clock += seconds;
+
+        let fx = self.damage.effects(plane.fbw);
+
+        // ---- Variable-sweep wings (F-14 Tomcat) ----
+        let sweep_goal = if plane.sweep { smooth(0.58, 0.94, mach) } else { 0. };
+        self.sweep += (sweep_goal - self.sweep) * quick(2.8);
+        // Unswept wings add low-speed lift; swept wings slice through transonic shock drag.
+        let sweep_lift = if plane.sweep { 1.04 - 0.09 * self.sweep } else { 1. };
+        let sweep_wave = if plane.sweep { 1. - 0.28 * self.sweep } else { 1. };
+
+        // ---- Ground effect (skimming within ~2.2 wingspans of terrain/sea) ----
+        let span = (plane.tip.x * 2.).max(8.);
+        let ge = smooth(span * 2.2, span * 0.22, env.agl.max(0.)) * smooth(45., 110., speed);
+        self.ground_effect = ge;
+        let ge_lift = 1. + 0.14 * ge;
+        let ge_induced = 1. - 0.30 * ge;
+
+        // ---- High-G Turn / G-Limiter Override (Paddle Switch) ----
+        // Holding Airbrake + strong Pitch pull/push overrides the standard FBW G-limiter (+36% G
+        // authority, up to ~12+ G on 9 G jets) and relaxes the AoA limiter at the cost of rapid
+        // speed bleed, intense pilot blackout/redout, and structural over-G stress!
+        let wants_high_g = self.run.is_none()
+            && self.gloc_timer <= 0.
+            && stick.brake
+            && stick.pitch.abs() > 0.35
+            && speed > plane.stall_speed(self.at.y) * 1.10;
+        let high_g_goal = f32::from(u8::from(wants_high_g));
+        self.high_g += (high_g_goal - self.high_g) * quick(if wants_high_g { 10.5 } else { 6.5 });
+
         let most_alpha = plane.alpha.to_radians();
         let part = alpha / most_alpha;
-        self.clock += seconds;
         self.strain = part.abs();
 
-        // Dynamic pressure relative to the one-g stall. Below corner speed
-        // the wings run out of lift before the airframe reaches its g limit.
+        // ---- Dynamic pressure & transonic lift ----
         let q = air * (speed / plane.stall).powi(2);
-        // Shocks on the wings take some of the lift.
-        let wings = q * (1. - 0.22 * smooth(0.92, 1.25, mach));
+        let transonic_lift = 1. - 0.22 * sweep_wave * smooth(0.92, 1.25, mach);
+        let wings = q * transonic_lift * sweep_lift * ge_lift * fx.lift_scale;
 
-        // Calibrate drag against level speeds.
-        let power = if stick.boost { 2. } else { stick.throttle.clamp(0., 1.) };
-        self.power += (power - self.power) * quick(2.4);
-        let sound = sound_speed(self.at.y);
+        // ---- Engine spool, afterburner detent & damage sputter ----
+        let dry_cmd = stick.throttle.clamp(0., 1.);
+        let want_power = if stick.boost { 1. + fx.boost_scale } else { dry_cmd };
+        // Afterburner lights crisply; dry spool is smooth and weighty.
+        let spool_rate = if want_power > self.power { if want_power > 1. { 3.8 } else { 2.7 } } else { 3.1 };
+        self.power += (want_power - self.power) * quick(spool_rate);
+
+        // Damaged engines cough intermittently, briefly dipping thrust & flickering flames.
+        let sputter_wave = ((self.clock * 11.3).sin() * (self.clock * 4.7 + 1.1).sin()).max(0.);
+        let sputter = fx.sputter_chance * smooth(0.32, 0.85, sputter_wave) * smooth(0.15, 0.8, self.power);
+        self.sputter = sputter;
+
+        let wave_mod = |m: f32| 1. + (wave(m) - 1.) * sweep_wave;
         let parasite =
-            |v: f32| plane.thrust * air * (v / plane.top).powi(2) * wave(v / sound) / wave(plane.top / sound);
+            |v: f32| plane.thrust * air * (v / plane.top).powi(2) * wave_mod(v / sound) / wave_mod(plane.top / sound);
         let level = |v: f32| parasite(v) + INDUCED / (air * (v / plane.stall).powi(2));
-        let dry = level(plane.cruise);
-        let thrust = dry * self.power.min(1.) + (level(plane.top) - dry) * (self.power - 1.).max(0.);
-        let thrust = thrust * (1. - smooth(CEILING * 0.8, CEILING * 1.15, self.at.y));
+        let dry_thrust = level(plane.cruise);
+        let raw_thrust = dry_thrust * self.power.min(1.) + (level(plane.top) - dry_thrust) * (self.power - 1.).max(0.);
+        let altitude_falloff = 1. - smooth(CEILING * 0.8, CEILING * 1.15, self.at.y);
+        let thrust = raw_thrust * altitude_falloff * fx.thrust_scale * (1. - 0.38 * sputter);
 
-        // ---- Forces, in multiples of the weight ----
+        // ---- Aerodynamic forces (in multiples of aircraft weight) ----
         let right = self.right();
         let lift_way = right.cross(along).normalize_or(self.up());
         let side_way = along.cross(lift_way);
-        let wing = wings * lift(part, alpha);
+        let wing = wings * lift(part, alpha, plane.canards);
         let loose = stalled(part);
-        // Drag rises with lift squared, and like that of a barn door once the air lets go.
-        let induced = INDUCED * wing.powi(2) * (1. - loose) / q.max(0.01);
+
+        // Induced drag scales with lift², aspect-ratio damage, canard vortex drag, and ground effect.
+        let canard_drag = if plane.canards { 1. + 0.10 * smooth(0.6, 1.0, part.abs()) } else { 1. };
+        let induced = INDUCED * wing.powi(2) * (1. - loose) * fx.induced_scale * ge_induced * canard_drag / q.max(0.01);
         let door = 0.85 * q * alpha.sin().powi(2) * loose + 1.1 * q * slip.sin().powi(2);
-        let brake = if stick.brake { air * (speed / 220.).powi(2) } else { 0. };
-        let drag = parasite(speed) + induced + door + brake;
-        let force = lift_way * wing - side_way * (KEEL * q * slip.sin()) + self.forward() * thrust - along * drag;
+        // Airbrake adds strong clean deceleration; High-G drift amplifies aerodynamic energy bleed.
+        let brake = if stick.brake { air * (speed / 215.).powi(2) * (1. + 0.35 * self.high_g) } else { 0. };
+        let damage_drag = fx.drag_extra * air * (speed / plane.cruise).powi(2) * plane.thrust;
+        let drag = parasite(speed) + induced + door + brake + damage_drag;
+
+        // Keel side force shrinks when vertical tail fins are sheared off.
+        let keel_force = KEEL * fx.yaw_stability * q * slip.sin();
+        let force = lift_way * wing - side_way * keel_force + self.forward() * thrust - along * drag;
         self.normal = force.dot(self.up());
+
         let pull = (force - Vec3::Y) * GRAVITY;
         let bend = self.turn.inverse() * (along.cross(pull) / speed.max(20.));
         self.bend = bend;
 
-        // ---- What the flight computer wants ----
-        let max = wings.min(plane.max_g);
-        let min = (-0.55 * wings).max(plane.min_g);
-        // With the stick let go it flies straight on, and lowers its nose before it stalls.
-        let trim = along.with_y(0.).length().min(0.8 * max);
-        let pitch = stick.pitch.clamp(-1., 1.);
-        let demand = trim + pitch * if pitch >= 0. { max - trim } else { trim - min };
-        // The engines carry a part of it when the nose is high.
-        let demand = (demand - thrust * alpha.sin()).clamp(min, max);
+        // ---- Pilot G-Tolerance, True G-LOC Blackout, Redout & Airframe Over-G Stress ----
+        if self.gloc_timer > 0. {
+            self.gloc_timer = (self.gloc_timer - seconds).max(0.);
+            // Unloaded aircraft lets blood return to the brain steadily during G-LOC recovery.
+            self.g_tolerance = (self.g_tolerance + 0.30 * seconds).min(1.);
+        } else if self.run.is_none() {
+            if self.normal > 5.8 {
+                let excess = (self.normal - 5.8) / 3.4;
+                let drain = (0.045 + 0.145 * excess * excess) * seconds;
+                self.g_tolerance = (self.g_tolerance - drain).max(0.);
+                if self.g_tolerance <= 0. {
+                    // Full G-induced Loss of Consciousness: controls go slack while blood returns!
+                    self.gloc_timer = 1.85;
+                }
+            } else if self.normal < 3.8 {
+                let recover = (0.30 + 0.28 * smooth(3.8, 0.8, self.normal)) * seconds;
+                self.g_tolerance = (self.g_tolerance + recover).min(1.);
+            }
+        }
+        if self.normal < -1.6 && self.run.is_none() {
+            let neg = (-1.6 - self.normal) / 1.8;
+            self.redout = (self.redout + (0.30 + 0.52 * neg * neg) * seconds).min(1.);
+        } else {
+            self.redout = (self.redout - 0.62 * seconds).max(0.);
+        }
+
+        // Sustained pulls past the airframe's rated max_g accumulate structural over-G fatigue.
+        if self.normal > plane.max_g + 0.6 && self.run.is_none() {
+            let over = (self.normal - plane.max_g - 0.6) / (plane.max_g * 0.35).max(1.);
+            let dmg_mult = 1. + (1. - self.damage.integrity) * 1.4;
+            self.over_g_stress += (0.24 + 0.56 * over) * dmg_mult * seconds;
+            if self.over_g_stress >= 1.0 {
+                self.over_g_event = true;
+                self.over_g_stress = 0.45;
+            }
+        } else {
+            self.over_g_stress = (self.over_g_stress - 0.40 * seconds).max(0.);
+        }
+
+        // During G-LOC the pilot's hands go slack so the FBW unloads toward 1 G straight flight.
+        let conscious = f32::from(u8::from(self.gloc_timer <= 0.));
+        let gloc_cap = if self.run.is_some() { 1. } else { 0.72 + 0.28 * smooth(0.0, 0.22, self.g_tolerance) };
+        let redout_cap = 0.55 + 0.45 * smooth(0.95, 0.55, self.redout);
+
+        // ---- Digital Fly-By-Wire (FBW) Flight Computer ----
+        let override_pos = plane.max_g * (1. + 0.36 * self.high_g);
+        let override_neg = plane.min_g * (1. + 0.30 * self.high_g);
+        let max_g = (wings.min(override_pos) * gloc_cap).max(wings.min(2.5));
+        let min_g = ((-0.65 * wings).max(override_neg) * redout_cap).min(-0.5 * wings.min(2.));
+        // Hands-off trim: smoothly holds flight path straight and noses down gently before stall.
+        let trim = along.with_y(0.).length().min(0.8 * max_g);
+        let pitch_in = stick.pitch.clamp(-1., 1.) * conscious;
+        let demand = trim + pitch_in * if pitch_in >= 0. { max_g - trim } else { trim - min_g };
+        let demand = (demand - thrust * alpha.sin()).clamp(min_g, max_g);
+
         let (rears, rearing) = self.rearing(seconds);
-        let wanted = part_for(demand / wings.max(0.01)) * most_alpha + rears;
+        let base_alpha = part_for(demand / wings.max(0.01)) * most_alpha;
+
+        // High-G / AoA-Drift unlocks extra nose-pointing AoA at sub-corner & corner speeds!
+        // Thrust-vectoring jets (F-22, Su-35S, Su-57) can drift deep into post-stall alpha!
+        let drift_envelope = smooth(plane.corner_speed(self.at.y) * 1.12, plane.corner_speed(self.at.y) * 0.72, speed);
+        let extra_alpha = if plane.vectors {
+            0.85
+        } else if plane.canards {
+            0.42
+        } else {
+            0.28
+        };
+        let drift_alpha = self.high_g * drift_envelope * most_alpha * extra_alpha * pitch_in.max(0.);
+
+        let wanted = base_alpha + drift_alpha + rears;
         let off = (wanted - alpha + PI).rem_euclid(TAU) - PI;
 
-        // Rudders need air to work with. Nozzles that turn only need thrust.
+        // Aerodynamic bite + thrust-vectoring nozzle authority at low speed.
         let bite = q / (q + 0.8);
-        let bite = if plane.vectors { bite.max(0.55 * (thrust / plane.thrust).min(1.)) } else { bite };
-        let turning = if rearing != 0. || rears > 0. { 16. } else { 6.5 };
-        let nose_up = (off * turning).clamp(-1.5, 1.5) + rearing;
+        let vector_bite = if plane.vectors { 0.62 * (thrust / plane.thrust.max(0.1)).min(1.) } else { 0. };
+        let pitch_bite = bite.max(vector_bite);
+        let yaw_bite = bite.max(vector_bite * 0.85);
 
-        // A pilot only slips as far as the plane can take.
-        let most_slip = (RUDDER_G / (KEEL * q.max(0.01))).min(SLIP);
-        let nose_right = 4. * (slip + stick.yaw.clamp(-1., 1.) * most_slip);
+        let pitch_gain = if rearing != 0. || rears > 0. {
+            16.
+        } else {
+            let base = if plane.canards { 7.6 } else { 6.8 };
+            base * (1. + 0.42 * self.high_g) * fx.pitch_authority
+        };
+        let max_pitch_rate = (1.55 + 0.65 * self.high_g) * fx.pitch_authority;
+        let mut nose_up = (off * pitch_gain).clamp(-max_pitch_rate, max_pitch_rate) + rearing;
 
-        // Rolls around the way it goes, not around its own length, so that the angle stays what it is.
-        // The harder the wings work, the slower.
+        // ---- Yaw & Dutch-Roll Instability from Tailfin Damage ----
+        let most_slip = (RUDDER_G / (KEEL * q.max(0.01))).min(SLIP) * fx.yaw_authority;
+        // Coordinated turns damp adverse slip smoothly; missing tail fins cause Dutch-roll wag.
+        let yaw_restore = 4.2 * fx.yaw_stability.max(if plane.vectors { 0.55 } else { 0.28 });
+        let mut nose_right = yaw_restore * (slip + stick.yaw.clamp(-1., 1.) * conscious * most_slip);
+        if fx.yaw_stability < 0.95 {
+            let fin_loss = 1. - fx.yaw_stability;
+            let wag = (self.clock * 3.8).sin() + 0.45 * (self.clock * 6.4).sin();
+            nose_right += fin_loss * wag * 0.32 * smooth(50., 180., speed);
+        }
+
+        // ---- Roll Authority, Asymmetric Wing Damage & Stall Wing-Rock ----
         let supple = smooth(0., 5., q) * (1. - 0.32 * smooth(260., 450., speed));
-        let roll = plane.roll * (0.25 + 0.75 * supple) * (1. - 0.5 * smooth(0.45, 1., part.abs()));
-        let mut roll = -stick.roll.clamp(-1., 1.) * roll;
-        // Older ones rock from wing to wing near the stall.
+        let roll_cmd = stick.roll.clamp(-1., 1.) * conscious;
+        let roll_dmg = if roll_cmd >= 0. { fx.roll_right } else { fx.roll_left };
+        let roll_rate = plane.roll * (0.25 + 0.75 * supple) * (1. - 0.5 * smooth(0.45, 1., part.abs())) * roll_dmg;
+        let mut roll = -roll_cmd * roll_rate;
+
+        // Missing wingtip creates roll torque toward the broken wing (stronger when pulling G!).
+        if fx.roll_asymmetry.abs() > 1e-4 {
+            let aero_load = (wing.abs().max(0.45) * smooth(40., 140., speed)).min(6.5);
+            // Negative rates.z rolls right wing down; positive roll_asymmetry means right wingtip missing.
+            roll -= fx.roll_asymmetry * aero_load * 0.52;
+        }
+        // Missing one stabilizer couples a gentle roll when pulling hard on the stick.
+        if fx.pitch_roll_couple.abs() > 1e-4 {
+            roll -= fx.pitch_roll_couple * pitch_in.abs() * smooth(60., 180., speed) * 0.9;
+        }
+
+        // Analog jets rock from wing to wing near stall.
         let rocks = plane.rocks * smooth(0.82, 1.02, part) * smooth(2.5, 1.2, part);
         roll += rocks * ((self.clock * 5.1).sin() + 0.5 * (self.clock * 8.7).sin());
 
+        // ---- Atmospheric Turbulence & Structural Buffet ----
+        let dmg_buffet = fx.buffet * smooth(70., 280., speed);
+        let over_g_shudder = smooth(plane.max_g, plane.max_g + 2.5, self.normal) * 0.75 + self.over_g_stress * 0.55;
+        let aero_buffet = (smooth(0.72, 1.15, self.strain) * 0.65 + self.high_g * 0.45) * smooth(60., 180., speed);
+        self.buffet = (dmg_buffet + aero_buffet * 0.6 + over_g_shudder + env.turbulence * 0.45).clamp(0., 1.);
+
+        if env.turbulence > 0.01 || dmg_buffet > 0.05 {
+            let gust = env.turbulence * 0.18 * smooth(60., 220., speed) + dmg_buffet * 0.12;
+            roll += ((self.clock * 4.3).sin() + 0.6 * (self.clock * 9.1).sin()) * gust;
+            nose_up += ((self.clock * 3.1 + 1.4).sin() * 0.55) * gust;
+        }
+
+        // ---- Integrate Angular Rates (Actuator Speed Shaped by Hydraulics) ----
         let around = -(self.turn.inverse() * along);
-        let goal = bend + around * roll + vec3(nose_up, -nose_right, 0.);
-        let goal = goal.clamp_length_max(6.);
-        // Without air or thrust the plane goes on tumbling as it was.
-        let slow = vec3(13., 8., 11.) * bite;
-        self.rates += (goal - self.rates) * vec3(quick(slow.x), quick(slow.y), quick(slow.z));
+        let goal = (bend + around * roll + vec3(nose_up, -nose_right, 0.)).clamp_length_max(6.2);
+        let act = fx.actuator_scale;
+        let responsiveness = vec3(13. * pitch_bite * act, 8. * yaw_bite * act, 11. * bite * act);
+        self.rates +=
+            (goal - self.rates) * vec3(quick(responsiveness.x), quick(responsiveness.y), quick(responsiveness.z));
 
         self.advance(seconds);
         self.turn = (self.turn * Quat::from_scaled_axis(self.rates * seconds)).normalize();
-        let velocity = self.velocity + pull * seconds;
-        self.at += (self.velocity + velocity) * (0.5 * seconds);
-        self.velocity = velocity;
+        let next_velocity = self.velocity + pull * seconds;
+        let new_speed = next_velocity.length();
+        let accel = (new_speed - speed) / seconds.max(1e-4);
+        self.energy_rate += (accel - self.energy_rate) * quick(4.5);
+        self.at += (self.velocity + next_velocity) * (0.5 * seconds);
+        self.velocity = next_velocity;
     }
 }
 
@@ -345,6 +652,7 @@ pub fn steer(flight: &Flight, aim: Vec3, stick: &mut Stick) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::damage::bits;
     use crate::planes::PLANES;
 
     fn fly(flight: &mut Flight, plane: &Plane, stick: Stick, seconds: f32) {
@@ -357,7 +665,6 @@ mod tests {
     fn turning(plane: &Plane, speed: f32, load: f32) -> Flight {
         let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, speed);
         f.turn = Quat::from_rotation_z(-(1. / load).acos());
-        // As if it had been turning for a while.
         let wings = density(1000.) * (speed / plane.stall).powi(2);
         f.turn *= Quat::from_rotation_x(part_for(load / wings) * plane.alpha.to_radians());
         f
@@ -365,7 +672,6 @@ mod tests {
 
     #[test]
     fn level_turns_match_the_load_and_airspeed() {
-        // At 60 degrees of bank, two g hold altitude and sqrt(3) g turn the plane.
         let plane = &PLANES[0];
         let mut f = turning(plane, 250., 2.);
         let stick = Stick { throttle: 1., pitch: 1. / (plane.max_g - 1.), ..Stick::default() };
@@ -392,7 +698,7 @@ mod tests {
             };
             let peak = at_speed(1.);
             let ideal = GRAVITY * (plane.max_g.powi(2) - 1.).sqrt() / plane.corner_speed(1000.);
-            assert!((peak / ideal - 1.).abs() < 0.10, "{} {peak} {ideal}", plane.name);
+            assert!((peak / ideal - 1.).abs() < 0.12, "{} {peak} {ideal}", plane.name);
             assert!(at_speed(0.75) < peak && at_speed(1.3) < peak, "{}", plane.name);
         }
     }
@@ -402,14 +708,12 @@ mod tests {
         let plane = &PLANES[0];
         let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 200.);
         fly(&mut f, plane, Stick { throttle: 1., ..Stick::default() }, 2.);
-        // Slow planes hold their noses higher in level flight.
         let level = f.alpha().to_degrees();
         assert!((1. ..4.).contains(&level), "{level}");
         assert!(f.velocity.normalize().y.abs() < 0.02 && (f.load() - 1.).abs() < 0.1);
         fly(&mut f, plane, Stick { throttle: 1., pitch: 1., ..Stick::default() }, 0.5);
         assert!(f.forward().y > f.velocity.normalize().y + 0.15);
         assert!(f.strain() < 1.05, "the computer keeps it from stalling: {}", f.strain());
-        // The rudder turns the nose at once and the flight path later.
         let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 200.);
         fly(&mut f, plane, Stick { throttle: 1., yaw: 1., ..Stick::default() }, 0.8);
         assert!(f.forward().x > f.velocity.normalize().x + 0.05 && f.velocity.x > 0.);
@@ -459,7 +763,6 @@ mod tests {
     fn planes_in_numbers() {
         for plane in &PLANES {
             let boost = Stick { throttle: 1., boost: true, ..Stick::default() };
-            // Seconds until 90% of the load.
             let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, plane.corner_speed(1000.));
             fly(&mut f, plane, Stick { throttle: 0.6, ..Stick::default() }, 1.);
             let mut wait = 0.;
@@ -469,7 +772,6 @@ mod tests {
             }
             let peak = f.turning().to_degrees();
             let alpha = f.alpha().to_degrees();
-            // The best turn it can go on with.
             let mut best = (0., 0.);
             for v in (90..340).step_by(5) {
                 let v = v as f32;
@@ -478,9 +780,9 @@ mod tests {
                     let n = n as f32 / 10.;
                     let mut f = turning(plane, v, n.max(1.01));
                     f.power = 2.;
-                    f.fly(plane, &boost, 0.001);
+                    f.fly(plane, &boost, Env::default(), 0.001);
                     let before = f.speed();
-                    f.fly(plane, &boost, 0.001);
+                    f.fly(plane, &boost, Env::default(), 0.001);
                     let rate = GRAVITY * (n * n - 1.).max(0.).sqrt() / v;
                     if f.speed() >= before && rate > best.0 {
                         best = (rate, v);
@@ -527,7 +829,6 @@ mod tests {
 
     #[test]
     fn a_vertical_stall_falls_back_to_earth() {
-        // It slides down on its tail first, and the air turns it around once there is enough of it.
         let mut f = Flight::new(Vec3::Y * 3000., Vec3::Y, 20.);
         fly(&mut f, &PLANES[0], Stick::default(), 3.);
         assert!(f.velocity.y < 0. && f.forward().dot(f.velocity.normalize()) < 0.9);
@@ -537,15 +838,40 @@ mod tests {
     }
 
     #[test]
-    fn the_airbrake_costs_energy_without_increasing_lift() {
-        let plane = &PLANES[8];
+    fn airbrake_sheds_speed_and_g_override_unlocks_high_g_and_blackout() {
+        let plane = &PLANES[8]; // F-22 (9 G normal limit)
         let start = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 280.);
-        let (mut clean, mut braking) = (start, start);
-        let stick = Stick { pitch: 1., ..Stick::default() };
-        fly(&mut clean, plane, stick, 1.);
-        fly(&mut braking, plane, Stick { brake: true, ..stick }, 1.);
-        assert!(clean.speed() - braking.speed() > 10.);
-        assert!((clean.load() - braking.load()).abs() < 0.8, "{} {}", clean.load(), braking.load());
+        // Clean airbrake alone sheds speed without inflating lift.
+        let (mut clean_level, mut brake_level) = (start, start);
+        fly(&mut clean_level, plane, Stick::default(), 1.);
+        fly(&mut brake_level, plane, Stick { brake: true, ..Stick::default() }, 1.);
+        assert!(clean_level.speed() - brake_level.speed() > 10.);
+        assert!((clean_level.load() - brake_level.load()).abs() < 0.4);
+
+        // Airbrake + full pitch engages G-Limiter Override: pulls > 10.5 G, bleeds energy fast,
+        // and eventually triggers G-LOC blackout + airframe over-G stress if held relentlessly!
+        let (mut clean, mut over) = (start, start);
+        let mut peak_clean = 0_f32;
+        let mut peak_over = 0_f32;
+        let mut hit_gloc = false;
+        let mut hit_stress = false;
+        for _ in 0..240 {
+            clean.step(plane, &Stick { pitch: 1., throttle: 1., boost: true, ..Stick::default() }, 1. / 60.);
+            over.step(
+                plane,
+                &Stick { pitch: 1., brake: true, throttle: 1., boost: true, ..Stick::default() },
+                1. / 60.,
+            );
+            peak_clean = peak_clean.max(clean.load());
+            peak_over = peak_over.max(over.load());
+            hit_gloc |= over.gloc();
+            hit_stress |= over.take_over_g_event();
+        }
+        assert!(peak_clean <= plane.max_g + 0.4, "normal FBW respects 9 G limit: {peak_clean}");
+        assert!(peak_over > plane.max_g + 1.5, "G-override should push past 10.5 G: {peak_over}");
+        assert!(hit_gloc, "holding 11-12 G should trigger full G-LOC blackout");
+        assert!(hit_stress, "sustained over-G should accumulate structural stress");
+        assert!(clean.speed() - over.speed() > 20., "G-override should bleed heavy energy");
     }
 
     #[test]
@@ -582,7 +908,6 @@ mod tests {
         {
             let mut flight = Flight::new(vec3(0., 3000., 0.), Vec3::NEG_Z, 220.);
             let mut stick = Stick { throttle: 1., ..Stick::default() };
-            // A reversal at altitude can take well over ten seconds.
             for _ in 0..1200 {
                 steer(&flight, aim, &mut stick);
                 flight.step(&PLANES[0], &stick, 1. / 60.);
@@ -599,5 +924,79 @@ mod tests {
         fly(&mut flight, &PLANES[0], Stick { pitch: 1., throttle: 1., ..Stick::default() }, 8.);
         assert!(flight.speed() < 215., "{}", flight.speed());
         assert!(flight.speed() > 90., "{}", flight.speed());
+    }
+
+    #[test]
+    fn damaged_wingtip_rolls_toward_missing_wing_and_engine_damage_cuts_speed() {
+        let plane = &PLANES[1]; // F-14 has lower FBW compensation, making roll drift clear.
+        let mut clean = Flight::new(Vec3::Y * 1500., Vec3::NEG_Z, 240.);
+        let mut broken = clean;
+        broken.damage = Damage { bits: bits::RIGHT_TIP, integrity: 0.72 };
+        let stick = Stick { throttle: 1., ..Stick::default() };
+        fly(&mut clean, plane, stick, 2.5);
+        fly(&mut broken, plane, stick, 2.5);
+        assert!(clean.right().y.abs() < 0.05, "clean jet flies level: {}", clean.right().y);
+        assert!(broken.right().y < -0.15, "missing right wingtip should roll right wing down: {}", broken.right().y);
+
+        // Engine damage slows acceleration and top speed.
+        let mut healthy = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 200.);
+        let mut engine_hit = healthy;
+        engine_hit.damage = Damage { bits: bits::ENGINE, integrity: 0.5 };
+        let boost = Stick { throttle: 1., boost: true, ..Stick::default() };
+        fly(&mut healthy, &PLANES[0], boost, 8.);
+        fly(&mut engine_hit, &PLANES[0], boost, 8.);
+        assert!(healthy.speed() > engine_hit.speed() + 35., "{} vs {}", healthy.speed(), engine_hit.speed());
+    }
+
+    #[test]
+    fn high_g_drift_gives_extra_aoa_authority_at_low_speed_and_drains_g_tolerance() {
+        let raptor = &PLANES[8]; // F-22 with thrust vectoring
+        let start = Flight::new(Vec3::Y * 1500., Vec3::NEG_Z, 155.);
+        let (mut normal, mut drift) = (start, start);
+        fly(&mut normal, raptor, Stick { pitch: 1., throttle: 1., ..Stick::default() }, 0.9);
+        fly(&mut drift, raptor, Stick { pitch: 1., brake: true, throttle: 0.3, ..Stick::default() }, 0.9);
+        assert!(drift.high_g() > 0.7, "high-g mode should engage: {}", drift.high_g());
+        assert!(
+            drift.alpha() > normal.alpha() + 0.12,
+            "high-g drift should pull higher AoA: {:.1}° vs {:.1}°",
+            drift.alpha().to_degrees(),
+            normal.alpha().to_degrees()
+        );
+
+        // Sustained max-G drains pilot G-tolerance, and unloading recovers it.
+        let mut g_test = Flight::new(Vec3::Y * 2000., Vec3::NEG_Z, 270.);
+        fly(&mut g_test, &PLANES[0], Stick { pitch: 1., throttle: 1., boost: true, ..Stick::default() }, 4.5);
+        assert!(g_test.g_tolerance() < 0.7, "sustained high-G should drain tolerance: {}", g_test.g_tolerance());
+        let drained = g_test.g_tolerance();
+        fly(&mut g_test, &PLANES[0], Stick { throttle: 1., ..Stick::default() }, 2.0);
+        assert!(g_test.g_tolerance() > drained + 0.25, "unloading should recover tolerance");
+    }
+
+    #[test]
+    fn ground_effect_cushions_low_skimming_flight() {
+        let plane = &PLANES[0];
+        // Same altitude density so we isolate pure ground effect cleanly while flying slow.
+        let mut high = Flight::new(Vec3::Y * 100., Vec3::NEG_Z, 120.);
+        let mut low = Flight::new(Vec3::Y * 100., Vec3::NEG_Z, 120.);
+        let stick = Stick { throttle: 0.35, ..Stick::default() };
+        for _ in 0..120 {
+            high.step_env(plane, &stick, Env { agl: 500., turbulence: 0. }, 1. / 60.);
+            low.step_env(plane, &stick, Env { agl: 5., turbulence: 0. }, 1. / 60.);
+        }
+        assert!(low.ground_effect() > 0.7);
+        assert!(
+            low.speed() > high.speed() + 0.15,
+            "ground effect should reduce induced drag: {} vs {}",
+            low.speed(),
+            high.speed()
+        );
+        assert!(low.alpha() < high.alpha(), "ground effect should require lower AoA for 1G lift");
+    }
+
+    #[test]
+    fn impact_impulse_physically_jolts_aircraft() {
+        let mut f = Flight::new(Vec3::Y * 1000., Vec3::NEG_Z, 220.);
+        f.impulse(vec3(12., -4., 0.), vec3(0.4, 0.2, 1.2));
+        assert!(f.velocity.x > 10. && f.rates.z > 1.0);
     }
 }

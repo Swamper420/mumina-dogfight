@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 
+use dogfight_rules::damage::bits;
 use dogfight_rules::flight::sound_speed;
 use dogfight_rules::message::{Sky, doing};
 use dogfight_rules::planes::plane;
@@ -22,8 +23,17 @@ impl Game {
     /// Nozzles, vapour and smoke of one plane.
     pub fn dress(&mut self, p: &Seen, number: u8, beams: &mut Vec<Beam>, dots: &mut Vec<Dot>, puff: bool) {
         let plane = plane(number);
+        let clock = (self.now / 1000.) as f32;
         let boost = p.doing & doing::BOOST != 0;
-        let heat = if boost { 1. } else { f32::from(p.throttle) / 100. * 0.12 };
+        let engine_hit = p.damage & bits::ENGINE != 0;
+        let sputter = if p.slot == self.me {
+            self.flight.sputter()
+        } else if engine_hit {
+            ((clock * 11.3 + f32::from(p.slot)).sin() * (clock * 4.7 + 1.1).sin()).max(0.) * 0.7
+        } else {
+            0.
+        };
+        let heat = (if boost { 1. } else { f32::from(p.throttle) / 100. * 0.12 }) * (1. - 0.55 * sputter);
         let back = p.turn * Vec3::Z;
         let sides: &[f32] = if plane.nozzle.x > 0. { &[1., -1.] } else { &[1.] };
         if heat > 0.2 {
@@ -36,9 +46,15 @@ impl Game {
         }
         let speed = p.velocity.length();
         let load = p.load;
-        let damp = damp(load, speed, p.at.y, self.gfx.air.mist.w);
+        let high_g = p.doing & doing::HIGH_G != 0;
+        let mut damp = damp(load, speed, p.at.y, self.gfx.air.mist.w);
+        if high_g {
+            // High-G / AoA-Drift pulls dramatic condensation sheets and strake vortices over the wings.
+            damp.sheet = (damp.sheet + 0.45).min(1.);
+            damp.tips = (damp.tips + 0.42).min(1.);
+            damp.roots = (damp.roots + 0.48).min(1.);
+        }
         let far = p.at.distance(self.camera.view.eye);
-        let clock = (self.now / 1000.) as f32;
         let seed = f32::from(p.slot) * 1.37 % 10.;
         let up = p.turn * Vec3::Y;
         let wing = surfaces::tip(number, plane, self.surfaces.of(p.slot));
@@ -112,8 +128,8 @@ impl Game {
                 }
             }
         }
-        if puff && p.health < 48 {
-            let bad = 1. - f32::from(p.health) / 48.;
+        if puff && (p.health < 48 || engine_hit) {
+            let bad = (1. - f32::from(p.health) / 48.).max(if engine_hit { 0.35 } else { 0. });
             let at = p.at + back * 3.;
             self.effects.smoke(
                 at,
@@ -123,7 +139,7 @@ impl Game {
                 0.13 - bad * 0.07,
                 0.35 + bad * 0.4,
             );
-            if p.health < 25 {
+            if p.health < 25 || (engine_hit && sputter > 0.35) {
                 self.effects.fire(at, p.velocity * 0.75, 1.5, 0.35);
             }
         }

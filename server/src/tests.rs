@@ -588,3 +588,31 @@ fn rwr_lock_warning_and_tactical_bonuses_work() {
     assert!(game.seats[0].score >= 175, "expected base 100 + FirstBlood 50 + GunKill 25, got {}", game.seats[0].score);
     assert!(heard().iter().any(|m| matches!(m, ToClient::Bonus { kind: Bonus::FirstBlood, points: 50 })));
 }
+
+#[test]
+fn damage_bits_sync_on_hits_and_evading_missiles_awards_bonus() {
+    let mut game = duel();
+    // Missile hits victim -> breaks structural surfaces and syncs damage bits.
+    game.hurt(1, 0, 65., Weapon::Missile, Some(vec3(500., 3000., 50.)));
+    assert_ne!(game.seats[1].damage.bits, 0);
+    let msgs = heard();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ToClient::Hurt { damage, newly_broken, .. } if *damage != 0 && *newly_broken != 0))
+    );
+    game.tell_world();
+    assert!(
+        heard()
+            .iter()
+            .any(|m| matches!(m, ToClient::World(w) if w.planes.iter().any(|p| p.slot == 1 && p.damage != 0)))
+    );
+
+    // Decoying a close missile with flares awards Evaded bonus.
+    let mut game = duel();
+    say(&mut game, 1, &ToServer::Missile { at: Some(1) });
+    for _ in 0..4 {
+        game.now += 500;
+        say(&mut game, 2, &ToServer::Flare);
+    }
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Bonus { kind: Bonus::Evaded, points: 30 })));
+}

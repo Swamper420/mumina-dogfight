@@ -1,6 +1,7 @@
 //! What both halves of Dogfight have to agree on. Forward is -z, up is +y, and all is in metres,
 //! seconds and radians.
 
+pub mod damage;
 pub mod debris;
 pub mod flight;
 pub mod land;

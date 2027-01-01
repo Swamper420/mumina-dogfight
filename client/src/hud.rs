@@ -2,6 +2,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use dogfight_rules::damage::bits;
 use dogfight_rules::flight::sound_speed;
 use dogfight_rules::maneuver::Status;
 use dogfight_rules::message::{Mode, Pilot, RADAR_HITS, RADAR_SITE, Stage, Weapon, Winner, doing};
@@ -304,9 +305,41 @@ impl Game {
             for k in 0..4 {
                 page.line(corner(k as f32), corner(k as f32 + 1.), 1.8, color);
             }
-            if locked && !((self.now / 160.) as u64).is_multiple_of(3) {
-                page.text(at + vec2(0., size + 16.), 15., Middle, color, Title, "LOCK");
+            if locked {
+                if self.lock_in_envelope {
+                    // Inner double brackets + pulsing SHOOT cue when inside high-probability kill envelope!
+                    let inner = size * 0.72;
+                    for k in 0..4 {
+                        let c = at + Vec2::from_angle(turn + k as f32 * PI / 2.) * inner;
+                        let n = at + Vec2::from_angle(turn + (k as f32 + 1.) * PI / 2.) * inner;
+                        page.line(c, n, 1.4, Color::ORANGE.fade(0.85));
+                    }
+                    if !((self.now / 130.) as u64).is_multiple_of(3) {
+                        page.text(at + vec2(0., size + 16.), 16., Middle, Color::RED, Title, "SHOOT");
+                    }
+                } else if !((self.now / 160.) as u64).is_multiple_of(3) {
+                    page.text(at + vec2(0., size + 16.), 15., Middle, color, Title, "LOCK");
+                }
+            } else if self.lock_slowed {
+                page.text(at + vec2(0., size + 15.), 11., Middle, Color::ORANGE.fade(0.85), Mono, "LOW SIG");
             }
+        }
+        // High-G / G-Limiter Override tactical indicator below reticle.
+        if self.flight.high_g() > 0.25 {
+            let over = self.flight.load() > self.plane().max_g + 0.3;
+            let label = if over {
+                "G-OVERRIDE"
+            } else if self.plane().vectors {
+                "AOA DRIFT"
+            } else {
+                "HIGH-G"
+            };
+            let tint = if over { Color::RED } else { Color::ORANGE };
+            let at = vec2(page.size.x / 2., page.size.y / 2. + 64.);
+            let wide = page.fonts.width(Title, label) * 14. + 18.;
+            page.panel(at - vec2(wide / 2., 13.), vec2(wide, 20.), Color::GLASS);
+            page.frame(at - vec2(wide / 2., 13.), vec2(wide, 20.), 1.2, tint.fade(0.92));
+            page.text(at + vec2(0., 2.), 14., Middle, tint, Title, label);
         }
     }
 
@@ -370,9 +403,64 @@ impl Game {
         };
         dial(page, middle.x - away, kmh, "KM/H", 20., 1.);
         dial(page, middle.x + away, height, "M", 20., -1.);
+
+        // Corner-speed sweet-spot bracket right on the airspeed ladder!
+        let corner = self.plane().corner_speed(height) * 3.6;
+        let corner_y = middle.y - (corner - kmh) / 20. * 13.;
+        if (corner_y - middle.y).abs() <= 92. {
+            let edge = middle.x - away + 50.;
+            let near = (kmh / corner - 1.).abs() < 0.06;
+            let tint = if near { Color::ORANGE } else { color.fade(0.9) };
+            page.line(vec2(edge + 12., corner_y - 6.), vec2(edge + 16., corner_y - 6.), 1.6, tint);
+            page.line(vec2(edge + 16., corner_y - 6.), vec2(edge + 16., corner_y + 6.), 1.6, tint);
+            page.line(vec2(edge + 12., corner_y + 6.), vec2(edge + 16., corner_y + 6.), 1.6, tint);
+        }
+
+        // Energy / speed-trend caret next to airspeed box (+ accelerating, - bleeding energy).
+        let trend = self.flight.energy_rate();
+        if trend.abs() > 1.8 {
+            let x = middle.x - away + 54.;
+            let len = (trend.abs() * 2.1).clamp(8., 58.);
+            let dy = if trend > 0. { -len } else { len };
+            let tint = if trend > 0. {
+                color.fade(0.9)
+            } else if trend < -14. {
+                Color::RED.fade(0.9)
+            } else {
+                Color::ORANGE.fade(0.9)
+            };
+            page.line(vec2(x, middle.y), vec2(x, middle.y + dy), 2.0, tint);
+            let tip = vec2(x, middle.y + dy);
+            let dir = if trend > 0. { 1. } else { -1. };
+            page.line(tip, tip + vec2(-4., dir * 5.), 1.8, tint);
+            page.line(tip, tip + vec2(4., dir * 5.), 1.8, tint);
+        }
+
         let load = self.flight.load();
-        let hard = if load > 7.5 { Color::ORANGE } else { color.fade(0.8) };
+        let over_rated = load > self.plane().max_g + 0.3 || load < self.plane().min_g - 0.2;
+        let hard = if over_rated {
+            Color::RED
+        } else if load > 7.5 || load < -2.0 {
+            Color::ORANGE
+        } else {
+            color.fade(0.8)
+        };
         page.text(vec2(middle.x - away - 42., middle.y + 34.), 13., Left, hard, Mono, &format!("G {load:.1}"));
+        // Pilot G-stamina bar appears dynamically whenever sustained high-G drains tolerance.
+        let g_tol = self.flight.g_tolerance();
+        if g_tol < 0.92 {
+            let bar_at = vec2(middle.x - away + 4., middle.y + 25.);
+            let bar_w = 38.;
+            let tint = if g_tol < 0.25 {
+                Color::RED
+            } else if g_tol < 0.55 {
+                Color::ORANGE
+            } else {
+                color
+            };
+            page.fill(bar_at, vec2(bar_w, 5.), Color::GLASS);
+            page.fill(bar_at, vec2(bar_w * g_tol, 5.), tint);
+        }
         // Lights up beyond the speed of sound.
         let mach = self.flight.speed() / sound_speed(height);
         let at = vec2(middle.x - away - 42., middle.y + 40.);
@@ -386,7 +474,6 @@ impl Game {
             page.text(at + vec2(0., 13.5), 13., Left, close, Mono, &text);
         }
         // The fastest instantaneous level turn is at corner speed.
-        let corner = self.plane().corner_speed(height) * 3.6;
         let near = (kmh / corner - 1.).abs() < 0.06;
         let tint = if near { Color::ORANGE } else { color.fade(0.8) };
         page.text(at + vec2(0., 33.), 13., Left, tint, Mono, &format!("CORNER {corner:.0}"));
@@ -401,6 +488,10 @@ impl Game {
         if ground < 600. {
             let low = if ground < 120. { Color::ORANGE } else { color.fade(0.8) };
             page.text(vec2(middle.x + away + 42., middle.y + 34.), 13., Right, low, Mono, &format!("R {ground:.0}"));
+            if ground < missile::NOE_ALTITUDE {
+                let tag = if self.flight.ground_effect() > 0.25 { "NOE  /  GND FX" } else { "NOE MASK" };
+                page.text(vec2(middle.x + away + 42., middle.y + 52.), 11., Right, color.fade(0.9), Mono, tag);
+            }
         }
         // Keep the compass on the ground track during a Cobra.
         let forward = self.flight.velocity;
@@ -487,6 +578,79 @@ impl Game {
         page.text(at + vec2(wide, 16.), 14., Right, color, Title, &state);
         if !self.touch && self.own_missile().is_some() {
             page.text(vec2(left, bottom - 86.), 13., Left, Color::ORANGE, Title, "HOLD Z  to see it hit");
+        }
+        if self.flight.damage.any() {
+            self.damage_schematic(page, vec2(left - 6., bottom - 224.), wide + 12.);
+        }
+    }
+
+    /// Crisp vector top-down fighter airframe & subsystem damage schematic.
+    fn damage_schematic(&self, page: &mut Page, at: Vec2, wide: f32) {
+        let dmg = self.flight.damage;
+        let blink = !((self.now / 200.) as u64).is_multiple_of(3);
+        let panel_h = 96.;
+        page.panel(at, vec2(wide, panel_h), Color::GLASS);
+        let border = if self.health < 35. { Color::RED.fade(0.8) } else { Color::ORANGE.fade(0.75) };
+        page.frame(at, vec2(wide, panel_h), 1.1, border);
+
+        // Top-down jet silhouette on the left side of the panel.
+        let c = at + vec2(52., panel_h * 0.52);
+        let hull_col = if self.health < 30. {
+            Color::RED
+        } else if self.health < 65. {
+            Color::ORANGE
+        } else {
+            Color::HUD
+        };
+        let part_col = |flag: u8| {
+            if dmg.has(flag) { if blink { Color::RED } else { Color::RED.fade(0.35) } } else { Color::HUD.fade(0.9) }
+        };
+        // Fuselage spine + nose cone.
+        page.line(c + vec2(0., -36.), c + vec2(-6., -16.), 1.6, hull_col);
+        page.line(c + vec2(0., -36.), c + vec2(6., -16.), 1.6, hull_col);
+        page.line(c + vec2(-6., -16.), c + vec2(-7., 22.), 1.6, hull_col);
+        page.line(c + vec2(6., -16.), c + vec2(7., 22.), 1.6, hull_col);
+        page.line(c + vec2(-7., 22.), c + vec2(7., 22.), 1.4, hull_col);
+        // Inner wings.
+        page.line(c + vec2(-6., -8.), c + vec2(-22., 4.), 1.8, hull_col);
+        page.line(c + vec2(-7., 10.), c + vec2(-22., 10.), 1.8, hull_col);
+        page.line(c + vec2(6., -8.), c + vec2(22., 4.), 1.8, hull_col);
+        page.line(c + vec2(7., 10.), c + vec2(22., 10.), 1.8, hull_col);
+        // Outer wingtips (left/right).
+        let ltip = part_col(bits::LEFT_TIP);
+        page.line(c + vec2(-22., 4.), c + vec2(-36., 11.), 2.2, ltip);
+        page.line(c + vec2(-36., 11.), c + vec2(-22., 10.), 1.8, ltip);
+        let rtip = part_col(bits::RIGHT_TIP);
+        page.line(c + vec2(22., 4.), c + vec2(36., 11.), 2.2, rtip);
+        page.line(c + vec2(36., 11.), c + vec2(22., 10.), 1.8, rtip);
+        // Stabilizers.
+        let lstab = part_col(bits::LEFT_STAB);
+        page.line(c + vec2(-7., 18.), c + vec2(-21., 27.), 2.0, lstab);
+        page.line(c + vec2(-21., 27.), c + vec2(-7., 26.), 1.6, lstab);
+        let rstab = part_col(bits::RIGHT_STAB);
+        page.line(c + vec2(7., 18.), c + vec2(21., 27.), 2.0, rstab);
+        page.line(c + vec2(21., 27.), c + vec2(7., 26.), 1.6, rstab);
+        // Vertical tail fins.
+        page.line(c + vec2(-5., 14.), c + vec2(-7., 31.), 2.4, part_col(bits::LEFT_FIN));
+        page.line(c + vec2(5., 14.), c + vec2(7., 31.), 2.4, part_col(bits::RIGHT_FIN));
+        // Engine nozzle core.
+        let eng_col = if dmg.has(bits::ENGINE) { if blink { Color::ORANGE } else { Color::RED } } else { Color::HUD };
+        page.disc(c + vec2(0., 26.), 4.2, eng_col);
+
+        // Subsystem status readout on the right side of the panel.
+        let tx = at.x + 104.;
+        page.text(vec2(tx, at.y + 18.), 12., Left, Color::ORANGE, Title, "AIRFRAME");
+        let rows = [
+            ("WINGS", dmg.has(bits::LEFT_TIP | bits::RIGHT_TIP), "DRIFT"),
+            ("TAIL", dmg.has(bits::LEFT_FIN | bits::RIGHT_FIN | bits::LEFT_STAB | bits::RIGHT_STAB), "UNSTAB"),
+            ("ENG", dmg.has(bits::ENGINE), "FAULT"),
+            ("HYD", dmg.has(bits::HYDRAULICS), "SLOW"),
+        ];
+        for (i, (name, bad, warn_word)) in rows.into_iter().enumerate() {
+            let ry = at.y + 36. + i as f32 * 16.;
+            page.text(vec2(tx, ry), 11., Left, Color::DIM, Mono, name);
+            let (word, col) = if bad { (warn_word, Color::RED) } else { ("OK", Color::HUD.fade(0.85)) };
+            page.text(vec2(at.x + wide - 10., ry), 11., Right, col, Mono, word);
         }
     }
 
@@ -608,6 +772,25 @@ impl Game {
         }
         if self.stalls() {
             warn(page, "STALL", Color::ORANGE);
+        }
+        if self.flight.gloc() {
+            warn(page, "BLACKOUT  -  G-LOC", Color::RED);
+        } else if self.flight.g_tolerance() < 0.25 {
+            warn(page, "G-LOC  UNLOAD", Color::RED);
+        }
+        if self.flight.redout() > 0.55 {
+            warn(page, "REDOUT", Color::RED);
+        }
+        if self.flight.load() > self.plane().max_g + 0.5 {
+            warn(page, "OVER-G", if self.flight.over_g_stress() > 0.55 { Color::RED } else { Color::ORANGE });
+        }
+        if let Some((text, left)) = self.news.caution {
+            let fade = (left * 1.5).min(1.);
+            let wide = page.fonts.width(Title, text) * 16. + 28.;
+            let cy = middle.y - 134.;
+            page.panel(vec2(middle.x - wide / 2., cy - 17.), vec2(wide, 25.), Color::GLASS.fade(fade));
+            page.frame(vec2(middle.x - wide / 2., cy - 17.), vec2(wide, 25.), 1.3, Color::ORANGE.fade(fade));
+            page.text(vec2(middle.x, cy), 16., Middle, Color::ORANGE.fade(fade), Title, text);
         }
         let repaired = self.planes.iter().any(|p| p.slot == self.me && p.doing & doing::REPAIR != 0);
         if repaired {

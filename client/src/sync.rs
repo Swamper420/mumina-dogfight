@@ -22,6 +22,7 @@ pub struct Seen {
     pub doing: u8,
     pub throttle: u8,
     pub health: u8,
+    pub damage: u8,
     /// On their racks.
     pub missiles: u8,
 }
@@ -112,6 +113,7 @@ impl Sync {
                 doing: to.doing,
                 throttle: to.throttle,
                 health: to.health,
+                damage: to.damage,
                 missiles: to.missiles,
             }
         };
@@ -147,6 +149,7 @@ mod tests {
                 doing: 0,
                 throttle: 100,
                 health: 100,
+                damage: 0,
                 missiles: 4,
             }],
             missiles: Vec::new(),

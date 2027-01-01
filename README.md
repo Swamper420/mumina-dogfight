@@ -6,8 +6,10 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 
 **[Download dogfight.mgame](https://github.com/Swamper420/mumina-dogfight/releases/latest/download/dogfight.mgame)** or [watch the trailer](https://swamper420.github.io/Mumina/#dogfight) first.
 
-- Twelve planes with guns, guided missiles and flares, including the F-16C Viper, F-35A Lightning II, JAS 39 Gripen, F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57, each in authentic operator camouflage
+- Twelve planes with guns, guided missiles and flares, including the F-16C Viper, F-35A Lightning II, JAS 39 Gripen, F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57, each in 1:1 real-world PBR operator camouflage with national insignia
+- Rewritten damage-reactive flight physics: lost wingtips, fins, stabilizers, engine hits and hydraulic damage physically alter lift, roll trim, yaw stability, thrust and response; hold airbrake + pull for High-G / G-limiter override (11–12+ G) with G-LOC blackout, redout and over-G airframe stress
 - Dynamic structural breakdown: struck aircraft shear off wingtips, fins and stabilizers in flight and shatter into real 3D airframe sections when destroyed; towns, hangars, wind turbines, parked jets and the Strike radar site break apart under fire
+- High-definition real-world maps (Toholampi and Ylitornio-Aavasaksa) with sub-texel highways, parcel farmland, Nordic rivers, boreal forest floors and timber villages
 - Teams, everyone for themselves, or Strike with an airfield radar to attack or defend
 - Day, sunset, night, storm, winter and misty mornings, with clouds to hide in
 - Fog that gathers in the valleys and swirls behind low planes, and vapour that bursts over the wings in hard turns
@@ -79,7 +81,7 @@ Roll to the side and pull to turn. A bank tilts the lift sideways, so pull enoug
 | W | gas |
 | Shift | afterburner |
 | J | start the aircraft’s maneuver, press again to cancel |
-| S, Ctrl | airbrake, to shed speed |
+| S, Ctrl | airbrake; hold with pitch pull for High-G / G-limiter override |
 | Space | gun |
 | Enter, F, R | missile |
 | X, C, G | flares, against a missile behind you |

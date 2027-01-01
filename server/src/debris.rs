@@ -36,7 +36,7 @@ impl Dogfight {
                 if hits > 0. && self.dice.roll() < hits {
                     let hard = ((velocity - wreck.cloud.velocity).length() / 200.).clamp(0.75, 1.5);
                     let amount = DAMAGE * (1. + self.dice.roll()) * hard;
-                    self.scrap(i, wreck.by, amount);
+                    self.scrap(i, wreck.by, amount, wreck.cloud.at);
                 }
             }
         }
@@ -46,17 +46,37 @@ impl Dogfight {
     }
 
     /// A piece hits a plane. Only an enemy who made the wreck gets anything for it.
-    fn scrap(&mut self, i: usize, by: Option<Slot>, amount: f32) {
+    fn scrap(&mut self, i: usize, by: Option<Slot>, amount: f32, wreck_at: Vec3) {
         if !self.fighting() {
             return;
         }
         let by = by.and_then(|by| self.seat(by)).filter(|by| self.enemies(&self.seats[*by], &self.seats[i]));
         let by = by.or_else(|| self.blamed(i));
+        let seed = self.dice.roll().to_bits() ^ self.now ^ u32::from(self.seats[i].slot);
+        let now = self.now;
         let seat = &mut self.seats[i];
+        let to_hit = (wreck_at - seat.place(now)).normalize_or(Vec3::NEG_Z);
+        let local_dir = (seat.flight.turn.inverse() * to_hit).normalize_or(Vec3::NEG_Z);
         seat.health -= amount * dogfight_rules::planes::plane(seat.plane).armor;
+        let newly_broken = seat.damage.inflict(local_dir, seat.health, true, seed);
+        seat.flight.damage = seat.damage;
+        if seat.brain.is_some() {
+            seat.flight.impulse(-to_hit * 8., glam::vec3(local_dir.y * 0.3, -local_dir.x * 0.3, local_dir.x * 0.8));
+        }
         let health = seat.health.max(0.).ceil() as u8;
+        let damage = seat.damage.bits;
         if let Some(id) = seat.player {
-            send(To::One(id), &ToClient::Hurt { by: None, health, weapon: Weapon::Debris });
+            send(
+                To::One(id),
+                &ToClient::Hurt {
+                    by: None,
+                    health,
+                    damage,
+                    newly_broken,
+                    weapon: Weapon::Debris,
+                    from: Some(wreck_at),
+                },
+            );
         }
         if seat.health <= 0. {
             self.down(i, by, Weapon::Debris);

@@ -78,8 +78,9 @@ impl Camera {
         // A little late, so that rolling can be seen.
         self.up = up.lerp(vertical, towards(7.5, seconds)).normalize_or(vertical);
         let boost = (flight.power - 1.).max(0.);
-        let goal = 1.02 + 0.20 * boost + 0.10 * ((flight.speed() - 250.) / 200.).clamp(0., 1.);
-        self.fov += (goal - self.fov) * towards(2.2, seconds);
+        let high_g = flight.high_g();
+        let goal = 1.02 + 0.20 * boost + 0.08 * high_g + 0.10 * ((flight.speed() - 250.) / 200.).clamp(0., 1.);
+        self.fov += (goal - self.fov) * towards(2.5, seconds);
         let sway = self.shake.ride(flight, rough, seconds);
         let (shift, turn) = (sway.shift * self.strength, sway.turn * self.strength);
         if self.inside {
@@ -89,7 +90,7 @@ impl Camera {
             self.view.eye += flight.turn * (shift * 0.16).clamp_length_max(0.22);
         } else {
             let tilt = self.up.lerp(vertical, 0.2);
-            let back = long * (0.98 + 0.16 * boost + 0.53 * swing);
+            let back = long * (0.98 + 0.16 * boost + 0.14 * high_g + 0.53 * swing);
             let mut eye = flight.at - d * back + self.up * (long * 0.235);
             eye.y = eye.y.max(ground + 2.5);
             self.look(eye, d - self.up * 0.02, tilt);

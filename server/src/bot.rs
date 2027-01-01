@@ -1,8 +1,9 @@
 //! Pilots without a player.
 
-use dogfight_rules::flight::{Stick, steer};
+use dogfight_rules::damage::bits;
+use dogfight_rules::flight::{Env, Stick, steer};
 use dogfight_rules::maneuver::{Maneuver, Status};
-use dogfight_rules::message::{Mode, RADAR_SITE, Slot, doing};
+use dogfight_rules::message::{Mode, RADAR_SITE, Sky, Slot, doing};
 use dogfight_rules::planes::plane;
 use dogfight_rules::{Random, gun, lead, missile, smooth};
 use glam::{Vec3, vec3};
@@ -148,7 +149,9 @@ impl Brain {
                     .filter(|s| s.alive && s.team == me.team && s.brain.is_some() && s.missiles >= 1.)
                     .count()
                     < 2);
-        let retreat = !raid && skill >= 1. && me.health < 34. && self.breaking <= 0.;
+        let damaged_badly = me.damage.has(bits::ENGINE) || me.damage.lost_surfaces() >= 2;
+        let retreat =
+            !raid && skill >= 1. && (me.health < 34. || (damaged_badly && me.health < 55.)) && self.breaking <= 0.;
         if raid {
             let radar = game.settings.map.layout().radar();
             let delta = radar - at;
@@ -217,8 +220,19 @@ impl Brain {
                 self.burst = 0.;
             }
             let sight = place - at;
-            if far > 500. && far < missile::RANGE && forward.angle_between(sight) < missile::CONE && clear {
-                self.lock += seconds;
+            let foe_plane = dogfight_rules::planes::plane(foe.plane);
+            let foe_agl = (place.y - game.land.surface(place)).max(0.);
+            let rate = missile::lock_rate(
+                far,
+                sight,
+                foe.flight.forward(),
+                foe.doing & doing::BOOST != 0,
+                foe_plane.stealth,
+                foe_agl,
+                place.y,
+            );
+            if far > 500. && rate > 0. && forward.angle_between(sight) < missile::CONE && clear {
+                self.lock += seconds * rate;
                 if self.lock > 0.25 && me.missiles >= 1. {
                     locking = Some(foe.slot);
                 }
@@ -229,6 +243,15 @@ impl Brain {
                 }
             } else {
                 self.lock = 0.;
+            }
+            // Skilled pilots can tap High-G drift in a close turning merge to swing their nose inside.
+            if skill >= 1.
+                && far < 900.
+                && off > 0.75
+                && me.flight.speed() > plane.stall_speed(at.y) * 1.45
+                && self.breaking <= 0.
+            {
+                stick.brake = true;
             }
             // Skilled Sukhoi bots can pull a Cobra in a close merge.
             if skill >= 1.
@@ -333,8 +356,12 @@ impl Brain {
         steer(&me.flight, aim, &mut stick);
         let limit = (0.72 + 0.12 * skill) * smooth(0.42, 0.82, energy) + danger;
         stick.pitch = stick.pitch.clamp(-limit, limit);
-        let height = at.y - game.land.surface(at);
+        let height = (at.y - game.land.surface(at)).max(0.);
+        let sky = game.settings.sky.in_round(game.round);
+        let turbulence = if sky == Sky::Storm { 0.45 } else { 0.05 };
+        let env = Env { agl: height, turbulence };
         let seat = &mut game.seats[i];
+        seat.flight.damage = seat.damage;
         if danger > 0.2 && seat.flight.status(plane, height, 22.) == Status::Active {
             // Abort maneuver immediately if getting close to terrain.
             seat.flight.toggle(plane, height, 22., 0.);
@@ -348,12 +375,13 @@ impl Brain {
         let mut braking = stick.brake;
         // Two steps keep it steady when the server is slow.
         for _ in 0..2 {
-            let applied = seat.flight.step(plane, &stick, seconds / 2.);
+            let applied = seat.flight.step_env(plane, &stick, env, seconds / 2.);
             boosts = applied.boost;
             braking = applied.brake;
         }
         let maneuvering = seat.flight.status(plane, height, 22.) == Status::Active;
-        if maneuvering {
+        let high_g = seat.flight.high_g() > 0.25;
+        if maneuvering || high_g {
             seat.maneuver_until = game.now + 2_500;
         }
         seat.load = seat.flight.load();
@@ -363,7 +391,8 @@ impl Brain {
         seat.doing = (u8::from(boosts) * doing::BOOST)
             | (u8::from(fire) * doing::FIRE)
             | (u8::from(braking) * doing::BRAKE)
-            | (u8::from(maneuvering) * doing::MANEUVER);
+            | (u8::from(maneuvering) * doing::MANEUVER)
+            | (u8::from(high_g) * doing::HIGH_G);
         acts
     }
 }

@@ -202,7 +202,17 @@ fn water(toward: vec3f) -> vec3f {
     var inner = vec3f(0.0055, 0.040, 0.074) * (0.40 * s.dim.rgb + 0.75 * sun * day);
     inner += vec3f(0.010, 0.120, 0.105) * sun * day * lift * (0.16 + 0.55 * through) * (1. - 0.7 * smoothstep(300., 5000., far));
     var c = mix(inner, bottom * light, clear);
-    if valley() { c = vec3f(0.012, 0.047, 0.049) * (s.dim.rgb * 0.6 + sun * day * 0.65); }
+    if valley() {
+        // Real Nordic river (Torne / Lestijoki): shallow amber-pebble banks deepening to cold boreal teal.
+        let bank_near = textureSampleLevel(relief, once, map, 1.).b;
+        let bank_wide = textureSampleLevel(relief, once, map, 2.).b;
+        let shallow_r = smoothstep(0.06, 0.34, mix(bank_near, bank_wide, 0.45));
+        let pebbles = vec3f(0.24, 0.19, 0.11) * (0.75 + 0.50 * puff(vec3f(p.xz / 9., 0.31)));
+        let deep_river = vec3f(0.010, 0.044, 0.052);
+        let tannin_edge = mix(vec3f(0.048, 0.072, 0.046), pebbles * 0.45, smoothstep(0.45, 0.95, shallow_r));
+        let river_col = mix(deep_river, tannin_edge, shallow_r * 0.85);
+        c = river_col * (s.dim.rgb * 0.65 + sun * day * 0.72);
+    }
 
     // ---- What it mirrors ----
     var m = reflect(d, normalize(vec3f(n.x, n.y * 1.25, n.z)));
@@ -253,6 +263,12 @@ fn water(toward: vec3f) -> vec3f {
         let holes = smoothstep(0.32, 0.78, lace * 0.65 + fine * 0.45 + wash * 0.35);
         foam = max(foam, smoothstep(9., 1.5, shallow) * wash * holes);
         foam = max(foam, smoothstep(1.3, 0.1, shallow) * (0.35 + 0.65 * holes));
+    }
+    if valley() && inside {
+        // Subtle riverbank lapping foam & downstream current ribbons along shallow Nordic shores.
+        let bank_edge = smoothstep(0.14, 0.32, textureSampleLevel(relief, once, map, 1.).b);
+        let ripple_flow = puff(vec3f(p.xz / vec2f(14., 38.) + vec2f(0., s.eye.w * 0.06), 0.52));
+        foam = max(foam, bank_edge * smoothstep(0.40, 0.76, fine * 0.6 + ripple_flow * 0.55) * 0.42);
     }
     if carriers() {
         foam = max(foam, max(wake(p.xz, s.bases[0].xy, s.bases[0].z), wake(p.xz, s.bases[1].xy, s.bases[1].z)));

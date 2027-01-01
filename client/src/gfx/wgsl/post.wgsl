@@ -302,10 +302,16 @@ fn grain(at: vec2f) -> vec3f {
     let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     let edge = length(from_middle * vec2f(1.05, 1.));
     c *= 1. - smoothstep(0.36, 0.95, edge) * 0.58;
-    // The blood leaves the head, or fills the eyes.
-    let tunnel = smoothstep(0.75 - s.mood.x * 0.75, 1.0 - s.mood.x * 0.45, edge * 1.25);
-    c = mix(c, vec3f(grey) * 0.25 * (1. - tunnel), clamp(s.mood.x * (0.4 + tunnel), 0., 1.));
-    c = mix(c, vec3f(0.62, 0.02, 0.0), clamp(s.mood.y * smoothstep(0.28, 1.0, edge), 0., 0.55));
+    // Positive-G grey-out -> closing peripheral tunnel -> pitch-black G-LOC blackout.
+    let g_fade = clamp(s.mood.x, 0., 1.);
+    let tunnel = smoothstep(0.76 - g_fade * 0.78, 1.02 - g_fade * 0.56, edge * 1.28);
+    let black = smoothstep(0.68, 0.98, g_fade);
+    let desat = mix(c, vec3f(grey) * 0.42, clamp(g_fade * 1.15, 0., 1.));
+    c = mix(desat, vec3f(0.008), clamp(max(tunnel * g_fade, black), 0., 0.99));
+    // Negative-G redout & combat wound crimson wash.
+    let r_fade = clamp(s.mood.y, 0., 1.);
+    let red_edge = smoothstep(0.24 - r_fade * 0.22, 0.95, edge);
+    c = mix(c, vec3f(0.58, 0.018, 0.008), clamp(r_fade * (0.28 + 0.72 * red_edge), 0., 0.78));
     let now = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     // Strongest in dark greys, little of it in bright light.
     c += grain(in.at.xy) * 0.045 * sqrt(max(c, vec3f(0.0006))) * (1. - 0.62 * smoothstep(0.1, 0.9, now)) * (1. + 0.5 * s.mood.w);

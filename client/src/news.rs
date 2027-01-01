@@ -27,6 +27,8 @@ pub struct News {
     pub shout: Option<(String, String, f32)>,
     /// Tactical combat bonus badge shown under the shout (label, seconds left).
     pub bonus: Option<(String, f32)>,
+    /// Short cockpit damage caution banner (label, seconds left).
+    pub caution: Option<(&'static str, f32)>,
     /// Seconds to show that we hit something, and whether it was a heavy (missile/kill) hit.
     pub hit: f32,
     pub hit_heavy: bool,
@@ -75,6 +77,10 @@ impl News {
             bonus.1 -= seconds;
         }
         self.bonus.take_if(|bonus| bonus.1 <= 0.);
+        if let Some(caution) = &mut self.caution {
+            caution.1 -= seconds;
+        }
+        self.caution.take_if(|caution| caution.1 <= 0.);
         if let Some(from) = &mut self.hurt_from {
             from.1 -= seconds;
         }
@@ -210,6 +216,7 @@ impl Game {
             Bonus::Savior => "SAVIOR",
             Bonus::Bounty => "ACE BOUNTY",
             Bonus::RadarHit => "RADAR HIT",
+            Bonus::Evaded => "MISSILE EVADED",
         };
         if kind == Bonus::RadarHit {
             self.news.shout("RADAR HIT", format!("+{points}"));

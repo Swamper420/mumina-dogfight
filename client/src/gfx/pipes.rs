@@ -21,7 +21,7 @@ const SHADOW_SIDE: u32 = 1536;
 /// The same number is in `common.wgsl`.
 pub const WIDE_SHADOW_SIDE: u32 = 2048;
 const MOST_PIECES: usize = 2048;
-pub const MOST_WOODS: usize = 1024;
+pub const MOST_WOODS: usize = 1536;
 
 pub struct Pipes {
     pub scene: wgpu::Buffer,

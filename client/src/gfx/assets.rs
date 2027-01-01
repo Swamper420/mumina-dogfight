@@ -861,12 +861,22 @@ pub fn relief(land: &Land) -> Picture {
     let mut rgba = Vec::with_capacity(n * n * 4);
     for j in 0..n {
         let (above, below) = (j.saturating_sub(1) * n, (j + 1).min(n - 1) * n);
+        let row = j * n;
         for i in 0..n {
             let (left, right) = (i.saturating_sub(1), (i + 1).min(n - 1));
-            let dx = (h[j * n + left] - h[j * n + right]) / (2. * cell);
-            let dz = (h[above + i] - h[below + i]) / (2. * cell);
+            // 3x3 Sobel gradient kernel produces smoother, higher-definition normals on valley slopes.
+            let tl = h[above + left];
+            let tc = h[above + i];
+            let tr = h[above + right];
+            let ml = h[row + left];
+            let mr = h[row + right];
+            let bl = h[below + left];
+            let bc = h[below + i];
+            let br = h[below + right];
+            let dx = ((tl + 2. * ml + bl) - (tr + 2. * mr + br)) / (8. * cell);
+            let dz = ((tl + 2. * tc + tr) - (bl + 2. * bc + br)) / (8. * cell);
             let up = 1. / (dx * dx + dz * dz + 1.).sqrt();
-            let here = h[j * n + i];
+            let here = h[row + i];
             let byte = |v: f32| (v.clamp(0., 1.) * 255. + 0.5) as u8;
             let normal = [byte(dx * up * 0.5 + 0.5), byte(dz * up * 0.5 + 0.5)];
             if let Some(survey) = &survey {

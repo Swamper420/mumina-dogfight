@@ -82,13 +82,24 @@ pub fn stand(land: &Land, models: &[Model]) -> Vec<(usize, Thing)> {
     all.push(block(tower, field, vec3(9., 31., 9.), vec3(0.55, 0.54, 0.5), 9.));
     all.push(block(tower + Vec3::Y * 31., field, vec3(14., 6., 14.), vec3(0.09, 0.11, 0.12), 9.5));
 
-    let walls = [
-        vec3(0.62, 0.56, 0.46),
-        vec3(0.55, 0.40, 0.30),
-        vec3(0.66, 0.65, 0.62),
-        vec3(0.42, 0.44, 0.47),
-        vec3(0.60, 0.50, 0.34),
-    ];
+    let walls = if land.map == Map::Island {
+        [
+            vec3(0.62, 0.56, 0.46),
+            vec3(0.55, 0.40, 0.30),
+            vec3(0.66, 0.65, 0.62),
+            vec3(0.42, 0.44, 0.47),
+            vec3(0.60, 0.50, 0.34),
+        ]
+    } else {
+        // Authentic Finnish / Swedish valley timber colors: punamulta red, ochre yellow, white, slate-blue, pine.
+        [
+            vec3(0.46, 0.11, 0.075),
+            vec3(0.62, 0.46, 0.17),
+            vec3(0.68, 0.67, 0.63),
+            vec3(0.34, 0.41, 0.48),
+            vec3(0.38, 0.27, 0.18),
+        ]
+    };
     if land.map == Map::Aavasaksa {
         // The Torne crossing, from Finlandsvägen to Tullitie. Deck and concrete piers.
         let bridge = Quat::from_rotation_y(-0.314);
