@@ -11,6 +11,7 @@ use glam::{Vec3, vec3};
 use crate::effects::vapour::{collar, damp};
 use crate::effects::{Bead, flame};
 use crate::game::Game;
+use crate::gfx::assets::{BREAKABLE, PART_LEFT_TIP, PART_RIGHT_TIP};
 use crate::gfx::{Beam, Dot};
 use crate::sound::Cue;
 use crate::surfaces;
@@ -41,7 +42,11 @@ impl Game {
         let seed = f32::from(p.slot) * 1.37 % 10.;
         let up = p.turn * Vec3::Y;
         let wing = surfaces::tip(number, plane, self.surfaces.of(p.slot));
-        for (i, side) in [(0, 1.), (1, -1.)] {
+        let broken = self.broken.get(&p.slot).copied().unwrap_or(0);
+        for (i, side, tip_part) in [(0, 1., PART_RIGHT_TIP), (1, -1., PART_LEFT_TIP)] {
+            if broken & (1 << tip_part) != 0 {
+                continue;
+            }
             let tip = p.at + p.turn * (wing * vec3(side, 1., 1.));
             // Lift pushes the air down, and the two vortices swing around each other.
             let swing = clock * 5.5 + side + seed;
@@ -62,12 +67,12 @@ impl Game {
         }
         let inside = self.inside() && p.slot == self.me;
         if !inside {
-            self.night_lights(p, wing, plane.nozzle.z, dots);
+            self.night_lights(p, wing, plane.nozzle.z, broken, dots);
         }
-        if !inside && damp.roots > 0.04 && load > 0. && far < 900. {
+        if damp.roots > 0.04 && load > 0. && far < 900. {
             self.effects.strakes(plane, p.at, p.turn, damp.roots, clock, seed);
         }
-        if !inside && far < 1800. {
+        if far < 1800. {
             // Air that hits the wings this hard never flows evenly.
             let shakes = (clock * 23. + seed).sin() * (clock * 14.3 + seed * 2.).sin();
             let press = damp.sheet * (1. + 0.14 * shakes);
@@ -76,7 +81,7 @@ impl Game {
                 self.effects.sheet(p.at, p.turn, wing, press, side, seed);
             }
             let ring = collar(speed, p.at.y);
-            if ring > 0.02 {
+            if !inside && ring > 0.02 {
                 self.effects.collar(p.at, p.turn, -plane.nose * 2., ring, seed);
             }
         }
@@ -90,6 +95,22 @@ impl Game {
             let at = at.with_y(self.gfx.land.surface(at) + 0.5);
             let snow = self.gfx.sky() == Sky::Winter;
             self.effects.kick_up(at, p.velocity, smooth(30., 6., p.at.y - ground), snow);
+        }
+        if puff && broken != 0 {
+            // Smoke and embers pour directly from the torn wing/fin stumps!
+            let idx = usize::from(number).min(self.gfx.parts.len() - 1);
+            let mut emitted = 0;
+            for &part_idx in &BREAKABLE {
+                if broken & (1 << part_idx) != 0 && emitted < 2 {
+                    let seam = self.gfx.parts[idx][part_idx].seam;
+                    let at = p.at + p.turn * seam;
+                    self.effects.smoke(at, p.velocity * 0.16, 0.95, 2.0, 0.14, 0.42);
+                    if p.health < 40 {
+                        self.effects.fire(at, p.velocity * 0.68, 0.9, 0.22);
+                    }
+                    emitted += 1;
+                }
+            }
         }
         if puff && p.health < 48 {
             let bad = 1. - f32::from(p.health) / 48.;
@@ -109,12 +130,17 @@ impl Game {
     }
 
     /// Red on the left wing, green on the right one, white at the back, and flashes on both wings.
-    fn night_lights(&self, p: &Seen, wing: Vec3, back: f32, dots: &mut Vec<Dot>) {
+    fn night_lights(&self, p: &Seen, wing: Vec3, back: f32, broken: u16, dots: &mut Vec<Dot>) {
         let eye = self.camera.view.eye;
         let dark = 0.35 + 0.65 * self.gfx.air.sunlight.w;
         let phase = ((self.now / 1250.) as f32 + f32::from(p.slot) * 0.37).fract();
         let flash = phase < 0.045 || (0.12..0.165).contains(&phase);
-        for (side, color) in [(-1., vec3(5., 0.25, 0.15)), (1., vec3(0.2, 4.2, 1.1))] {
+        for (side, color, tip_part) in
+            [(-1., vec3(5., 0.25, 0.15), PART_LEFT_TIP), (1., vec3(0.2, 4.2, 1.1), PART_RIGHT_TIP)]
+        {
+            if broken & (1 << tip_part) != 0 {
+                continue;
+            }
             let tip = p.at + p.turn * (wing * vec3(side, 1., 1.) + vec3(side * 0.12, 0., 0.));
             lamp(dots, eye, tip, color * dark * 0.8, 0.30, 3800.);
             if flash {

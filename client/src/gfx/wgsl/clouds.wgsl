@@ -235,7 +235,7 @@ fn clouds(uv: vec2f, depth: f32, grain: f32) -> vec4f {
             let lit = dot(exp(-shade * vec3f(1.25, 0.42, 0.13)), phase);
             // Edges are darker away from the sun, where little light has turned around yet.
             let powder = mix(1. - exp(-dense * 6. - 0.3), 1., max(turned, 0.));
-            let c = s.sunlight.rgb * lit * powder + mix(vec3f(0.20, 0.25, 0.34), vec3f(0.48, 0.57, 0.72), h) * 0.72 * s.dim.rgb + BOLT * s.core.w * (0.5 + h);
+            let c = s.sunlight.rgb * lit * powder + mix(vec3f(0.20, 0.25, 0.34), vec3f(0.48, 0.57, 0.72), h) * 0.72 * s.dim.rgb + BOLT * s.core.w * (0.5 + h) + select(vec3f(0.), lamplight(d * far, vec3f(0.)) * 1.15, s.extra.y > 0. && far < 2500.);
             let kept = exp(-dense * step_ * 0.0125);
             let took = through * (1. - kept);
             light += c * took;
@@ -281,7 +281,7 @@ fn distance_at(q: vec2i, size: vec2f) -> f32 {
         let there = distance_at(q, size);
         let w = 1. / (0.02 + abs(there - near) / min(there, near)) + 1e-5;
         let open = textureLoad(opens, q, 0).r;
-        sum += textureLoad(small, q, 0) * vec4f(1., 1., 1., mix(1., open, 0.9)) * w;
+        sum += textureLoad(small, q, 0) * vec4f(1., 1., 1., mix(1., open, 0.65)) * w;
         total += w;
     }
     return sum / total;

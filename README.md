@@ -6,7 +6,8 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 
 **[Download dogfight.mgame](https://github.com/Swamper420/mumina-dogfight/releases/latest/download/dogfight.mgame)** or [watch the trailer](https://swamper420.github.io/Mumina/#dogfight) first.
 
-- Twelve planes with guns, guided missiles and flares, including the F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57
+- Twelve planes with guns, guided missiles and flares, including the F-16C Viper, F-35A Lightning II, JAS 39 Gripen, F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57, each in authentic operator camouflage
+- Dynamic structural breakdown: struck aircraft shear off wingtips, fins and stabilizers in flight and shatter into real 3D airframe sections when destroyed; towns, hangars, wind turbines, parked jets and the Strike radar site break apart under fire
 - Teams, everyone for themselves, or Strike with an airfield radar to attack or defend
 - Day, sunset, night, storm, winter and misty mornings, with clouds to hide in
 - Fog that gathers in the valleys and swirls behind low planes, and vapour that bursts over the wings in hard turns
@@ -142,8 +143,8 @@ Press **J** or tap the named button on the right. Check the strip above the flar
 |---|---|---|
 | Su-35S, Su-57 | Cobra | Fly level at least 250 m above the ground. Brake to about 550 km/h and press J. The nose pitches up to about 110° relative to the flight path while the plane continues forward and slows sharply. Watch the angle of attack (AOA) and accelerate after recovery. |
 | F-22 Raptor | Power loop | Start level between 702 and 1152 km/h with 600 m of ground clearance, below 2600 m altitude and with at least 21 seconds of boost. The jet pulls through a vertical loop on afterburner. |
-| Eurofighter, Rafale, MiG-29, MiG-21 | Aileron roll | Roll through 360° at the aircraft’s available roll rate. Allow room to lose a little height. |
-| F-15, F-14, F-4, J-20, MiG-31 | Break | Bank hard and pull for a short turn. You take over still banked. |
+| Eurofighter, Rafale, F-16C, MiG-29, JAS 39 Gripen | Aileron roll | Roll through 360° at the aircraft’s available roll rate. Allow room to lose a little height. |
+| F-14, F-35A, J-20, MiG-31 | Break | Bank hard and pull for a short turn. You take over still banked. |
 
 For a roll or break, hold left or right when you press the button. With no input the jet follows your bank, defaulting to right when level. Both require 150 m of clearance. All moves require at least 1.5 times the current one-g stall speed. The Cobra’s upper limit is 648 km/h.
 
@@ -151,7 +152,7 @@ The [Sukhoi Cobra demonstration](https://saemobilus.sae.org/papers/analysis-su-2
 
 ## Flight model
 
-Players and bots use the same model. A plane has a nose and a direction of travel, and they are not the same. Lift comes from the angle of attack between them and grows until the wings stall, side force comes from sideslip, and thrust pushes along the nose. The stick talks to a flight computer, as in a modern jet: it asks for G at speed and for an angle of attack when slow, and the computer turns the nose to get it without exceeding the limits. Rolls go around the direction of travel. Rudders and tailplanes lose their grip as the air gets slow, but the F-22, Su-35S and Su-57 can still steer with their nozzles. The F-4, MiG-21, MiG-31 and F-14 rock from wing to wing near the stall. Drag increases with speed, with the square of lift at a given airspeed, and near the speed of sound. The Mach indicator, sonic boom and vapour cone use the local speed of sound.
+Players and bots use the same model. A plane has a nose and a direction of travel, and they are not the same. Lift comes from the angle of attack between them and grows until the wings stall, side force comes from sideslip, and thrust pushes along the nose. The stick talks to a flight computer, as in a modern jet: it asks for G at speed and for an angle of attack when slow, and the computer turns the nose to get it without exceeding the limits. Rolls go around the direction of travel. Rudders and tailplanes lose their grip as the air gets slow, but the F-22, Su-35S and Su-57 can still steer with their nozzles. The MiG-31 and F-14 rock from wing to wing near the stall. Drag increases with speed, with the square of lift at a given airspeed, and near the speed of sound. The Mach indicator, sonic boom and vapour cone use the local speed of sound.
 
 The menu shows peak instantaneous performance at sea level. In a coordinated level turn at speed `v` and load `n`, the rate in radians per second is `g × sqrt(n² − 1) / v`. The wings need enough airspeed to generate that load, as described in the [FAA Airplane Flying Handbook](https://www.faa.gov/sites/faa.gov/files/regulations_policies/handbooks_manuals/aviation/airplane_handbook/11_afh_ch10.pdf). For example, the game’s Su-35S can briefly turn at 27°/s at 670 km/h. Drag slows it down during the turn.
 

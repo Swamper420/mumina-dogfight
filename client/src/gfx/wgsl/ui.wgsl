@@ -25,12 +25,15 @@ struct Ink {
 
 @fragment fn ink(in: Ink) -> @location(0) vec4f {
     var a = in.color.a;
-    let letter = textureSampleLevel(letters, once, in.uv / vec2f(textureDimensions(letters)), 0.).r;
     if in.more.x > 1.5 {
-        // A line: distance from its middle and half its width.
-        a *= clamp(in.uv.y + 0.5 - abs(in.uv.x), 0., 1.);
+        // A line: distance from its middle and half its width, with crisp AA edge + subtle collimated glow.
+        let dist = abs(in.uv.x) - in.uv.y;
+        a *= clamp(0.5 - dist, 0., 1.);
+        let halo = clamp(1. - max(dist, 0.) * 0.45, 0., 1.) * in.color.a * 0.16;
+        return vec4f(in.color.rgb * (a + halo * 0.5), max(a, halo));
     } else if in.more.x > 0.5 {
         // A letter: `more.y` pixels on the screen for one of the atlas.
+        let letter = textureSampleLevel(letters, once, in.uv / vec2f(textureDimensions(letters)), 0.).r;
         let far = (letter - 0.502) * 10.08 * in.more.y;
         a *= clamp(far + 0.5, 0., 1.);
         // A dark rim keeps it readable over snow.

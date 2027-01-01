@@ -55,6 +55,260 @@ pub const PILOT: usize = CHUTE + 1;
 pub const HANGAR: usize = PILOT + 1;
 /// A leg with a wheel, in metres, from the ground up into the plane.
 pub const LEG: usize = HANGAR + 1;
+/// First-person fighter cockpit interior (glareshield, HUD mount, canopy bow, nose tip).
+pub const COCKPIT: usize = LEG + 1;
+/// Early-warning phased-array radar panel for the Strike radar site.
+pub const RADAR_PANEL: usize = COCKPIT + 1;
+/// First model index reserved for individual breakable aircraft structural parts.
+pub const PART_BASE: usize = RADAR_PANEL + 1;
+
+/// Number of anatomical structural parts each aircraft can break down into.
+pub const PARTS: usize = 10;
+pub const PART_CORE: usize = 0;
+pub const PART_NOSE: usize = 1;
+pub const PART_LEFT_WING: usize = 2;
+pub const PART_RIGHT_WING: usize = 3;
+pub const PART_LEFT_TIP: usize = 4;
+pub const PART_RIGHT_TIP: usize = 5;
+pub const PART_LEFT_FIN: usize = 6;
+pub const PART_RIGHT_FIN: usize = 7;
+pub const PART_LEFT_STAB: usize = 8;
+pub const PART_RIGHT_STAB: usize = 9;
+
+/// Peripheral aero-structures that can dynamically shear off in flight when struck.
+pub const BREAKABLE: [usize; 6] =
+    [PART_LEFT_TIP, PART_RIGHT_TIP, PART_LEFT_FIN, PART_RIGHT_FIN, PART_LEFT_STAB, PART_RIGHT_STAB];
+
+/// Model index for a single structural part of a given aircraft.
+#[must_use]
+pub const fn part_model(plane: usize, part: usize) -> usize {
+    PART_BASE + plane * PARTS + part
+}
+
+/// One structural sub-mesh inside an aircraft's contiguous vertex slice.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Part {
+    pub first: u32,
+    pub count: u32,
+    /// Local center of mass (metres) so detached pieces tumble around their own center.
+    pub pivot: glam::Vec3,
+    /// Local point on the tear seam (metres) where smoke/fire vents from a torn stump.
+    pub seam: glam::Vec3,
+}
+
+struct BreakPlanes {
+    nose_z: f32,
+    wing_root_x: f32,
+    wing_outer_x: f32,
+    fin_y: f32,
+    fin_z: f32,
+    stab_z: f32,
+    twin_fins: bool,
+    canards: bool,
+}
+
+/// Shared anatomical break planes (must match `tools/blender_jets.py::BREAK_PLANES`).
+const BREAK_PLANES: [BreakPlanes; PLANES.len()] = [
+    BreakPlanes {
+        nose_z: -2.00,
+        wing_root_x: 1.30,
+        wing_outer_x: 3.35,
+        fin_y: 0.72,
+        fin_z: 2.20,
+        stab_z: 4.10,
+        twin_fins: false,
+        canards: false,
+    }, // 0: F-16C
+    BreakPlanes {
+        nose_z: -2.10,
+        wing_root_x: 2.25,
+        wing_outer_x: 5.60,
+        fin_y: 0.85,
+        fin_z: 4.50,
+        stab_z: 5.05,
+        twin_fins: true,
+        canards: false,
+    }, // 1: F-14
+    BreakPlanes {
+        nose_z: -1.60,
+        wing_root_x: 1.35,
+        wing_outer_x: 3.95,
+        fin_y: 0.90,
+        fin_z: 2.00,
+        stab_z: -3.30,
+        twin_fins: false,
+        canards: true,
+    }, // 2: Eurofighter
+    BreakPlanes {
+        nose_z: -1.00,
+        wing_root_x: 1.45,
+        wing_outer_x: 4.15,
+        fin_y: 0.82,
+        fin_z: 2.00,
+        stab_z: -0.35,
+        twin_fins: false,
+        canards: true,
+    }, // 3: Rafale
+    BreakPlanes {
+        nose_z: -2.20,
+        wing_root_x: 1.65,
+        wing_outer_x: 3.85,
+        fin_y: 0.75,
+        fin_z: 3.20,
+        stab_z: 4.30,
+        twin_fins: true,
+        canards: false,
+    }, // 4: F-35A
+    BreakPlanes {
+        nose_z: -2.30,
+        wing_root_x: 1.65,
+        wing_outer_x: 4.05,
+        fin_y: 0.70,
+        fin_z: 3.20,
+        stab_z: 4.45,
+        twin_fins: true,
+        canards: false,
+    }, // 5: MiG-29
+    BreakPlanes {
+        nose_z: -1.70,
+        wing_root_x: 1.15,
+        wing_outer_x: 2.95,
+        fin_y: 0.65,
+        fin_z: 1.80,
+        stab_z: -0.55,
+        twin_fins: false,
+        canards: true,
+    }, // 6: JAS 39 Gripen
+    BreakPlanes {
+        nose_z: -4.20,
+        wing_root_x: 1.90,
+        wing_outer_x: 4.35,
+        fin_y: 0.70,
+        fin_z: 6.20,
+        stab_z: -0.70,
+        twin_fins: true,
+        canards: true,
+    }, // 7: J-20
+    BreakPlanes {
+        nose_z: -2.70,
+        wing_root_x: 2.15,
+        wing_outer_x: 4.45,
+        fin_y: 0.70,
+        fin_z: 2.20,
+        stab_z: 4.35,
+        twin_fins: true,
+        canards: false,
+    }, // 8: F-22
+    BreakPlanes {
+        nose_z: -3.20,
+        wing_root_x: 2.05,
+        wing_outer_x: 4.70,
+        fin_y: 0.85,
+        fin_z: 3.30,
+        stab_z: 5.70,
+        twin_fins: true,
+        canards: false,
+    }, // 9: MiG-31
+    BreakPlanes {
+        nose_z: -3.30,
+        wing_root_x: 2.15,
+        wing_outer_x: 5.95,
+        fin_y: 0.68,
+        fin_z: 2.60,
+        stab_z: 4.65,
+        twin_fins: true,
+        canards: false,
+    }, // 10: Su-35S
+    BreakPlanes {
+        nose_z: -2.90,
+        wing_root_x: 2.55,
+        wing_outer_x: 5.00,
+        fin_y: 0.65,
+        fin_z: 3.60,
+        stab_z: 4.10,
+        twin_fins: true,
+        canards: false,
+    }, // 11: Su-57
+];
+
+fn classify_part(plane_idx: usize, centroid: glam::Vec3) -> usize {
+    let BreakPlanes { nose_z, wing_root_x, wing_outer_x, fin_y, fin_z, stab_z, twin_fins, canards } =
+        BREAK_PLANES[plane_idx];
+    let (x, y, z) = (centroid.x, centroid.y, centroid.z);
+    let ax = x.abs();
+    // 1. Vertical tail fin(s) above the rear deck.
+    if y > fin_y && z > fin_z {
+        if twin_fins {
+            return if x < 0. { PART_LEFT_FIN } else { PART_RIGHT_FIN };
+        }
+        if ax < 0.90 {
+            return if y > fin_y + 0.75 { PART_LEFT_FIN } else { PART_RIGHT_FIN };
+        }
+    }
+    // 2. Canards or horizontal tailplanes.
+    if canards {
+        if z < stab_z && ax > 0.35 {
+            return if x < 0. { PART_LEFT_STAB } else { PART_RIGHT_STAB };
+        }
+    } else if z > stab_z && ax > 0.80 && y < fin_y + 0.15 {
+        return if x < 0. { PART_LEFT_STAB } else { PART_RIGHT_STAB };
+    }
+    // 3. Outer breakable wingtips (strictly outboard of missile racks).
+    if ax > wing_outer_x {
+        return if x < 0. { PART_LEFT_TIP } else { PART_RIGHT_TIP };
+    }
+    // 4. Inner main wings.
+    if ax > wing_root_x && z > nose_z - 0.10 {
+        return if x < 0. { PART_LEFT_WING } else { PART_RIGHT_WING };
+    }
+    // 5. Forward nose & cockpit section.
+    if z < nose_z {
+        return PART_NOSE;
+    }
+    PART_CORE
+}
+
+/// Partition an aircraft's triangles into contiguous per-part slices so intact jets draw in 1 call
+/// while damaged or destroyed jets render or detach individual 3D parts with zero vertex duplication.
+fn partition_plane(corners: &mut [Corner], first: usize, scale: f32, plane_idx: usize) -> [Part; PARTS] {
+    let mut buckets: [Vec<[Corner; 3]>; PARTS] = std::array::from_fn(|_| Vec::new());
+    let to_m = |c: &Corner| glam::vec3(f32::from(c.at[0]), f32::from(c.at[1]), f32::from(c.at[2])) / 32_767. * scale;
+    for tri in corners[first..].as_chunks::<3>().0 {
+        let centroid = (to_m(&tri[0]) + to_m(&tri[1]) + to_m(&tri[2])) / 3.;
+        let part = classify_part(plane_idx, centroid);
+        buckets[part].push(*tri);
+    }
+    let mut out = [Part::default(); PARTS];
+    let mut cursor = first;
+    for (part_idx, tris) in buckets.iter().enumerate() {
+        let start = cursor;
+        let mut sum = glam::Vec3::ZERO;
+        let mut seam = glam::Vec3::ZERO;
+        let mut best_root = f32::MAX;
+        for tri in tris {
+            for &c in tri {
+                let p = to_m(&c);
+                sum += p;
+                let dist = match part_idx {
+                    PART_LEFT_TIP | PART_RIGHT_TIP | PART_LEFT_WING | PART_RIGHT_WING => p.x.abs(),
+                    PART_LEFT_FIN | PART_RIGHT_FIN => p.y,
+                    PART_NOSE => -p.z,
+                    _ => p.length(),
+                };
+                if dist < best_root {
+                    best_root = dist;
+                    seam = p;
+                }
+                corners[cursor] = c;
+                cursor += 1;
+            }
+        }
+        let count = (cursor - start) as u32;
+        let pivot = if count > 0 { sum / count as f32 } else { glam::Vec3::ZERO };
+        out[part_idx] = Part { first: start as u32, count, pivot, seam };
+    }
+    out
+}
 
 fn number<const N: usize>(bytes: &mut &[u8]) -> [u8; N] {
     let (head, tail) = bytes.split_at(N);
@@ -93,7 +347,7 @@ impl Maker<'_> {
 }
 
 /// Add what one of the files has.
-fn unpack(mut bytes: &[u8], corners: &mut Vec<Corner>, models: &mut Vec<Model>) {
+fn unpack(mut bytes: &[u8], corners: &mut Vec<Corner>, models: &mut Vec<Model>, parts: &mut Vec<[Part; PARTS]>) {
     let many = u32::from_le_bytes(number(&mut bytes));
     for _ in 0..many {
         let scale = f32::from_le_bytes(number(&mut bytes));
@@ -104,8 +358,10 @@ fn unpack(mut bytes: &[u8], corners: &mut Vec<Corner>, models: &mut Vec<Model>) 
         corners.extend(
             head.as_chunks::<{ size_of::<Corner>() }>().0.iter().map(|c| bytemuck::pod_read_unaligned::<Corner>(c)),
         );
-        if let Some(plane) = PLANES.get(models.len()) {
+        let plane_idx = models.len();
+        if let Some(plane) = PLANES.get(plane_idx) {
             super::fittings::fit(corners, first, scale, plane);
+            parts.push(partition_plane(corners, first, scale, plane_idx));
         }
         let count = (corners.len() - first) as u32;
         let top = corners[first..].iter().map(|c| c.at[1]).max().unwrap_or(0);
@@ -114,102 +370,54 @@ fn unpack(mut bytes: &[u8], corners: &mut Vec<Corner>, models: &mut Vec<Model>) 
     }
 }
 
+#[cfg(test)]
 pub fn models() -> (Vec<Corner>, Vec<Model>) {
-    use glam::vec3;
-    let mut corners: Vec<Corner> = Vec::new();
-    let mut models = Vec::new();
-    unpack(include_bytes!("../../../assets/models.bin"), &mut corners, &mut models);
-    let first = corners.len();
-    let mut m = Maker { corners: &mut corners, first, scale: 2. };
-    // A missile: a tube, a point and two sets of fins.
-    let ring = |i: i32, r: f32, z: f32| {
-        let (sin, cos) = (i as f32 * std::f32::consts::TAU / 8.).sin_cos();
-        vec3(cos * r, sin * r, z)
-    };
-    for i in 0..8 {
-        m.quad(ring(i, 0.1, 1.6), ring(i + 1, 0.1, 1.6), ring(i + 1, 0.1, -1.3), ring(i, 0.1, -1.3), 7);
-        m.triangle([ring(i, 0.1, -1.3), ring(i + 1, 0.1, -1.3), vec3(0., 0., -1.9)], 8);
-        m.triangle([ring(i + 1, 0.1, 1.6), ring(i, 0.1, 1.6), vec3(0., 0., 1.6)], 2);
-    }
-    // A yellow band: live.
-    for i in 0..8 {
-        m.quad(ring(i, 0.103, -0.75), ring(i + 1, 0.103, -0.75), ring(i + 1, 0.103, -0.85), ring(i, 0.103, -0.85), 10);
-    }
-    for i in 0..4 {
-        for (z, long, wide) in [(1.6, 0.6, 0.42), (-0.6, 0.35, 0.26)] {
-            let (a, b) = (ring(i * 2 + 1, 0.1, z), ring(i * 2 + 1, wide, z));
-            m.quad(a, b, b - vec3(0., 0., long * 0.4), a - vec3(0., 0., long), 8);
+    let (corners, models, _) = models_with_parts();
+    (corners, models)
+}
+
+/// Unpack a single model at `index` from a packed `.bin` asset bundle.
+fn unpack_one(mut bytes: &[u8], target: usize, corners: &mut Vec<Corner>) -> Model {
+    let many = u32::from_le_bytes(number(&mut bytes));
+    assert!(target < many as usize, "scenery index out of bounds");
+    for i in 0..many as usize {
+        let scale = f32::from_le_bytes(number(&mut bytes));
+        let count = u32::from_le_bytes(number(&mut bytes));
+        let (head, tail) = bytes.split_at(count as usize * size_of::<Corner>());
+        bytes = tail;
+        if i == target {
+            let first = corners.len();
+            corners.extend(
+                head.as_chunks::<{ size_of::<Corner>() }>().0.iter().map(|c| bytemuck::pod_read_unaligned::<Corner>(c)),
+            );
+            let top = corners[first..].iter().map(|c| c.at[1]).max().unwrap_or(0);
+            let top = f32::from(top) / 32_767. * scale;
+            return Model { first: first as u32, count, scale, top };
         }
     }
-    models.push(m.done());
-    // A piece of a broken plane.
-    let first = corners.len();
-    let mut m = Maker { corners: &mut corners, first, scale: 1. };
-    let p = [
-        vec3(-0.9, 0., -0.5),
-        vec3(0.7, 0.12, -0.8),
-        vec3(0.95, -0.06, 0.4),
-        vec3(-0.3, 0.2, 0.9),
-        vec3(0.1, -0.22, 0.),
-    ];
-    for i in 0..4 {
-        m.triangle([p[i], p[(i + 1) % 4], p[4]], 12);
-        m.triangle([p[(i + 1) % 4], p[i], p[4] + vec3(0., 0.3, 0.)], 12);
+    unreachable!()
+}
+
+pub fn models_with_parts() -> (Vec<Corner>, Vec<Model>, Vec<[Part; PARTS]>) {
+    let mut corners: Vec<Corner> = Vec::new();
+    let mut models = Vec::new();
+    let mut parts = Vec::new();
+    unpack(include_bytes!("../../../assets/models.bin"), &mut corners, &mut models, &mut parts);
+    // Blender-crafted map & prop models: MISSILE, SHARD, BOX, HOUSE, MAST, ROTOR.
+    let scenery = include_bytes!("../../../assets/scenery.bin");
+    for idx in 0..6 {
+        models.push(unpack_one(scenery, idx, &mut corners));
     }
-    models.push(m.done());
-    // A block from the ground up.
-    let first = corners.len();
-    let mut m = Maker { corners: &mut corners, first, scale: 1. };
-    let at = |x: f32, y: f32, z: f32| vec3(x * 0.5, y, z * 0.5);
-    for (a, b) in [((-1., 1.), (1., 1.)), ((1., 1.), (1., -1.)), ((1., -1.), (-1., -1.)), ((-1., -1.), (-1., 1.))] {
-        m.quad(at(a.0, -0.3, a.1), at(b.0, -0.3, b.1), at(b.0, 1., b.1), at(a.0, 1., a.1), 11);
-    }
-    m.quad(at(-1., 1., 1.), at(1., 1., 1.), at(1., 1., -1.), at(-1., 1., -1.), 12);
-    models.push(m.done());
-    // A pitched roof along the longest wall, in the same instance as the house.
-    let first = corners.len();
-    let mut m = Maker { corners: &mut corners, first, scale: 1. };
-    for side in [-1., 1.] {
-        let a = at(-side, 0.72, side);
-        let b = at(side, 0.72, side);
-        let c = at(side, 0.72, -side);
-        let peak = at(side, 1., 0.);
-        m.quad(at(-side, -0.3, side), at(side, -0.3, side), b, a, 11);
-        m.quad(at(side, -0.3, side), at(side, -0.3, -side), c, b, 11);
-        m.triangle([b, c, peak], 11);
-        m.quad(a, b, peak, at(-side, 1., 0.), 13);
-    }
-    models.push(m.done());
-    // A tapered mast and a separate rotor. One rotor instance turns all three blades.
-    let first = corners.len();
-    let mut m = Maker { corners: &mut corners, first, scale: 1. };
-    let rim = |i: i32, y: f32, radius: f32| {
-        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-        vec3(cos * radius, y, sin * radius)
-    };
-    for i in 0..8 {
-        m.quad(rim(i, -0.07, 0.024), rim(i, 1., 0.013), rim(i + 1, 1., 0.013), rim(i + 1, -0.07, 0.024), 14);
-    }
-    models.push(m.done());
-    let first = corners.len();
-    let mut m = Maker { corners: &mut corners, first, scale: 1. };
-    for i in 0..3 {
-        let turn = glam::Quat::from_rotation_z(i as f32 * std::f32::consts::TAU / 3.);
-        let at = |x, y| turn * vec3(x, y, 0.);
-        let a = at(-0.035, 0.21);
-        let b = at(0.036, 0.21);
-        m.quad(at(-0.016, 0.), at(0.016, 0.), b, a, 14);
-        m.quad(a, b, at(0.004, 1.), at(-0.012, 1.), 14);
-    }
-    models.push(m.done());
-    unpack(include_bytes!("../../../assets/miku/models.bin"), &mut corners, &mut models);
+    unpack(include_bytes!("../../../assets/miku/models.bin"), &mut corners, &mut models, &mut parts);
     models.push(goose(&mut corners));
     models.push(pylon(&mut corners));
     models.push(chute(&mut corners));
     models.push(pilot(&mut corners));
-    models.push(hangar(&mut corners));
+    models.push(unpack_one(scenery, 6, &mut corners)); // HANGAR
     models.push(leg(&mut corners));
-    (corners, models)
+    models.push(cockpit(&mut corners));
+    models.push(unpack_one(scenery, 7, &mut corners)); // RADAR_PANEL
+    (corners, models, parts)
 }
 
 // Extrude a counterclockwise outline. The positive Z end faces the chase camera.
@@ -284,27 +492,6 @@ fn pilot(corners: &mut Vec<Corner>) -> Model {
     m.done()
 }
 
-fn hangar(corners: &mut Vec<Corner>) -> Model {
-    use glam::vec3;
-    let mut m = Maker { first: corners.len(), corners, scale: 1. };
-    const BAYS: usize = 10;
-    let arch = |k: usize, x: f32, k_in: f32| {
-        let (sin, cos) = (k as f32 / BAYS as f32 * std::f32::consts::PI).sin_cos();
-        // Straight walls at first, round above.
-        vec3(x, (sin.powf(0.72) * k_in).max(-0.1), cos * 0.5 * k_in)
-    };
-    for k in 0..BAYS {
-        let (a, b) = (arch(k, 0.5, 1.), arch(k + 1, 0.5, 1.));
-        let (c, d) = (arch(k + 1, -0.5, 1.), arch(k, -0.5, 1.));
-        m.quad(a, d, c, b, 21);
-        for x in [-0.48, 0.48] {
-            let (a, b, foot) = (arch(k, x, 0.985), arch(k + 1, x, 0.985), vec3(x, 0., 0.));
-            if x > 0. { m.triangle([a, b, foot], 22) } else { m.triangle([b, a, foot], 22) }
-        }
-    }
-    m.done()
-}
-
 fn leg(corners: &mut Vec<Corner>) -> Model {
     use glam::vec3;
     let mut m = Maker { first: corners.len(), corners, scale: 3. };
@@ -363,6 +550,163 @@ fn goose(corners: &mut Vec<Corner>) -> Model {
         for v in &mut m.corners[start..] {
             v.axis[2] = 127;
             v.moves[0] = (side * 44.) as i8;
+        }
+    }
+    m.done()
+}
+
+/// First-person fighter cockpit interior centered on the pilot's nominal eye `(0, 0, 0)`.
+/// Every vertex stays beyond `z = -0.90` so it never clips `NEAR = 0.6` under head shake.
+fn cockpit(corners: &mut Vec<Corner>) -> Model {
+    use glam::{Vec3, vec3};
+    let first = corners.len();
+    let mut m = Maker { corners, first, scale: 6. };
+
+    // Helper for a box/bar between two cross-sections.
+    let beam = |m: &mut Maker<'_>, a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3, thick: Vec3, mat: i16| {
+        m.quad(a0, a1, b1, b0, mat);
+        m.quad(a0 + thick, b0 + thick, b1 + thick, a1 + thick, mat);
+        m.quad(a0, b0, b0 + thick, a0 + thick, mat);
+        m.quad(a1, a1 + thick, b1 + thick, b1, mat);
+    };
+
+    // ---- Smoothly sculpted dark matte carbon glareshield / coaming (material 24) ----
+    const SEG: usize = 12;
+    let mut coam = Vec::with_capacity(SEG + 1);
+    for i in 0..=SEG {
+        let t = i as f32 / SEG as f32 * 2. - 1.; // -1..1
+        let arch = (1. - t * t).max(0.).powf(0.7);
+        let x = t * 0.96;
+        let yl = -0.52 + 0.145 * arch;
+        let zl = -1.04 - 0.18 * arch;
+        let yf = -0.55 + 0.135 * arch;
+        let zf = -1.96 - 0.16 * arch;
+        coam.push((x, yl, zl, yf, zf));
+    }
+    for pair in coam.windows(2) {
+        let (x0, yl0, zl0, yf0, zf0) = pair[0];
+        let (x1, yl1, zl1, yf1, zf1) = pair[1];
+        // Upper anti-glare deck.
+        m.quad(vec3(x0, yl0, zl0), vec3(x1, yl1, zl1), vec3(x1, yf1, zf1), vec3(x0, yf0, zf0), 24);
+        // Sculpted overhanging lip facing the pilot.
+        m.quad(vec3(x0, yl0 - 0.026, zl0), vec3(x1, yl1 - 0.026, zl1), vec3(x1, yl1, zl1), vec3(x0, yl0, zl0), 24);
+        // Recessed dark instrument bulkhead closing the view below.
+        m.quad(
+            vec3(x0, -0.84, zl0 - 0.045),
+            vec3(x1, -0.84, zl1 - 0.045),
+            vec3(x1, yl1 - 0.026, zl1 - 0.03),
+            vec3(x0, yl0 - 0.026, zl0 - 0.03),
+            24,
+        );
+    }
+
+    // ---- Recessed MFDs, Master Caution strips & HUD projector lens (material 23) ----
+    for side in [-1., 1.] {
+        let (x0, x1) = if side < 0. { (-0.42, -0.15) } else { (0.15, 0.42) };
+        let z = -1.19;
+        // Raised matte bezel frame around each MFD.
+        m.quad(
+            vec3(x0 - 0.022, -0.665, z - 0.008),
+            vec3(x1 + 0.022, -0.665, z - 0.008),
+            vec3(x1 + 0.022, -0.455, z - 0.008),
+            vec3(x0 - 0.022, -0.455, z - 0.008),
+            24,
+        );
+        // Crisp recessed MFD glass display.
+        m.quad(vec3(x0, -0.645, z), vec3(x1, -0.645, z), vec3(x1, -0.475, z), vec3(x0, -0.475, z), 23);
+        // Master caution annunciator bar tucked neatly under the glareshield lip.
+        let (cx0, cx1) = if side < 0. { (-0.21, -0.11) } else { (0.11, 0.21) };
+        m.quad(
+            vec3(cx0, -0.435, -1.21),
+            vec3(cx1, -0.435, -1.21),
+            vec3(cx1, -0.415, -1.21),
+            vec3(cx0, -0.415, -1.21),
+            23,
+        );
+    }
+    // Center UFC (Up-Front Controller) keypad & HUD projector optics.
+    m.quad(
+        vec3(-0.085, -0.60, -1.21),
+        vec3(0.085, -0.60, -1.21),
+        vec3(0.085, -0.435, -1.21),
+        vec3(-0.085, -0.435, -1.21),
+        23,
+    );
+    m.quad(
+        vec3(-0.09, -0.377, -1.32),
+        vec3(0.09, -0.377, -1.32),
+        vec3(0.08, -0.390, -1.52),
+        vec3(-0.08, -0.390, -1.52),
+        23,
+    );
+
+    // ---- Low-Profile Matte HUD Combiner Mount ----
+    for side in [-1., 1.] {
+        let x = side * 0.205;
+        let dx = vec3(side * 0.013, 0., 0.);
+        let dz = vec3(0., 0., -0.018);
+        let base = vec3(x, -0.39, -1.29);
+        let top = vec3(x * 0.94, -0.225, -1.39);
+        beam(&mut m, base, base + dx, top, top + dx, dz, 24);
+    }
+    // Slender combiner pedestal base bar.
+    beam(
+        &mut m,
+        vec3(-0.205, -0.375, -1.30),
+        vec3(0.205, -0.375, -1.30),
+        vec3(-0.205, -0.358, -1.32),
+        vec3(0.205, -0.358, -1.32),
+        vec3(0., 0., -0.014),
+        24,
+    );
+
+    // ---- Sleek Curved Bubble-Canopy Bow (18 smooth segments, matte dark carbon) ----
+    const ARCH: usize = 18;
+    let mut bow = Vec::with_capacity(ARCH + 1);
+    for i in 0..=ARCH {
+        let a = std::f32::consts::PI * (1. - i as f32 / ARCH as f32); // PI (left) -> 0 (right)
+        let x = a.cos() * 1.18;
+        let y = -0.44 + a.sin().powf(0.82) * 1.17;
+        let z = -0.96 - a.sin() * 0.36;
+        bow.push(vec3(x, y, z));
+    }
+    for pair in bow.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let out_a = a.with_z(0.).normalize_or(Vec3::Y) * 0.032;
+        let out_b = b.with_z(0.).normalize_or(Vec3::Y) * 0.032;
+        beam(&mut m, a, a + out_a, b, b + out_b, vec3(0., 0., -0.042), 24);
+    }
+    // Left and right canopy side sills running smoothly forward.
+    for side in [-1., 1.] {
+        let a0 = vec3(side * 0.96, -0.52, -1.04);
+        let a1 = vec3(side * 1.18, -0.44, -0.96);
+        let b0 = vec3(side * 0.84, -0.55, -1.96);
+        let b1 = vec3(side * 1.04, -0.56, -1.96);
+        if side > 0. {
+            m.quad(a0, a1, b1, b0, 24);
+            m.quad(a0, b0, b0 - vec3(0., 0.34, 0.), a0 - vec3(0., 0.34, 0.), 24);
+        } else {
+            m.quad(a1, a0, b0, b1, 24);
+            m.quad(b0, a0, a0 - vec3(0., 0.34, 0.), b0 - vec3(0., 0.34, 0.), 24);
+        }
+    }
+
+    // ---- Smoothly Rounded Forward Fighter Nose Cone (material 0: player's actual camo/livery) ----
+    let nose_rings: [(f32, f32, f32, f32); 5] = [
+        // (z, half_width, top_y, drop)
+        (-2.00, 0.78, -0.42, 0.16),
+        (-2.85, 0.56, -0.48, 0.13),
+        (-3.75, 0.34, -0.55, 0.10),
+        (-4.60, 0.14, -0.62, 0.06),
+        (-5.25, 0.02, -0.67, 0.02),
+    ];
+    let pt = |ring: (f32, f32, f32, f32), k: usize| {
+        let a = std::f32::consts::PI * (1. - k as f32 / 6.); // left to right over top arc
+        vec3(a.cos() * ring.1, ring.2 - (1. - a.sin()) * ring.3, ring.0)
+    };
+    for pair in nose_rings.windows(2) {
+        for k in 0..6 {
+            m.quad(pt(pair[0], k), pt(pair[0], k + 1), pt(pair[1], k + 1), pt(pair[1], k), 0);
         }
     }
     m.done()
@@ -559,7 +903,7 @@ mod tests {
     #[test]
     fn models_are_whole_and_as_long_as_the_rules_say() {
         let (corners, models) = models();
-        assert_eq!(models.len(), LEG + 1);
+        assert_eq!(models.len(), RADAR_PANEL + 1);
         let end = models.last().unwrap();
         assert_eq!(corners.len() as u32, end.first + end.count);
         // The light ones are for the many.
@@ -594,6 +938,33 @@ mod tests {
                 assert!(far / 32_767. * model.scale < 8.5, "{}", plane.name);
                 assert!(c.axis[..3].iter().map(|a| i32::from(*a).pow(2)).sum::<i32>().abs_diff(127 * 127) < 500);
             }
+        }
+        // Cockpit geometry stays safely ahead of NEAR (0.6 m) even under maximum head-shake offset.
+        let pit = models[COCKPIT];
+        let mine = &corners[pit.first as usize..][..pit.count as usize];
+        assert!(mine.len() > 100);
+        for c in mine {
+            let z = f32::from(c.at[2]) / 32_767. * pit.scale;
+            assert!(z <= -0.88, "cockpit vertex too close to camera: z={z}");
+        }
+    }
+
+    #[test]
+    fn every_plane_partitions_into_structural_breakable_parts() {
+        let (_, models, parts) = models_with_parts();
+        assert_eq!(parts.len(), PLANES.len());
+        for (i, (plane, plane_parts)) in PLANES.iter().zip(&parts).enumerate() {
+            let total: u32 = plane_parts.iter().map(|p| p.count).sum();
+            assert_eq!(total, models[i].count, "{} part sum mismatch", plane.name);
+            assert!(plane_parts[PART_CORE].count > 0, "{} core", plane.name);
+            assert!(plane_parts[PART_NOSE].count > 0, "{} nose", plane.name);
+            assert!(
+                plane_parts[PART_LEFT_WING].count > 0 && plane_parts[PART_RIGHT_WING].count > 0,
+                "{} wings",
+                plane.name
+            );
+            let breakable = BREAKABLE.iter().filter(|&&p| plane_parts[p].count > 0).count();
+            assert!(breakable >= 5, "{} only had {breakable} breakable parts", plane.name);
         }
     }
 }

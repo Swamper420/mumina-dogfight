@@ -42,6 +42,16 @@ pub struct Seat {
     pub hits_at: u32,
     /// Who hurt it and when, the last one last.
     pub hurt_by: Vec<(Slot, u32)>,
+    /// Who this pilot is currently locking a missile onto.
+    pub locking: Option<Slot>,
+    /// Estimated normal load factor (G) for flare heat/evasion physics.
+    pub load: f32,
+    /// Kills in the current life.
+    pub streak: u16,
+    /// Who last downed this pilot in the current round.
+    pub nemesis: Option<Slot>,
+    /// Timestamp until which a kill counts as a maneuver kill.
+    pub maneuver_until: u32,
     pub kills: u16,
     pub deaths: u16,
     pub assists: u16,
@@ -77,6 +87,11 @@ impl Seat {
             rounds: 0.,
             hits_at: 0,
             hurt_by: Vec::new(),
+            locking: None,
+            load: 1.,
+            streak: 0,
+            nemesis: None,
+            maneuver_until: 0,
             kills: 0,
             deaths: 0,
             assists: 0,
@@ -120,6 +135,10 @@ impl Seat {
         self.rounds = gun::RATE;
         self.doing = 0;
         self.hurt_by.clear();
+        self.locking = None;
+        self.load = 1.;
+        self.streak = 0;
+        self.maneuver_until = 0;
     }
 
     pub fn new_round(&mut self, now: u32) {
@@ -131,5 +150,10 @@ impl Seat {
         self.score = 0;
         self.won = false;
         self.hurt_by.clear();
+        self.locking = None;
+        self.load = 1.;
+        self.streak = 0;
+        self.nemesis = None;
+        self.maneuver_until = 0;
     }
 }

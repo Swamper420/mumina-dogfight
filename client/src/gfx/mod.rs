@@ -21,7 +21,7 @@ use mumina_arcade_sdk::gpu::{self, Canvas};
 use mumina_arcade_sdk::{ClientStart, Screen, wgpu};
 
 use air::Air;
-use assets::Model;
+use assets::{Model, PARTS, Part};
 use land::Pieces;
 pub use mist::Stir;
 use mist::{Drift, MOST_STIRS, Stirred};
@@ -259,6 +259,7 @@ pub struct Gfx {
     pieces: Pieces,
     pub land: Land,
     pub models: Vec<Model>,
+    pub parts: Vec<[Part; PARTS]>,
     /// The first town and from where to look at it, for pictures.
     #[cfg(feature = "demo")]
     pub town: (Vec3, Vec3),
@@ -269,7 +270,7 @@ impl Gfx {
         let (device, queue) = gpu::open(start).expect("`gpu = true` in game.toml asks for one");
         let land = Map::default().detailed();
         let canvas = Canvas::new(&device, start.screen);
-        let (pipes, models) = Pipes::new(&device, &queue, &land);
+        let (pipes, models, parts) = Pipes::new(&device, &queue, &land);
         let mist = Stirred::new(&device, &queue, &land);
         let targets = Targets::new(&device, &pipes, &canvas, &mist, quality.scale(start.screen.touch));
         Self {
@@ -286,6 +287,7 @@ impl Gfx {
             mist,
             land,
             models,
+            parts,
             #[cfg(feature = "demo")]
             town: (Vec3::ZERO, Vec3::X),
         }
@@ -459,12 +461,17 @@ impl Gfx {
         let [near, far] = starts.map(|start| start.min(woods.len()) as u32);
 
         let mut casters = shot.things.clone();
-        casters.retain(|(_, t)| {
-            let at = scene.wide.project_point3(t.at - eye);
-            at.x.abs().max(at.y.abs()) < 1. + t.stretch.length() / 900.
+        casters.retain(|(model, t)| {
+            *model != assets::COCKPIT && {
+                let at = scene.wide.project_point3(t.at - eye);
+                at.x.abs().max(at.y.abs()) < 1. + t.stretch.length() / 900.
+            }
         });
         let (casters, shaded) = in_runs(&mut casters, eye);
-        shot.things.retain(|(_, t)| shot.view.sees(t.at, t.stretch.length()));
+        shot.things.retain(|(m, t)| {
+            let reach = if *m >= assets::PART_BASE { t.stretch.length() * 1.5 } else { t.stretch.length() };
+            shot.view.sees(t.at, reach)
+        });
         let (things, runs) = in_runs(shot.things, eye);
         // Smoke covers what is behind it.
         shot.dots.sort_by(|a, b| b.at.distance_squared(eye).total_cmp(&a.at.distance_squared(eye)));
@@ -494,12 +501,23 @@ impl Gfx {
         fill(&pipes.page, bytemuck::bytes_of(&page));
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let models = |pass: &mut wgpu::RenderPass<'_>, things: &wgpu::Buffer, runs: &[Run]| {
+        let models = |pass: &mut wgpu::RenderPass<'_>, things: &wgpu::Buffer, runs: &[Run], skip_cockpit: bool| {
             pass.set_vertex_buffer(0, pipes.corners.slice(..));
             pass.set_vertex_buffer(1, things.slice(..));
             for (model, from, to) in runs {
-                let model = &self.models[*model];
-                pass.draw(model.first..model.first + model.count, *from..*to);
+                if skip_cockpit && *model == assets::COCKPIT {
+                    continue;
+                }
+                let (first, count) = if let Some(m) = self.models.get(*model) {
+                    (m.first, m.count)
+                } else {
+                    let rel = *model - assets::PART_BASE;
+                    let part = self.parts[rel / PARTS][rel % PARTS];
+                    (part.first, part.count)
+                };
+                if count > 0 {
+                    pass.draw(first..first + count, *from..*to);
+                }
             }
         };
         let targets = &mut self.targets;
@@ -518,13 +536,13 @@ impl Gfx {
             let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.shadow_view, Some(1.))));
             pass.set_pipeline(&pipes.shade);
             pass.set_bind_group(0, &pipes.shade_group, &[]);
-            models(&mut pass, &pipes.things, &runs);
+            models(&mut pass, &pipes.things, &runs, true);
         }
         {
             let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.wide_shadow_view, Some(1.))));
             pass.set_pipeline(&pipes.shade_wide);
             pass.set_bind_group(0, &pipes.shade_group, &[]);
-            models(&mut pass, &pipes.casters, &shaded);
+            models(&mut pass, &pipes.casters, &shaded, true);
             if !shades.is_empty() {
                 pass.set_pipeline(&pipes.trees_wide);
                 pass.set_bind_group(0, &pipes.cast_group, &[]);
@@ -537,7 +555,7 @@ impl Gfx {
             let mut pass = targets::pass(&mut encoder, &[color], Some((&targets.depth, Some(0.))));
             pass.set_bind_group(0, &pipes.scene_group, &[]);
             pass.set_pipeline(&pipes.model);
-            models(&mut pass, &pipes.things, &runs);
+            models(&mut pass, &pipes.things, &runs, false);
             pass.set_pipeline(&pipes.land);
             pass.set_vertex_buffer(0, pipes.grid.slice(..));
             pass.set_vertex_buffer(1, pipes.pieces.slice(..));

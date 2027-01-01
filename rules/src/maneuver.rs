@@ -21,7 +21,7 @@ impl Maneuver {
         match self {
             Self::Cobra => "COBRA",
             Self::PowerLoop => "POWER LOOP",
-            Self::Roll => "ROLL",
+            Self::Roll => "BARREL ROLL",
             Self::Break => "BREAK",
         }
     }
@@ -137,7 +137,12 @@ impl Flight {
                 stick.throttle = 1.;
                 stick.boost = true;
             }
-            Maneuver::Roll => stick.roll = run.direction,
+            Maneuver::Roll => {
+                stick.roll = run.direction;
+                // Pulling smoothly through the roll carves a defensive helical barrel roll
+                // that displaces off the pursuer's gun line and bleeds closing speed.
+                stick.pitch = 0.48 * smooth(0., 0.22, run.time);
+            }
             Maneuver::Break => {
                 let bank = (-self.right().y).atan2(self.up().y);
                 let error = 75_f32.to_radians() * run.direction - bank;

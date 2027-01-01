@@ -62,16 +62,22 @@ fn carriers() -> bool { return s.flags.y > 0.5; }
 fn winter() -> bool { return s.flags.z > 0.5; }
 const PI = 3.14159265;
 
-fn sky(d: vec3f) -> vec3f {
+fn sky_base(d: vec3f) -> vec3f {
     let up = max(d.y, 0.);
     let to_sun = max(dot(d, s.sun.xyz), 0.);
     let flat_sun = max(dot(normalize(vec3f(d.x, 0.001, d.z)), normalize(vec3f(s.sun.x, 0., s.sun.z))), 0.);
-    let high = 1. - exp(-up * 3.4);
+    let alt = smoothstep(2000., 6000., s.eye.y);
+    let high = 1. - exp(-up * mix(3.4, 4.4, alt));
     let rim = mix(s.rim.rgb, s.warm.rgb, pow(flat_sun, 2.5) * 0.85);
-    var c = mix(rim, s.zenith.rgb, high);
+    let zenith = s.zenith.rgb * mix(vec3f(1.), vec3f(0.45, 0.54, 0.72), alt);
+    var c = mix(rim, zenith, high);
     c += s.halo.rgb * pow(to_sun, 7.);
-    c += s.core.rgb * pow(to_sun, 90.);
     return c + BOLT * s.core.w * 0.5;
+}
+
+fn sky(d: vec3f) -> vec3f {
+    let to_sun = max(dot(d, s.sun.xyz), 0.);
+    return sky_base(d) + s.core.rgb * pow(to_sun, 90.);
 }
 
 fn sky_ambient(n: vec3f) -> vec3f {
@@ -93,7 +99,8 @@ fn air(d: vec3f, far: f32) -> f32 {
 }
 
 fn haze(color: vec3f, d: vec3f, far: f32) -> vec3f {
-    let away = sky(normalize(vec3f(d.x, max(d.y, 0.03), d.z)));
+    // Exclude the razor-sharp solar core so backlit mountain faces stay cleanly silhouetted.
+    let away = sky_base(normalize(vec3f(d.x, max(d.y, 0.03), d.z)));
     var mist = air(d, far);
     // Fade the distant valley to the horizon before the surveyed area ends.
     if valley() {
@@ -194,12 +201,20 @@ fn wide_shadow(near: vec3f, n: vec3f) -> f32 {
     let edge = max(abs(q.x), abs(q.y));
     if edge > 0.97 || q.z >= 1. { return 1.; }
     let uv = q.xy * vec2f(0.5, -0.5) + 0.5;
+    let world = near + s.eye.xyz;
+    let angle = hash2(floor(world.xz * 2.)).x * 2. * PI;
+    let cs = cos(angle);
+    let sn = sin(angle);
+    let rot = mat2x2f(cs, -sn, sn, cs);
+    let taps = select(4, 8, s.quality.x > 30.);
     var sum = 0.;
-    for (var i = 0; i < 4; i++) {
-        let shift = (vec2f(f32(i & 1), f32(i >> 1u)) - 0.5) * 1.1 / 2048.;
+    for (var i = 0; i < taps; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(taps)) * 1.45 / 2048.;
+        let a = f32(i) * 2.39996;
+        let shift = rot * vec2f(cos(a), sin(a)) * r;
         sum += textureSampleCompareLevel(wide_shadows, compares, uv + shift, q.z - 0.00025);
     }
-    return mix(sum * 0.25, 1., smoothstep(0.85, 0.97, edge));
+    return mix(sum / f32(taps), 1., smoothstep(0.85, 0.97, edge));
 }
 
 // The sharp shadow of our own plane, however far below it the ground is. Softer the deeper it falls.

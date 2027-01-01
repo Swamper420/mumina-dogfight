@@ -183,7 +183,9 @@ impl Game {
                 }
                 let name = self.name_of(p.slot);
                 page.text(at + vec2(half + 8., -half + 9.), 15., Left, color, Title, &name);
-                let km = format!("{:.1} km", far / 1000.);
+                let closure =
+                    (self.flight.velocity - p.velocity).dot((p.at - self.flight.at).normalize_or_zero()) * 3.6;
+                let km = format!("{:.1} km  {:+.0}", far / 1000., closure);
                 page.text(at + vec2(half + 8., -half + 23.), 11., Left, color, Mono, &km);
                 let bar = at + vec2(-half, half + 6.);
                 page.fill(bar, vec2(half * 2., 3.), Color::GLASS);
@@ -212,6 +214,11 @@ impl Game {
             [place + way * size, place + side, place - side, place - way * size * 0.3],
             color.fade(if large { 0.95 } else { 0.55 }),
         );
+        if large {
+            let km = format!("{:.1} km", near.length() / 1000.);
+            let label = place - way * 22. + vec2(0., 4.);
+            page.text(label, 11., Middle, color.fade(0.9), Mono, &km);
+        }
     }
 
     fn sight(&self, page: &mut Page) {
@@ -228,10 +235,13 @@ impl Game {
                 page.line(at + way * 11., at + way * 20., 1.5, color);
             }
             if self.news.hit > 0. {
-                let mark = Color::WHITE.fade(self.news.hit * 6.);
+                let heavy = self.news.hit_heavy;
+                let tint = if heavy { Color::ORANGE } else { Color::WHITE };
+                let mark = tint.fade((self.news.hit * 6.).min(1.));
+                let (inner, outer, width) = if heavy { (11., 24., 3.2) } else { (9., 18., 2.4) };
                 for angle in [PI / 4., 3. * PI / 4., 5. * PI / 4., 7. * PI / 4.] {
                     let way = Vec2::from_angle(angle);
-                    page.line(at + way * 9., at + way * 18., 2.4, mark);
+                    page.line(at + way * inner, at + way * outer, width, mark);
                 }
             }
             if self.heat > 0.02 {
@@ -520,6 +530,12 @@ impl Game {
                     [on + way * size * 1.7, on + side - way * size, on - side - way * size, on - way * size * 0.4],
                     color,
                 );
+                // Small altitude tick above/below blip when target is >250 m higher or lower.
+                let dy = p.at.y - self.flight.at.y;
+                if dy.abs() > 250. {
+                    let tick_y = if dy > 0. { -size * 1.9 } else { size * 1.9 };
+                    page.line(on + vec2(-3., tick_y), on + vec2(3., tick_y), 1.3, color.fade(0.85));
+                }
             } else {
                 page.disc(on, 1.8, color.fade(0.6));
             }
@@ -549,8 +565,37 @@ impl Game {
             }
             y += 40.;
         };
-        if let Some(far) = self.threat() {
-            warn(page, if far < 900. { "MISSILE  FLARE NOW" } else { "MISSILE" }, Color::RED);
+        if let Some((from, far)) = self.threat_missile() {
+            let label = if far < 900. && self.stick.boost {
+                "CUT BOOST  /  FLARE"
+            } else if far < 900. {
+                "MISSILE  FLARE NOW"
+            } else {
+                "MISSILE"
+            };
+            warn(page, label, Color::RED);
+            // Directional RWR threat arc & chevron pointing straight toward the incoming missile.
+            let view = &self.camera.view;
+            let near = from - view.eye;
+            let way = vec2(near.dot(view.right()), -near.dot(view.up)).normalize_or(Vec2::Y);
+            let angle = way.to_angle();
+            let ring = page.size.y * 0.25;
+            let pulse = if blink { 0.95 } else { 0.45 };
+            let rwr_color = if far < 900. { Color::RED } else { Color::ORANGE };
+            page.arc(middle, ring, angle - 0.24, angle + 0.24, 3.6, rwr_color.fade(pulse));
+            let tip = middle + way * (ring + 14.);
+            let side = way.perp() * 7.;
+            page.shape([tip, tip - way * 12. + side, tip - way * 12. - side, tip - way * 8.], rwr_color.fade(pulse));
+            page.text(
+                middle + way * (ring + 28.) + vec2(0., 4.),
+                11.,
+                Middle,
+                rwr_color.fade(pulse),
+                Mono,
+                &format!("{far:.0} M"),
+            );
+        } else if self.rwr_locked {
+            warn(page, "RWR LOCK", Color::ORANGE);
         }
         if self.pull_up() {
             warn(page, "PULL UP", Color::RED);
@@ -701,16 +746,24 @@ impl Game {
     }
 
     fn shouts(&self, page: &mut Page) {
-        let Some((text, below, left)) = &self.news.shout else {
-            return;
-        };
-        let age = 2.6 - left;
-        let faint = (left * 2.).min(1.) * (age * 9.).min(1.);
-        // It lands with a bump.
-        let size = 40. * (1. + 0.7 * (1. - (age * 6.).min(1.)).powi(2));
         let at = vec2(page.size.x / 2., page.size.y * 0.25);
-        page.text(at, size, Middle, Color::WHITE.fade(faint), Title, text);
-        page.text(at + vec2(0., 25.), 19., Middle, Color::ORANGE.fade(faint), Title, below);
+        if let Some((text, below, left)) = &self.news.shout {
+            let age = 2.6 - left;
+            let faint = (left * 2.).min(1.) * (age * 9.).min(1.);
+            // It lands with a bump.
+            let size = 40. * (1. + 0.7 * (1. - (age * 6.).min(1.)).powi(2));
+            page.text(at, size, Middle, Color::WHITE.fade(faint), Title, text);
+            page.text(at + vec2(0., 25.), 19., Middle, Color::ORANGE.fade(faint), Title, below);
+        }
+        if let Some((badge, left)) = &self.news.bonus {
+            let age = 2.6 - left;
+            let faint = (left * 2.).min(1.) * (age * 9.).min(1.);
+            let y = if self.news.shout.is_some() { at.y + 52. } else { at.y + 6. };
+            let wide = page.fonts.width(Title, badge) * 16. + 24.;
+            page.panel(vec2(at.x - wide / 2., y - 16.), vec2(wide, 24.), Color::GLASS.fade(faint));
+            page.frame(vec2(at.x - wide / 2., y - 16.), vec2(wide, 24.), 1.2, Color::ORANGE.fade(faint * 0.85));
+            page.text(vec2(at.x, y + 1.), 16., Middle, Color::ORANGE.fade(faint), Title, badge);
+        }
     }
 
     pub fn scores(&self, page: &mut Page) {

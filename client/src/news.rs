@@ -1,6 +1,6 @@
 //! Who got whom, and what to shout about it.
 
-use dogfight_rules::message::{Slot, WRITE_OFF, Weapon};
+use dogfight_rules::message::{Bonus, Slot, WRITE_OFF, Weapon};
 use glam::Vec3;
 
 use crate::game::Game;
@@ -25,8 +25,11 @@ pub struct News {
     downs: usize,
     /// In the middle of the screen: text, a smaller one below, seconds left.
     pub shout: Option<(String, String, f32)>,
-    /// Seconds to show that we hit something.
+    /// Tactical combat bonus badge shown under the shout (label, seconds left).
+    pub bonus: Option<(String, f32)>,
+    /// Seconds to show that we hit something, and whether it was a heavy (missile/kill) hit.
     pub hit: f32,
+    pub hit_heavy: bool,
     /// Where it hurts from.
     pub hurt_from: Option<(Vec3, f32)>,
     /// Kills without going down, and seconds in which another one counts as double.
@@ -60,11 +63,18 @@ impl News {
             line.left > 0.
         });
         self.hit -= seconds;
+        if self.hit <= 0. {
+            self.hit_heavy = false;
+        }
         self.quick_left -= seconds;
         if let Some(shout) = &mut self.shout {
             shout.2 -= seconds;
         }
         self.shout.take_if(|shout| shout.2 <= 0.);
+        if let Some(bonus) = &mut self.bonus {
+            bonus.1 -= seconds;
+        }
+        self.bonus.take_if(|bonus| bonus.1 <= 0.);
         if let Some(from) = &mut self.hurt_from {
             from.1 -= seconds;
         }
@@ -170,6 +180,7 @@ impl Game {
             let name = self.name_of(slot);
             self.news.shout(text, format!("{name}  +100"));
             self.news.hit = 0.6;
+            self.news.hit_heavy = true;
             self.sounds.play(Cue::Kill, 1.);
             let said = match (self.news.quick, self.news.streak) {
                 (2.., _) => Say::Double,
@@ -182,10 +193,29 @@ impl Game {
     }
 
     pub fn hit_news(&mut self, weapon: Weapon) {
-        self.news.hit = 0.22;
+        self.news.hit = if weapon == Weapon::Missile { 0.42 } else { 0.22 };
+        self.news.hit_heavy = weapon == Weapon::Missile;
         self.sounds.play(Cue::Click, if weapon == Weapon::Missile { 1.4 } else { 0.8 });
         if weapon == Weapon::Missile {
             self.sounds.play(Cue::Crack, 0.35);
+        }
+    }
+
+    pub fn bonus_news(&mut self, kind: Bonus, points: u16) {
+        let label = match kind {
+            Bonus::FirstBlood => "FIRST BLOOD",
+            Bonus::GunKill => "GUN KILL",
+            Bonus::ManeuverKill => "MANEUVER KILL",
+            Bonus::Revenge => "REVENGE",
+            Bonus::Savior => "SAVIOR",
+            Bonus::Bounty => "ACE BOUNTY",
+            Bonus::RadarHit => "RADAR HIT",
+        };
+        if kind == Bonus::RadarHit {
+            self.news.shout("RADAR HIT", format!("+{points}"));
+            self.sounds.play(Cue::Kill, 0.9);
+        } else {
+            self.news.bonus = Some((format!("{label}  +{points}"), 2.6));
         }
     }
 }

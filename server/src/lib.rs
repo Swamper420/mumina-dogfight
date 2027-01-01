@@ -12,8 +12,8 @@ mod tests;
 
 use dogfight_rules::land::Land;
 use dogfight_rules::message::{
-    Mode, Now, Pilot, Pose, Settings, Slot, Stage, Strike, ToClient, ToServer, Weapon, Winner, World, doing, pack,
-    unpack,
+    Bonus, Mode, Now, Pilot, Pose, Settings, Slot, Stage, Strike, ToClient, ToServer, Weapon, Winner, World, doing,
+    pack, unpack,
 };
 use dogfight_rules::{EDGE, HEALTH, MOST_PLANES, Random, gun, missile};
 use glam::{Vec3, vec3};
@@ -49,6 +49,8 @@ pub struct Dogfight {
     dice: Random,
     /// Something in the list of pilots changed.
     news: bool,
+    /// Whether the first kill of the round has already been scored.
+    first_blood: bool,
 }
 
 impl ServerGame for Dogfight {
@@ -69,6 +71,7 @@ impl ServerGame for Dogfight {
             ticks: 0,
             dice: Random(0x2545_F491_4F6C_DD1D),
             news: false,
+            first_blood: false,
         }
     }
 
@@ -228,6 +231,7 @@ impl Dogfight {
     fn reset_seats(&mut self, fresh_match: bool) {
         self.shots.clear();
         self.wrecks.clear();
+        self.first_blood = false;
         for seat in &mut self.seats {
             seat.new_round(self.now);
             if fresh_match {
@@ -311,12 +315,24 @@ impl Dogfight {
                 if pose.at.distance(seat.flight.at) > since * 900. {
                     return;
                 }
+                let dt = (now.saturating_sub(seat.heard_at) as f32 / 1000.).clamp(0.016, 0.25);
+                let accel = (pose.velocity - seat.flight.velocity) / dt + Vec3::Y * dogfight_rules::flight::GRAVITY;
+                let g = (accel.length() / dogfight_rules::flight::GRAVITY).clamp(0., 14.);
+                seat.load += (g - seat.load) * 0.45;
                 seat.heard_at = now;
                 seat.flight.at = pose.at;
                 seat.flight.turn = pose.turn();
                 seat.flight.velocity = pose.velocity;
-                seat.doing = doing;
+                let client_flags = doing & !(doing::REPAIR | doing::LOCKED);
+                seat.doing = (seat.doing & doing::REPAIR) | client_flags;
+                if client_flags & doing::MANEUVER != 0 {
+                    seat.maneuver_until = now + 2_500;
+                }
                 seat.throttle = throttle;
+            }
+            ToServer::Lock { at } => {
+                let seat = &mut self.seats[i];
+                seat.locking = if seat.alive { at } else { None };
             }
             ToServer::Hit { who, rounds } => {
                 let Some(j) = self.seat(who) else { return };
@@ -411,12 +427,12 @@ impl Dogfight {
         seat.flares -= 1.;
         seat.stats.flares += 1;
         seat.flared_at = now;
-        let (slot, at) = (seat.slot, seat.place(now));
+        let (slot, at, boosting, load) = (seat.slot, seat.place(now), seat.doing & doing::BOOST != 0, seat.load);
         send(To::Everyone, &ToClient::Flares { slot });
         for shot in &mut self.shots {
-            // Too late when it is almost there.
             let far = shot.missile.at.distance(at);
-            if shot.to == Some(slot) && (90. ..2500.).contains(&far) && self.dice.roll() < 0.82 {
+            let chance = missile::flare_chance(far, boosting, load);
+            if shot.to == Some(slot) && chance > 0. && self.dice.roll() < chance {
                 shot.to = None;
                 shot.lure = Some(at + self.dice.ball() * 30. - Vec3::Y * 40.);
             }
@@ -463,8 +479,27 @@ impl Dogfight {
         let now = self.now;
         let fighting = self.fighting();
         let killer = by.map(|by| self.seats[by].slot);
+        let victim_streak = self.seats[i].streak;
+        let victim_slot = self.seats[i].slot;
+        let victim_team = self.seats[i].team;
+        let savior = self.settings.mode != Mode::Alone
+            && by.is_some_and(|by_idx| {
+                let killer_team = self.seats[by_idx].team;
+                self.seats.iter().any(|ally| {
+                    ally.alive
+                        && ally.slot != self.seats[by_idx].slot
+                        && ally.team == killer_team
+                        && ally.team != victim_team
+                        && ally.hurt_by.iter().any(|(s, at)| *s == victim_slot && now < at + 5_000)
+                })
+            });
         let seat = &mut self.seats[i];
         seat.alive = false;
+        seat.locking = None;
+        seat.streak = 0;
+        if let Some(by_slot) = killer.filter(|k| *k != victim_slot) {
+            seat.nemesis = Some(by_slot);
+        }
         seat.respawn_at = now + RESPAWN_MS;
         let helped = std::mem::take(&mut seat.hurt_by);
         let down =
@@ -478,10 +513,44 @@ impl Dogfight {
             seat.deaths += 1;
             seat.stats.crashes += u32::from(weapon == Weapon::Ground);
             seat.stats.claims += dogfight_rules::message::WRITE_OFF[usize::from(seat.plane)];
+            let first = !self.first_blood && killer.is_some_and(|k| k != slot);
+            if first {
+                self.first_blood = true;
+            }
             for other in &mut self.seats {
-                if Some(other.slot) == killer {
+                if Some(other.slot) == killer && other.slot != slot {
                     other.kills += 1;
+                    other.streak += 1;
                     other.score += 100;
+                    let mut bonus: Option<(Bonus, u16)> = None;
+                    let mut add = |kind: Bonus, points: u16| {
+                        other.score += u32::from(points);
+                        if bonus.is_none() {
+                            bonus = Some((kind, points));
+                        }
+                    };
+                    if first {
+                        add(Bonus::FirstBlood, 50);
+                    }
+                    if victim_streak >= 4 {
+                        add(Bonus::Bounty, 50);
+                    }
+                    if now <= other.maneuver_until {
+                        add(Bonus::ManeuverKill, 50);
+                    }
+                    if savior {
+                        add(Bonus::Savior, 35);
+                    }
+                    if other.nemesis == Some(slot) {
+                        other.nemesis = None;
+                        add(Bonus::Revenge, 25);
+                    }
+                    if weapon == Weapon::Gun {
+                        add(Bonus::GunKill, 25);
+                    }
+                    if let (Some(id), Some((kind, points))) = (other.player, bonus) {
+                        send(To::One(id), &ToClient::Bonus { kind, points });
+                    }
                 } else if helped.iter().any(|(s, at)| *s == other.slot && now < at + BLAME_MS * 2) {
                     other.assists += 1;
                     other.score += 40;
@@ -634,13 +703,17 @@ impl Dogfight {
 
     fn tell_world(&self) {
         let now = self.now;
-        let planes = self.seats.iter().filter(|s| s.alive).map(|s| Now {
-            slot: s.slot,
-            pose: Pose::new(s.place(now), s.flight.turn, s.flight.velocity),
-            doing: s.doing,
-            throttle: s.throttle,
-            health: s.health.max(0.).ceil() as u8,
-            missiles: s.missiles as u8,
+        let planes = self.seats.iter().filter(|s| s.alive).map(|s| {
+            let locked = self.seats.iter().any(|o| o.alive && self.enemies(o, s) && o.locking == Some(s.slot));
+            let flags = (s.doing & !doing::LOCKED) | (u8::from(locked) * doing::LOCKED);
+            Now {
+                slot: s.slot,
+                pose: Pose::new(s.place(now), s.flight.turn, s.flight.velocity),
+                doing: flags,
+                throttle: s.throttle,
+                health: s.health.max(0.).ceil() as u8,
+                missiles: s.missiles as u8,
+            }
         });
         let world =
             World { now_ms: now, planes: planes.collect(), missiles: self.shots.iter().map(Shot::now).collect() };

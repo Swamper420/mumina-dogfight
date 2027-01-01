@@ -13,7 +13,7 @@ const BLACK: i16 = 2;
 const GLASS: i16 = 3;
 
 /// Planes with two seats.
-const CREWS: [&str; 3] = ["F-14", "F-4", "MiG-31"];
+const CREWS: [&str; 2] = ["F-14", "MiG-31"];
 
 struct Airframe<'a> {
     corners: &'a mut Vec<Corner>,

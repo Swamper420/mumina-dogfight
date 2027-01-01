@@ -1,6 +1,6 @@
 //! Missiles in the air.
 
-use dogfight_rules::message::{MissileNow, RADAR_SITE, Slot, ToClient, Weapon};
+use dogfight_rules::message::{Bonus, MissileNow, RADAR_SITE, Slot, ToClient, Weapon};
 use dogfight_rules::missile::{self, FUSE, LIFE, Missile, PAUSE, closest};
 use glam::Vec3;
 use mumina_arcade_sdk::To;
@@ -29,23 +29,28 @@ impl Dogfight {
         if !seat.alive || seat.missiles < 1. || now < seat.launched_at + (PAUSE * 950.) as u32 {
             return;
         }
-        // Without a proper lock it just flies straight.
+        // Without a proper lock or clear line of sight it just flies straight.
+        let origin = seat.place(now);
         let to = at.and_then(|slot| self.seat(slot)).filter(|j| {
             let target = &self.seats[*j];
-            let apart = target.place(now) - seat.place(now);
+            let target_at = target.place(now);
+            let apart = target_at - origin;
             target.alive
                 && self.enemies(seat, target)
                 && apart.length() < missile::RANGE * 1.15
                 && seat.flight.forward().angle_between(apart) < missile::CONE * 1.7
+                && self.land.visible(origin, target_at)
         });
         let to = if at == Some(RADAR_SITE) {
             let Some(strike) = self.strike else { return };
-            let apart = self.settings.map.layout().radar() - seat.place(now);
+            let site = self.settings.map.layout().radar();
+            let apart = site - origin;
             if !self.fighting()
                 || seat.team != strike.attackers
                 || strike.remaining == 0
                 || apart.length() > missile::RANGE * 1.05
                 || seat.flight.forward().angle_between(apart) > missile::CONE * 1.3
+                || !self.land.visible(origin, site)
             {
                 return;
             }
@@ -82,7 +87,15 @@ impl Dogfight {
             } else {
                 target.map(|j| (self.seats[j].place(now), self.seats[j].flight.velocity))
             };
-            let sees = shot.missile.step(place.or(shot.lure.map(|at| (at, Vec3::ZERO))), seconds);
+            // Diving behind a mountain ridge breaks the seeker's line of sight.
+            let masked = !ground
+                && shot.missile.age > missile::DROP + 0.12
+                && place.is_some_and(|(at, _)| !self.land.visible(shot.missile.at, at));
+            if masked {
+                shot.to = None;
+            }
+            let guided = if masked { None } else { place };
+            let sees = shot.missile.step(guided.or(shot.lure.map(|at| (at, Vec3::ZERO))), seconds);
             if !sees {
                 shot.to = None;
                 shot.lure = None;
@@ -96,8 +109,17 @@ impl Dogfight {
                     && strike.remaining > 0
                 {
                     strike.remaining -= 1;
+                    let left = strike.remaining;
                     if let Some(i) = self.seat(shot.from) {
                         self.seats[i].stats.radar_hits += 1;
+                        self.seats[i].score += 75;
+                        if let Some(id) = self.seats[i].player {
+                            send(
+                                To::One(id),
+                                &ToClient::Hurting { who: RADAR_SITE, health: left, weapon: Weapon::Missile },
+                            );
+                            send(To::One(id), &ToClient::Bonus { kind: Bonus::RadarHit, points: 75 });
+                        }
                     }
                     self.news = true;
                 }

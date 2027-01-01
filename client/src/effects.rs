@@ -6,10 +6,14 @@ use std::collections::{HashMap, VecDeque};
 
 use dogfight_rules::Random;
 use dogfight_rules::land::Land;
+use dogfight_rules::message::Weapon;
 use dogfight_rules::smooth;
 use glam::{Quat, Vec3, Vec4, vec3};
 
-use crate::gfx::assets::{CHUTE, MINI_MIKU, PILOT, SHARD};
+use crate::gfx::assets::{
+    BOX, CHUTE, MINI_MIKU, PART_CORE, PART_LEFT_FIN, PART_LEFT_STAB, PART_LEFT_TIP, PART_LEFT_WING, PART_NOSE,
+    PART_RIGHT_FIN, PART_RIGHT_STAB, PART_RIGHT_TIP, PART_RIGHT_WING, PARTS, PILOT, Part, SHARD, part_model,
+};
 use crate::gfx::{Beam, Bend, Dot, Fog, Lamp, Thing};
 use vapour::Burst;
 
@@ -62,6 +66,41 @@ struct Shard {
     burns: bool,
     /// Blows up once more where it falls.
     heavy: bool,
+}
+
+/// An actual sheared-off 3D structural section of a specific aircraft OR destructible map asset.
+struct Piece {
+    model: usize,
+    /// World-space position of the piece's center of mass (`pivot`).
+    at: Vec3,
+    /// Local center of mass in metres so it spins naturally around its own center.
+    pivot: Vec3,
+    velocity: Vec3,
+    turn: Quat,
+    spin: Vec3,
+    stretch: Vec3,
+    paint: [f32; 4],
+    state: [f32; 4],
+    controls: [f32; 4],
+    /// Aerodynamic lift/flutter strength (flat wings & fins spiral; heavy core drops straight).
+    flutter: f32,
+    drag: f32,
+    left: f32,
+    burns: bool,
+    heavy: bool,
+}
+
+/// Snapshot of an aircraft at the instant a part shears off or the whole airframe breaks apart.
+#[derive(Clone, Copy)]
+pub struct AirframeState {
+    pub plane: usize,
+    pub at: Vec3,
+    pub turn: Quat,
+    pub velocity: Vec3,
+    pub scale: f32,
+    pub paint: [f32; 4],
+    pub state: [f32; 4],
+    pub controls: [f32; 4],
 }
 
 /// A pilot who got out in time.
@@ -155,6 +194,7 @@ pub struct Effects {
     dice: Random,
     particles: Vec<Particle>,
     shards: Vec<Shard>,
+    pieces: Vec<Piece>,
     pub bullets: Vec<Bullet>,
     /// By whose they are and which one.
     trails: HashMap<(u32, u8), Trail>,
@@ -181,6 +221,7 @@ impl Effects {
             dice: Random(0x9E37_79B9_7F4A_7C15),
             particles: Vec::new(),
             shards: Vec::new(),
+            pieces: Vec::new(),
             bullets: Vec::new(),
             trails: HashMap::new(),
             strakes: Vec::new(),
@@ -352,29 +393,263 @@ impl Effects {
         self.sparks(at, velocity * 0.4, (46. * size) as u32, 95. * size);
     }
 
-    /// Everything that is left of a plane.
-    pub fn wreck(&mut self, at: Vec3, velocity: Vec3) {
-        self.explosion(at, velocity, 1.);
-        for i in 0..15 {
-            let way = self.dice.ball();
-            self.shards.push(Shard {
-                at: at + way * 3.,
-                velocity: velocity * (0.45 + 0.5 * self.dice.roll()) + way * 42.,
-                turn: Quat::from_scaled_axis(way * 3.),
-                spin: self.dice.ball() * 9.,
-                size: 0.8 + self.dice.roll() * 2.3,
-                left: 9.,
-                burns: i < 6,
-                heavy: i == 0,
+    /// A single structural surface (wingtip, fin, stabilizer, or canard) shears off mid-flight when struck!
+    pub fn shed_part(&mut self, frame: AirframeState, part_idx: usize, part: Part) {
+        if part.count == 0 {
+            return;
+        }
+        let world_at = frame.at + frame.turn * part.pivot;
+        let seam_at = frame.at + frame.turn * part.seam;
+        let outward = frame.turn * part.pivot.normalize_or(Vec3::Y);
+        let kick = outward * (14. + self.dice.roll() * 18.)
+            + frame.turn * Vec3::Z * (10. + self.dice.roll() * 14.)
+            + self.dice.ball() * 8.;
+        let spin_axis =
+            (outward.cross(frame.velocity.normalize_or(Vec3::NEG_Z)) + self.dice.ball() * 0.6).normalize_or(Vec3::X);
+        let spin = spin_axis * (4.5 + self.dice.roll() * 7.5);
+        let mut state = frame.state;
+        state[0] = 0.;
+        state[1] = state[1].max(0.75);
+        if self.pieces.len() < 96 {
+            self.pieces.push(Piece {
+                model: part_model(frame.plane, part_idx),
+                at: world_at,
+                pivot: part.pivot,
+                velocity: frame.velocity * 0.82 + kick,
+                turn: frame.turn,
+                spin,
+                stretch: Vec3::splat(frame.scale),
+                paint: frame.paint,
+                state,
+                controls: frame.controls,
+                flutter: 13.5,
+                drag: 0.62,
+                left: 8.5,
+                burns: self.dice.roll() < 0.35,
+                heavy: false,
             });
         }
-        // Fuel and rounds go off one after the other.
+        // Bright sparks, shear flash, smoke puff, and torn hull shrapnel right at the break seam!
+        self.sparks(seam_at, frame.velocity * 0.78 + outward * 12., 18, 38.);
+        self.glow(seam_at, frame.velocity * 0.8, 4.2, 0.14, vec3(10., 5.5, 2.0));
+        self.smoke(seam_at, frame.velocity * 0.45 + outward * 6., 2.2, 2.4, 0.11, 0.65);
+        for _ in 0..3 {
+            let way = self.dice.ball();
+            self.shards.push(Shard {
+                at: seam_at + way * 0.8,
+                velocity: frame.velocity * 0.75 + outward * 18. + way * 22.,
+                turn: Quat::from_scaled_axis(way * 3.),
+                spin: self.dice.ball() * 16.,
+                size: 0.45 + self.dice.roll() * 0.65,
+                left: 5.0,
+                burns: false,
+                heavy: false,
+            });
+        }
+    }
+
+    /// Catastrophic dynamic breakup on kill or crash: every remaining intact structural section of
+    /// this specific aircraft shears apart with weapon-specific blast physics and tumbling debris!
+    pub fn shatter_plane(&mut self, frame: AirframeState, parts: &[Part; PARTS], broken_mask: u16, weapon: Weapon) {
+        self.explosion(frame.at, frame.velocity, 1.);
+        let (blast_min, blast_max, keep_vel, spin_scale, up_kick) = match weapon {
+            Weapon::Missile => (28., 64., 0.62, 1.35, 6.),
+            Weapon::Ground => (18., 44., 0.48, 1.20, 28.),
+            Weapon::Gun | Weapon::Debris => (14., 38., 0.80, 1.00, 4.),
+        };
+        let mut core_spawned = false;
+        for (part_idx, &part) in parts.iter().enumerate() {
+            if part.count == 0 || (broken_mask & (1 << part_idx)) != 0 {
+                continue;
+            }
+            let world_at = frame.at + frame.turn * part.pivot;
+            let local_dir = match part_idx {
+                PART_CORE => vec3(self.dice.both() * 0.25, -0.35, 0.25),
+                PART_NOSE => vec3(self.dice.both() * 0.35, 0.22, -1.0),
+                PART_LEFT_WING | PART_LEFT_TIP => vec3(-1.0, 0.25, 0.15),
+                PART_RIGHT_WING | PART_RIGHT_TIP => vec3(1.0, 0.25, 0.15),
+                PART_LEFT_FIN | PART_RIGHT_FIN => vec3(part.pivot.x.signum() * 0.45, 1.0, 0.25),
+                PART_LEFT_STAB | PART_RIGHT_STAB => vec3(part.pivot.x.signum() * 0.9, 0.20, 0.45),
+                _ => Vec3::Y,
+            }
+            .normalize_or(Vec3::Y);
+            let outward = frame.turn * local_dir;
+            let speed = blast_min + self.dice.roll() * (blast_max - blast_min);
+            let is_core = part_idx == PART_CORE;
+            let is_nose = part_idx == PART_NOSE;
+            let is_wing = matches!(part_idx, PART_LEFT_WING | PART_RIGHT_WING | PART_LEFT_TIP | PART_RIGHT_TIP);
+            let piece_vel = frame.velocity * (keep_vel + if is_core { 0.12 } else { self.dice.both() * 0.12 })
+                + outward * (if is_core { speed * 0.28 } else { speed })
+                + Vec3::Y * (up_kick * (0.5 + self.dice.roll()))
+                + self.dice.ball() * 10.;
+            let spin = self.dice.ball()
+                * spin_scale
+                * if is_core {
+                    2.6
+                } else if is_nose {
+                    4.2
+                } else {
+                    8.5
+                };
+            let mut state = frame.state;
+            state[0] = 0.; // Kill afterburner glow on torn airframe
+            state[1] = if is_core || is_nose { 0.98 } else { 0.86 };
+            let burns = is_core || is_nose || (is_wing && self.dice.roll() < 0.55);
+            if is_core {
+                core_spawned = true;
+            }
+            if self.pieces.len() < 128 {
+                self.pieces.push(Piece {
+                    model: part_model(frame.plane, part_idx),
+                    at: world_at,
+                    pivot: part.pivot,
+                    velocity: piece_vel,
+                    turn: frame.turn,
+                    spin,
+                    stretch: Vec3::splat(frame.scale),
+                    paint: frame.paint,
+                    state,
+                    controls: frame.controls,
+                    flutter: if is_core {
+                        0.
+                    } else if is_nose {
+                        2.5
+                    } else if is_wing {
+                        14.
+                    } else {
+                        11.
+                    },
+                    drag: if is_core {
+                        0.82
+                    } else if is_nose {
+                        0.76
+                    } else {
+                        0.62
+                    },
+                    left: if is_core { 12. } else { 9.5 },
+                    burns,
+                    heavy: is_core,
+                });
+            }
+        }
+        // Mix in smaller torn metal shrapnel plates alongside the real airframe sections.
+        for i in 0..9 {
+            let way = self.dice.ball();
+            self.shards.push(Shard {
+                at: frame.at + way * 3.5,
+                velocity: frame.velocity * (0.45 + 0.45 * self.dice.roll()) + way * 48. + Vec3::Y * up_kick * 0.5,
+                turn: Quat::from_scaled_axis(way * 3.),
+                spin: self.dice.ball() * 12.,
+                size: 0.55 + self.dice.roll() * 1.4,
+                left: 7.5,
+                burns: i < 3,
+                heavy: !core_spawned && i == 0,
+            });
+        }
+        // Secondary fuel & ordnance cook-offs.
         for _ in 0..3 {
             let wait = 0.16 + self.dice.roll() * 1.1;
-            let velocity = velocity * 0.4;
-            let size = 0.22 + self.dice.roll() * 0.3;
-            let at = at + velocity * wait * 0.8 + self.dice.ball() * 14. - Vec3::Y * 5. * wait * wait;
-            self.fuses.push(Fuse { wait, at, velocity, size });
+            let vel = frame.velocity * 0.45;
+            let size = 0.24 + self.dice.roll() * 0.30;
+            let at = frame.at + vel * wait * 0.8 + self.dice.ball() * 14. - Vec3::Y * 5. * wait * wait;
+            self.fuses.push(Fuse { wait, at, velocity: vel, size });
+        }
+    }
+
+    /// Launch any 3D map prop (sheared wind turbine rotor, radar array panel, roof slab, steel door)
+    /// into real 6-DOF tumbling flight with smoke, fire, and ground impact effects!
+    #[allow(clippy::too_many_arguments)]
+    pub fn toss_prop(
+        &mut self,
+        model: usize,
+        at: Vec3,
+        turn: Quat,
+        stretch: Vec3,
+        color: Vec3,
+        velocity: Vec3,
+        spin: Vec3,
+        burns: bool,
+        heavy: bool,
+    ) {
+        if self.pieces.len() < 128 {
+            self.pieces.push(Piece {
+                model,
+                at,
+                pivot: Vec3::ZERO,
+                velocity,
+                turn,
+                spin,
+                stretch,
+                paint: color.extend(1.).to_array(),
+                state: [0., 0.88, 0., -1.],
+                controls: [0.; 4],
+                flutter: if heavy { 0. } else { 5.5 },
+                drag: 0.72,
+                left: 9.0,
+                burns,
+                heavy,
+            });
+        }
+    }
+
+    /// Dynamic structural collapse of a ground building, hangar, fuel truck, or tower when destroyed!
+    pub fn collapse_structure(&mut self, at: Vec3, size: Vec3, color: Vec3, volatile: bool) {
+        let scale = (size.max_element() / 16.).clamp(0.45, 1.5);
+        if volatile {
+            self.explosion(at + Vec3::Y * 2., Vec3::Y * 14., 0.9 * scale);
+            self.blaze(at, 1.2 * scale, 70.);
+            self.scorch(at, 18. * scale);
+        } else {
+            self.sparks(at + Vec3::Y * (size.y * 0.4), Vec3::Y * 18., 22, 34.);
+            self.glow(at + Vec3::Y * 3., Vec3::ZERO, 18. * scale, 0.22, vec3(9., 5., 2.));
+            self.scorch(at, 14. * scale);
+            self.blaze(at, 0.75 * scale, 45.);
+            for _ in 0..14 {
+                let way = self.dice.ball();
+                let vel = vec3(way.x * 22., 8. + self.dice.roll() * 18., way.z * 22.) * scale;
+                let life = 4.5 + self.dice.roll() * 3.;
+                self.smoke(at + way * (size * 0.35), vel, 4.5 * scale, life, 0.26, 0.65);
+            }
+        }
+        // Launch 4–6 actual 3D tumbling architectural wall/roof slabs & steel wreckage plates!
+        let chunks = if volatile { 6 } else { 5 };
+        for i in 0..chunks {
+            let way = self.dice.ball();
+            let dir = vec3(way.x, 0.55 + self.dice.roll() * 0.85, way.z).normalize_or(Vec3::Y);
+            let vel = dir * (16. + self.dice.roll() * if volatile { 36. } else { 22. });
+            let slab = vec3(
+                (size.x * (0.22 + self.dice.roll() * 0.24)).clamp(1.2, 6.5),
+                (size.y * (0.14 + self.dice.roll() * 0.16)).clamp(0.6, 3.5),
+                (size.z * (0.22 + self.dice.roll() * 0.24)).clamp(1.2, 6.5),
+            );
+            let chunk_at =
+                at + vec3(way.x * size.x * 0.3, (0.3 + self.dice.roll() * 0.5) * size.y, way.z * size.z * 0.3);
+            let tint = color * (0.65 + 0.35 * self.dice.roll());
+            let spin = self.dice.ball() * 7.5;
+            self.toss_prop(
+                BOX,
+                chunk_at,
+                Quat::from_scaled_axis(way * 2.),
+                slab,
+                tint,
+                vel,
+                spin,
+                volatile || i < 2,
+                false,
+            );
+        }
+        for _ in 0..6 {
+            let way = self.dice.ball();
+            self.shards.push(Shard {
+                at: at + Vec3::Y * (size.y * 0.4) + way * 3.,
+                velocity: vec3(way.x * 28., 14. + self.dice.roll() * 24., way.z * 28.),
+                turn: Quat::from_scaled_axis(way * 3.),
+                spin: self.dice.ball() * 14.,
+                size: 0.7 + self.dice.roll() * 1.4,
+                left: 6.,
+                burns: volatile,
+                heavy: false,
+            });
         }
     }
 
@@ -625,6 +900,49 @@ impl Effects {
         });
         self.shards = shards;
 
+        let mut pieces = std::mem::take(&mut self.pieces);
+        pieces.retain_mut(|piece| {
+            piece.left -= seconds;
+            piece.velocity *= piece.drag.powf(seconds);
+            piece.velocity.y -= 9.8 * seconds;
+            // Severed wings & fins flutter and spiral aerodynamically instead of dropping like stones.
+            if piece.flutter > 0. {
+                let lift_axis = piece.turn * Vec3::Y;
+                let wave = (piece.left * 4.3 + piece.pivot.x).sin();
+                piece.velocity += lift_axis * (piece.flutter * wave) * seconds;
+            }
+            piece.at += piece.velocity * seconds;
+            piece.turn = (piece.turn * Quat::from_scaled_axis(piece.spin * seconds)).normalize();
+            if piece.burns && self.dice.roll() < seconds * 42. {
+                let big = if piece.heavy { 3.2 } else { 1.7 };
+                self.fire(piece.at, piece.velocity * 0.25, big, 0.75);
+                self.smoke(piece.at, piece.velocity * 0.12, big * 1.35, 3.8, 0.08, 0.62);
+            } else if !piece.burns && self.dice.roll() < seconds * 16. {
+                self.smoke(piece.at, piece.velocity * 0.18, 1.0, 2.2, 0.16, 0.36);
+            }
+            if piece.at.y < land.surface(piece.at) {
+                let water = land.ground(piece.at.x, piece.at.z) < 0.;
+                if piece.heavy {
+                    let at = piece.at.with_y(land.surface(piece.at) + 2.);
+                    self.fuses.push(Fuse { wait: 0., at, velocity: Vec3::Y * 14., size: 0.85 });
+                    if water {
+                        self.splash(at, 2.8);
+                    } else {
+                        self.blaze(at, 1.15, 85.);
+                        self.scorch(at, 28.);
+                    }
+                } else if water {
+                    self.splash(piece.at.with_y(0.), 1.1);
+                } else {
+                    self.dust(piece.at, 2.4);
+                    self.sparks(piece.at, Vec3::Y * 8., 6, 18.);
+                }
+                return false;
+            }
+            piece.left > 0.
+        });
+        self.pieces = pieces;
+
         let mut fallen = Vec::new();
         self.bullets.retain_mut(|b| {
             b.age += seconds;
@@ -753,6 +1071,19 @@ impl Effects {
             let mut thing = Thing::new(shard.at, shard.turn, Vec3::splat(shard.size), Vec3::splat(0.12));
             thing.state[1] = 0.7;
             things.push((SHARD, thing));
+        }
+        for piece in &self.pieces {
+            // Offset origin so the part rotates around its own true center of mass (`piece.pivot`).
+            let origin = piece.at - piece.turn * piece.pivot;
+            let thing = Thing {
+                at: origin,
+                turn: piece.turn.to_array(),
+                stretch: piece.stretch,
+                paint: piece.paint,
+                state: piece.state,
+                controls: piece.controls,
+            };
+            things.push((piece.model, thing));
         }
         for c in &self.chutes {
             let open = smooth(OPENS, OPENS + 0.8, c.age);

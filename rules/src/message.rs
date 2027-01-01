@@ -40,6 +40,10 @@ pub mod doing {
     pub const FIRE: u8 = 2;
     pub const BRAKE: u8 = 4;
     pub const REPAIR: u8 = 8;
+    /// An enemy radar/IR seeker is currently locking onto this aircraft.
+    pub const LOCKED: u8 = 16;
+    /// Actively flying a pilot-triggered maneuver (Cobra, Power Loop, etc.).
+    pub const MANEUVER: u8 = 32;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +166,10 @@ pub enum ToServer {
     StandDown,
     /// Only from the host.
     Set(Settings),
+    /// Who my missile seeker is currently locking onto (for RWR pre-launch warning).
+    Lock {
+        at: Option<Slot>,
+    },
 }
 
 /// Totals for a timed battle or a whole best-of-five.
@@ -180,7 +188,7 @@ pub struct MatchStats {
 }
 
 /// The insurance company's completely made-up price list, in plane order.
-pub const WRITE_OFF: [u32; crate::planes::PLANES.len()] = [85, 68, 110, 97, 12, 35, 4, 125, 185, 48, 73, 119];
+pub const WRITE_OFF: [u32; crate::planes::PLANES.len()] = [65, 68, 110, 97, 82, 35, 85, 125, 185, 48, 73, 119];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pilot {
@@ -265,6 +273,17 @@ pub enum Winner {
     Nobody,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Bonus {
+    FirstBlood,
+    GunKill,
+    ManeuverKill,
+    Revenge,
+    Savior,
+    Bounty,
+    RadarHit,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToClient {
     Welcome {
@@ -313,6 +332,11 @@ pub enum ToClient {
     },
     /// The best pilots of this server.
     Aces(Vec<Ace>),
+    /// Tactical combat bonus awarded to this pilot.
+    Bonus {
+        kind: Bonus,
+        points: u16,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

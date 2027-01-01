@@ -2,10 +2,12 @@
 
 use dogfight_rules::Random;
 use dogfight_rules::land::{Land, Map};
+use dogfight_rules::message::Weapon;
 use glam::{Quat, Vec3, vec3};
 
+use crate::effects::{AirframeState, Effects};
 use crate::gfx::Thing;
-use crate::gfx::assets::{BOX, CARRIER, HANGAR, HOUSE, LEG, MAST, Model, ROTOR};
+use crate::gfx::assets::{BOX, CARRIER, HANGAR, HOUSE, LEG, MAST, Model, PARTS, Part, RADAR_PANEL, ROTOR};
 use dogfight_rules::planes::plane;
 
 /// The flattest places near the sea, where people live.
@@ -166,13 +168,12 @@ pub fn stand(land: &Land, models: &[Model]) -> Vec<(usize, Thing)> {
 /// A plane on its wheels, whose nose points to `-z`.
 fn park(all: &mut Vec<(usize, Thing)>, models: &[Model], number: u8, at: Vec3, turn: Quat) {
     const BELLY: f32 = 2.35;
-    const PAINT: [f32; 4] = [0., 3., 0., 1.];
     let index = usize::from(number);
     let (model, rules) = (&models[index], plane(number));
     let mut thing = Thing::new(at + Vec3::Y * BELLY, turn, Vec3::splat(model.scale), vec3(0.16, 0.18, 0.20));
     thing.paint[3] = model.top;
     let own = 10 + (all.len() * 7) % 90;
-    thing.state = [0., 0., PAINT[index % 4] + 8. * own as f32, rules.tip.x];
+    thing.state = [0., 0., index as f32 + 16. * own as f32, rules.tip.x];
     // Wings swept, or tailplanes hanging down without pressure in the pipes.
     thing.controls = [-0.35, 0., 0., if number == 1 { 1. } else { 0. }];
     all.push((index, thing));
@@ -221,26 +222,347 @@ fn apron(land: &Land, models: &[Model], all: &mut Vec<(usize, Thing)>, middle: V
     }
 }
 
-/// The array sweeps over a striped tower until the final impact.
+/// The early-warning phased-array sweeps over a striped tower, progressively shedding array
+/// panels as missiles strike it (`remaining` 3 -> 2 -> 1 -> 0).
 pub fn radar(things: &mut Vec<(usize, Thing)>, at: Vec3, remaining: u8, seconds: f32) {
-    let grey = vec3(0.35, 0.38, 0.4);
+    let grey = vec3(0.35, 0.38, 0.40);
     let orange = vec3(1., 0.24, 0.025);
     let base = at - Vec3::Y * 54.;
-    things.push(block(base, Quat::IDENTITY, vec3(44., 10., 44.), grey * 0.5, 1.));
+    let dmg = f32::from(3_u8.saturating_sub(remaining)) / 3.;
+    let mut bunker = block(base, Quat::IDENTITY, vec3(44., 10., 44.), grey * 0.5, 1.);
+    bunker.1.state[1] = dmg * 0.9;
+    things.push(bunker);
     if remaining == 0 {
         return;
     }
+    // Tower tiers show progressive battle scorching and tilt slightly when crippled.
+    let lean = if remaining == 1 { Quat::from_rotation_z(0.08) } else { Quat::IDENTITY };
     for i in 0..4 {
         let color = if i % 2 == 0 { orange } else { Vec3::splat(0.85) };
-        things.push(block(base + Vec3::Y * (10. + i as f32 * 10.), Quat::IDENTITY, vec3(15., 10., 15.), color, 3.));
+        let mut tier = block(base + Vec3::Y * (10. + i as f32 * 10.), lean, vec3(15., 10., 15.), color, 3.);
+        tier.1.state[1] = dmg * (0.4 + 0.2 * i as f32);
+        things.push(tier);
     }
-    let turn = Quat::from_rotation_y(seconds * 1.3);
-    for i in -2..=2 {
+    // Damaged radar sweeps slower and stutters.
+    let pace = match remaining {
+        3 => 1.3,
+        2 => 0.72,
+        _ => 0.22,
+    };
+    let turn = lean * Quat::from_rotation_y(seconds * pace);
+    let panels: &[i32] = match remaining {
+        3 => &[-2, -1, 0, 1, 2],
+        2 => &[-1, 0, 1],
+        _ => &[0],
+    };
+    for &i in panels {
         let angle = i as f32 * 0.25;
         let centre = at + turn * vec3(44. * angle.sin(), -5., 44. * (angle.cos() - 1.));
         let facing = turn * Quat::from_rotation_y(angle);
-        things.push(block(centre, facing, vec3(11., 16., 3.), grey, 5.));
-        things.push(block(centre + Vec3::Y * 16., facing, vec3(11., 2., 3.), orange, 5.));
+        let mut panel = Thing::new(centre, facing, vec3(11.5, 18., 3.8), grey);
+        panel.state[1] = dmg * 0.85;
+        things.push((RADAR_PANEL, panel));
+    }
+}
+
+/// Dynamically blow off actual 3D radar array panels and striped tower sections when a missile
+/// strikes the Strike Radar Site!
+pub fn break_radar(effects: &mut Effects, at: Vec3, seconds: f32, prev: u8, now: u8) {
+    if now >= prev {
+        return;
+    }
+    let grey = vec3(0.35, 0.38, 0.40);
+    let orange = vec3(1., 0.24, 0.025);
+    let base = at - Vec3::Y * 54.;
+    let turn = Quat::from_rotation_y(seconds * 1.1);
+
+    let shed_panel = |effects: &mut Effects, i: i32| {
+        let angle = i as f32 * 0.25;
+        let centre = at + turn * vec3(44. * angle.sin(), 4., 44. * (angle.cos() - 1.));
+        let facing = turn * Quat::from_rotation_y(angle);
+        let out = (turn * vec3(i as f32 * 14. + 6., 18. + (i.abs() as f32) * 5., 22.)).normalize_or(Vec3::Y);
+        effects.toss_prop(
+            RADAR_PANEL,
+            centre,
+            facing,
+            vec3(11.5, 18., 3.8),
+            grey,
+            out * 38.,
+            vec3(2.8 * i.signum() as f32, 3.6, 2.2),
+            true,
+            false,
+        );
+    };
+
+    if prev >= 3 && now <= 2 {
+        shed_panel(effects, -2);
+        shed_panel(effects, 2);
+        effects.explosion(at, Vec3::Y * 10., 0.9);
+    }
+    if prev >= 2 && now <= 1 {
+        shed_panel(effects, -1);
+        shed_panel(effects, 1);
+        effects.explosion(at, Vec3::Y * 14., 1.1);
+    }
+    if now == 0 {
+        shed_panel(effects, 0);
+        effects.explosion(at, Vec3::Y * 18., 1.6);
+        effects.blaze(base + Vec3::Y * 10., 2.2, 120.);
+        effects.scorch(base, 42.);
+        for i in 0..4 {
+            let color = if i % 2 == 0 { orange } else { Vec3::splat(0.85) };
+            let ang = i as f32 * 1.57 + 0.4;
+            let vel = vec3(ang.cos() * 26., 16. + i as f32 * 6., ang.sin() * 26.);
+            effects.toss_prop(
+                BOX,
+                base + Vec3::Y * (14. + i as f32 * 10.),
+                Quat::IDENTITY,
+                vec3(13., 9., 13.),
+                color,
+                vel,
+                vec3(2.2, 3.1, -1.9),
+                i >= 2,
+                i == 3,
+            );
+        }
+    }
+}
+
+/// What kind of destructible ground structure an entry in `still` represents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropKind {
+    Static,
+    House,
+    Building,
+    Hangar,
+    Volatile,
+    TurbineRotor,
+    TurbineMast,
+    ParkedJet(usize),
+}
+
+struct PropState {
+    kind: PropKind,
+    hp: f32,
+    max_hp: f32,
+    destroyed: bool,
+    /// Bounding center & hit radius in world space.
+    center: Vec3,
+    radius: f32,
+    /// For turbine masts/nacelles, index of the paired spinning `ROTOR` so striking either detaches it.
+    linked_rotor: Option<usize>,
+}
+
+/// Live destructible state of all map assets on the current map.
+pub struct MapAssets {
+    pub still: Vec<(usize, Thing)>,
+    props: Vec<PropState>,
+}
+
+impl MapAssets {
+    pub fn new(land: &Land, models: &[Model]) -> Self {
+        let still = stand(land, models);
+        let mut props = Vec::with_capacity(still.len());
+        for (model, t) in &still {
+            let (kind, max_hp, center, radius) = match *model {
+                m if m < CARRIER => (PropKind::ParkedJet(m), 35., t.at, (t.stretch.x * 0.72).clamp(6., 12.)),
+                HOUSE => {
+                    let c = t.at + Vec3::Y * (t.stretch.y * 0.48);
+                    let r = t.stretch.max_element() * 0.62;
+                    (PropKind::House, 45., c, r)
+                }
+                HANGAR => {
+                    let c = t.at + Vec3::Y * (t.stretch.y * 0.45);
+                    let r = t.stretch.max_element() * 0.56;
+                    (PropKind::Hangar, 110., c, r)
+                }
+                ROTOR => (PropKind::TurbineRotor, 28., t.at, t.stretch.x * 0.92),
+                MAST if t.stretch.y > 60. => {
+                    let c = t.at + Vec3::Y * (t.stretch.y * 0.78);
+                    (PropKind::TurbineMast, 55., c, 18.)
+                }
+                BOX => {
+                    // Distinguish long bridge spans (keep static) vs volatile fuel trucks/containers vs buildings.
+                    if t.stretch.x > 60. || t.stretch.z > 60. {
+                        (PropKind::Static, 1., t.at, 0.)
+                    } else if t.stretch.y < 4.5 && t.stretch.max_element() < 15. {
+                        let c = t.at + Vec3::Y * (t.stretch.y * 0.5);
+                        (PropKind::Volatile, 22., c, t.stretch.max_element().max(4.5) * 0.65)
+                    } else {
+                        let c = t.at + Vec3::Y * (t.stretch.y * 0.5);
+                        let r = t.stretch.max_element() * 0.58;
+                        (PropKind::Building, 75., c, r)
+                    }
+                }
+                _ => (PropKind::Static, 1., t.at, 0.),
+            };
+            props.push(PropState { kind, hp: max_hp, max_hp, destroyed: false, center, radius, linked_rotor: None });
+        }
+        // Pair each Toholampi wind turbine mast AND nacelle box with its spinning rotor so striking
+        // either the blades, nacelle, or upper tower snaps off the giant spinning rotor!
+        for i in 0..props.len() {
+            let is_turbine_part = props[i].kind == PropKind::TurbineMast
+                || (props[i].kind == PropKind::Building && still[i].1.stretch == vec3(6., 6., 14.));
+            if is_turbine_part {
+                let xz = still[i].1.at.with_y(0.);
+                if let Some((j, _)) = props
+                    .iter()
+                    .enumerate()
+                    .find(|(j, p)| p.kind == PropKind::TurbineRotor && still[*j].1.at.with_y(0.).distance(xz) < 20.)
+                {
+                    props[i].linked_rotor = Some(j);
+                    if still[i].1.stretch == vec3(6., 6., 14.) {
+                        props[i].kind = PropKind::Volatile;
+                        props[i].hp = 30.;
+                        props[i].max_hp = 30.;
+                    }
+                }
+            }
+        }
+        Self { still, props }
+    }
+
+    pub fn nearby(&self, eye: Vec3, seconds: f32) -> Vec<(usize, Thing)> {
+        nearby(&self.still, eye, seconds)
+    }
+
+    /// Check if a bullet strikes any destructible map asset. Returns true if it hit something.
+    pub fn hit_bullet(
+        &mut self,
+        at: Vec3,
+        velocity: Vec3,
+        damage: f32,
+        effects: &mut Effects,
+        parts: &[[Part; PARTS]],
+    ) -> bool {
+        let mut hit_idx = None;
+        let mut best_d2 = f32::MAX;
+        for (i, p) in self.props.iter().enumerate() {
+            if p.kind == PropKind::Static || p.destroyed || p.radius <= 0. {
+                continue;
+            }
+            let d2 = at.distance_squared(p.center);
+            if d2 <= p.radius * p.radius && d2 < best_d2 {
+                best_d2 = d2;
+                hit_idx = Some(i);
+            }
+        }
+        let Some(i) = hit_idx else { return false };
+        effects.hit(at, velocity * 0.05);
+        self.apply_damage(i, damage, velocity.normalize_or(Vec3::Y) * 18., effects, parts);
+        true
+    }
+
+    /// Apply explosive / crash blast damage to all destructible map assets within `radius`.
+    pub fn blast(&mut self, at: Vec3, radius: f32, damage: f32, effects: &mut Effects, parts: &[[Part; PARTS]]) {
+        let mut victims = Vec::new();
+        for (i, p) in self.props.iter().enumerate() {
+            if p.kind == PropKind::Static || p.destroyed || p.radius <= 0. {
+                continue;
+            }
+            let dist = at.distance(p.center);
+            if dist <= radius + p.radius {
+                let falloff = (1. - dist / (radius + p.radius + 1.)).clamp(0.25, 1.);
+                let push = (p.center - at).normalize_or(Vec3::Y) * (28. * falloff);
+                victims.push((i, damage * falloff, push));
+            }
+        }
+        for (i, dmg, push) in victims {
+            self.apply_damage(i, dmg, push, effects, parts);
+        }
+    }
+
+    fn apply_damage(&mut self, i: usize, damage: f32, push: Vec3, effects: &mut Effects, parts: &[[Part; PARTS]]) {
+        if self.props[i].destroyed || self.props[i].kind == PropKind::Static {
+            return;
+        }
+        self.props[i].hp = (self.props[i].hp - damage).max(0.);
+        let frac = 1. - self.props[i].hp / self.props[i].max_hp;
+        self.still[i].1.state[1] = frac.clamp(0., 1.);
+        if self.props[i].hp > 0. {
+            // Visible dust / spark puff on non-lethal structural strike.
+            effects.smoke(self.props[i].center, Vec3::Y * 5., 2.2, 1.8, 0.22, 0.45);
+            return;
+        }
+        self.destroy(i, push, effects, parts);
+    }
+
+    fn destroy(&mut self, i: usize, push: Vec3, effects: &mut Effects, parts: &[[Part; PARTS]]) {
+        if self.props[i].destroyed {
+            return;
+        }
+        self.props[i].destroyed = true;
+        let kind = self.props[i].kind;
+        let linked = self.props[i].linked_rotor;
+        let (_, thing) = self.still[i];
+        let color = Vec3::from_slice(&thing.paint[..3]);
+        let turn = Quat::from_array(thing.turn);
+
+        match kind {
+            PropKind::Static => {}
+            PropKind::ParkedJet(plane_idx) => {
+                // Hide the intact parked jet and shatter it into all 10 real 3D aircraft sections!
+                self.still[i].1.stretch = Vec3::ZERO;
+                let frame = AirframeState {
+                    plane: plane_idx,
+                    at: thing.at,
+                    turn,
+                    velocity: push * 0.5 + Vec3::Y * 8.,
+                    scale: thing.stretch.x,
+                    paint: thing.paint,
+                    state: [0., 1., thing.state[2], thing.state[3]],
+                    controls: thing.controls,
+                };
+                effects.shatter_plane(frame, &parts[plane_idx], 0, Weapon::Missile);
+                effects.scorch(thing.at, 18.);
+                effects.blaze(thing.at, 1.0, 65.);
+            }
+            PropKind::TurbineRotor => {
+                // Sheared wind turbine rotor cartwheels wildly off the hub down to the valley!
+                self.still[i].1.stretch = Vec3::ZERO;
+                effects.explosion(thing.at, Vec3::Y * 6., 0.55);
+                effects.toss_prop(
+                    ROTOR,
+                    thing.at,
+                    turn,
+                    thing.stretch,
+                    color,
+                    push + vec3(8., 10., 14.),
+                    vec3(1.8, 1.2, 5.2),
+                    true,
+                    true,
+                );
+            }
+            PropKind::TurbineMast => {
+                // Snapping a turbine tower blasts off its spinning rotor & chars the tower top!
+                if let Some(r_idx) = linked {
+                    self.destroy(r_idx, push, effects, parts);
+                }
+                self.still[i].1.state[1] = 1.;
+                self.still[i].1.stretch.y *= 0.62;
+                effects.collapse_structure(self.props[i].center, vec3(10., 28., 10.), color, false);
+            }
+            PropKind::Volatile => {
+                // Fuel trucks, supply containers & turbine nacelles detonate violently!
+                if let Some(r_idx) = linked {
+                    self.destroy(r_idx, push, effects, parts);
+                }
+                self.still[i].1.stretch = Vec3::ZERO;
+                effects.collapse_structure(thing.at, thing.stretch, color, true);
+            }
+            PropKind::Hangar => {
+                // Blow out the hangar roof/doors into flying debris, leaving a scorched burning shell!
+                self.still[i].1.state[1] = 1.;
+                self.still[i].1.stretch.y *= 0.52;
+                effects.collapse_structure(thing.at, thing.stretch, color, true);
+            }
+            PropKind::House | PropKind::Building => {
+                // Collapse the house/building into a low smoking charred ruin + flying roof/wall slabs!
+                self.still[i].1.state[1] = 1.;
+                self.still[i].1.stretch.y *= 0.24;
+                effects.collapse_structure(thing.at, thing.stretch, color, false);
+            }
+        }
     }
 }
 
@@ -322,6 +644,9 @@ pub fn nearby(still: &[(usize, Thing)], eye: Vec3, seconds: f32) -> Vec<(usize, 
     let distance = |t: &Thing| t.at.distance_squared(eye);
     let mut things = Vec::with_capacity(still.len().min(LIMIT));
     for (model, t) in still {
+        if t.stretch.length_squared() < 1e-4 {
+            continue;
+        }
         let reach = match *model {
             HOUSE => (t.stretch.max_element() * 235.).clamp(1800., 9000.),
             LEG => 700.,
@@ -385,5 +710,19 @@ mod tests {
         let all = stand(&land, &crate::gfx::assets::models().1);
         let houses = all.iter().filter(|t| (t.0 == BOX || t.0 == HOUSE) && t.1.at.y < 400.).count();
         assert!((200..900).contains(&houses), "{houses}");
+    }
+
+    #[test]
+    fn map_assets_break_down_when_struck() {
+        let land = Map::Toholampi.detailed();
+        let (_, models, parts) = crate::gfx::assets::models_with_parts();
+        let mut assets = MapAssets::new(&land, &models);
+        let mut effects = Effects::new();
+        // Find a wind turbine rotor and destroy it with gunfire.
+        let rotor_idx = assets.still.iter().position(|(m, _)| *m == ROTOR).expect("toholampi has turbines");
+        let rotor_at = assets.still[rotor_idx].1.at;
+        assert!(assets.still[rotor_idx].1.stretch.x > 50.);
+        assert!(assets.hit_bullet(rotor_at, Vec3::NEG_Z * 500., 60., &mut effects, &parts));
+        assert_eq!(assets.still[rotor_idx].1.stretch, Vec3::ZERO);
     }
 }

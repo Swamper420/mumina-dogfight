@@ -15,10 +15,27 @@ fn halved(uv: vec2f) -> vec3f {
     return (tap(uv + t * vec2f(-1., -1.)) + tap(uv + t * vec2f(1., -1.)) + tap(uv + t * vec2f(-1., 1.)) + tap(uv + t)) * 0.17 + tap(uv) * 0.32;
 }
 
+fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+
+// Soft-knee Karis-weighted prefilter: suppresses firefly shimmer on snow sparkles and ocean glint.
 @fragment fn bright(in: Full) -> @location(0) vec4f {
-    let c = min(halved(in.uv), vec3f(24.));
+    let t = 1. / vec2f(textureDimensions(source));
+    let offsets = array(vec2f(0., 0.), vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+    let base_w = array(0.32, 0.17, 0.17, 0.17, 0.17);
+    var sum = vec3f(0.);
+    var weight = 0.;
+    for (var i = 0; i < 5; i++) {
+        let s_col = min(tap(in.uv + t * offsets[i]), vec3f(20.));
+        let kw = base_w[i] / (1. + luma(s_col));
+        sum += s_col * kw;
+        weight += kw;
+    }
+    let c = sum / max(weight, 1e-4);
     let top = max(c.r, max(c.g, c.b));
-    return vec4f(c * max(top - 1.25, 0.) / max(top, 0.001), 1.);
+    let knee = 0.45;
+    let soft = clamp(top - 1.25 + knee, 0., 2. * knee);
+    let contrib = max(top - 1.25, soft * soft / (4. * knee + 1e-4)) / max(top, 1e-4);
+    return vec4f(c * contrib, 1.);
 }
 
 @fragment fn down(in: Full) -> @location(0) vec4f { return vec4f(halved(in.uv), 1.); }
@@ -158,24 +175,27 @@ fn sunbeams(in: Full) -> vec3f {
     return vec4f(dot(min(c, vec3f(60.)), vec3f(0.4)) * vec3f(0.08, 0.30, 1.15) * 0.030 + sunbeams(in), 1.);
 }
 
-// The look of a war film: teal shadows, warm lights, hard contrast.
+// The look of a war film: teal shadows, warm lights, hard contrast — tuned for winter snow & night clarity.
 fn grade(color: vec3f) -> vec3f {
     let grey = dot(color, vec3f(0.2126, 0.7152, 0.0722));
-    var c = mix(vec3f(grey), color, 0.90);
+    var c = mix(vec3f(grey), color, select(0.92, 0.96, winter()));
     let dark = 1. - smoothstep(0., 0.48, grey);
     let light = smoothstep(0.32, 0.95, grey);
-    c *= mix(vec3f(1.), vec3f(0.74, 0.99, 1.16), dark * 0.78);
-    c *= mix(vec3f(1.), vec3f(1.09, 1.005, 0.87), light * 0.8);
-    c += vec3f(0.0004, 0.0032, 0.0052) * dark;
+    let night = s.zenith.w;
+    c *= mix(vec3f(1.), vec3f(0.78, 0.99, 1.14), dark * mix(0.72, 0.42, night));
+    let warm_tint = select(vec3f(1.08, 1.005, 0.89), vec3f(1.02, 1.01, 0.99), winter());
+    c *= mix(vec3f(1.), warm_tint, light * 0.78);
+    c += vec3f(0.0004, 0.0030, 0.0048) * dark;
     let curve = c * c * (3. - 2. * c);
-    return mix(c, curve, 0.34);
+    return mix(c, curve, mix(0.32, 0.18, night));
 }
 
-// Which way drops of water on the lens bend the picture, and how much light they take.
-fn drops(uv: vec2f) -> vec3f {
+// Which way drops of water on the lens bend the picture, how much light they take, and rim glint.
+fn drops(uv: vec2f) -> vec4f {
     let shape = s.size.z / s.size.w;
     var bend = vec2f(0.);
     var dark = 0.;
+    var rim = 0.;
     for (var k = 0; k < 2; k++) {
         let q = uv * vec2f(shape, 1.) * (7. + f32(k) * 9.) + f32(k) * 5.3;
         let cell = floor(q);
@@ -194,8 +214,9 @@ fn drops(uv: vec2f) -> vec3f {
         bend -= to * (0.35 + r2) * size * 0.14 * soft;
         // Lit from above, through the lower rim.
         dark += (r2 * r2 * -to.y * 0.55 + 0.05) * soft;
+        rim += smoothstep(0.45, 0.92, r2) * max(to.y, 0.) * soft;
     }
-    return vec3f(bend, dark);
+    return vec4f(bend, dark, rim);
 }
 
 // Another piece of the film 24 times a second like in the cinema: when each frame has its own, the
@@ -211,10 +232,12 @@ fn grain(at: vec2f) -> vec3f {
     let flat_out = vec2f(s.size.z / s.size.w, 1.);
     var uv = in.uv;
     var shade = 1.;
+    var drop_rim = 0.;
     if s.extra.x > 0.01 {
         let wet = drops(uv);
         uv += wet.xy;
         shade -= wet.z;
+        drop_rim = wet.w;
     }
     for (var i = 0; i < 2; i++) {
         let hot = s.heat[i];
@@ -240,24 +263,32 @@ fn grain(at: vec2f) -> vec3f {
     }
     let from_middle = in.uv - 0.5;
     let out_there = dot(from_middle, from_middle);
-    // Cheap glass bends the colours apart, far more so towards the edges and when it gets a knock.
-    // Speed smears along the same way.
-    let split = from_middle * (0.0025 + 0.062 * out_there) * (1. + 0.7 * s.mood.z + 0.8 * s.mood.y + 2.2 * s.mood.w);
+    // Clean, razor-sharp optics in calm cruise; dramatic chromatic split & radial smear under boost, high speed, or shockwaves.
+    let stress = 0.28 + 1.15 * s.mood.z + 1.0 * s.mood.y + 2.8 * s.mood.w;
+    let split = from_middle * (0.0012 + 0.030 * out_there) * stress;
     let smear = from_middle * 0.085 * s.mood.z * smoothstep(0.1, 0.7, sqrt(out_there));
-    var c = vec3f(0.);
-    var sum = vec3f(0.);
-    let dither = fract(52.9829189 * fract(dot(floor(in.at.xy), vec2f(0.06711056, 0.00583715))));
-    // The further the colours are apart, the more looks it takes to join them without a pattern.
     let apart = length((split * 2. + smear) * s.size.zw);
-    let looks = select(clamp(i32(apart * 0.6), 7, 20), 7, s.quality.w > 0.5);
-    for (var i = 0; i < looks; i++) {
-        let k = (f32(i) + dither) / f32(looks) * 2. - 1.;
-        // Red outside, then green, blue inside, each of them fairly sharp.
-        let color = max(1. - 2.6 * abs(k - vec3f(0.62, 0., -0.62)), vec3f(0.));
-        c += tap(uv - split * k - smear * (k + 1.) * 0.5) * color;
-        sum += color;
+    var c = vec3f(0.);
+    if apart < 1.25 {
+        c = tap(uv) * shade;
+    } else if s.mood.z < 0.02 && apart < 4.5 {
+        // Fast 3-tap R/G/B lens dispersion when calm at screen edges.
+        c = vec3f(tap(uv - split * 0.62).r, tap(uv).g, tap(uv + split * 0.62).b) * shade;
+    } else {
+        var sum = vec3f(0.);
+        let dither = fract(52.9829189 * fract(dot(floor(in.at.xy), vec2f(0.06711056, 0.00583715))));
+        let looks = select(clamp(i32(apart * 0.6), 7, 18), 7, s.quality.w > 0.5);
+        for (var i = 0; i < looks; i++) {
+            let k = (f32(i) + dither) / f32(looks) * 2. - 1.;
+            let color = max(1. - 2.6 * abs(k - vec3f(0.62, 0., -0.62)), vec3f(0.));
+            c += tap(uv - split * k - smear * (k + 1.) * 0.5) * color;
+            sum += color;
+        }
+        c *= shade / sum;
     }
-    c *= shade / sum;
+    if drop_rim > 0.001 {
+        c += (s.dim.rgb * 0.6 + BOLT * s.core.w * 1.4 + s.sunlight.rgb * 0.15) * drop_rim * 0.45;
+    }
     let soft = glow(uv);
     c += soft * 0.17;
     c += textureSampleLevel(streaks, once, in.uv, 0.).rgb;

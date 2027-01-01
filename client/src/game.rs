@@ -17,7 +17,8 @@ use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, clie
 use crate::battlefield::Battle;
 use crate::camera::Camera;
 use crate::controls::{Controls, Pad};
-use crate::effects::{Bead, Effects, flame, vapour};
+use crate::effects::{AirframeState, Bead, Effects, flame, vapour};
+use crate::gfx::assets::{BREAKABLE, part_model};
 use crate::gfx::ui::Page;
 use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Stir, Thing};
 use crate::launches::{self, Launches, Load};
@@ -85,6 +86,10 @@ pub struct Game {
     pub target: Option<Slot>,
     /// Seconds in the sight.
     pub lock: f32,
+    /// Last lock target sent to server (for pre-launch RWR warnings).
+    locked_sent: Option<Slot>,
+    /// True when an enemy radar/IR seeker is currently locking onto us.
+    pub rwr_locked: bool,
     launched: f64,
     since_round: f32,
     hits: HashMap<Slot, u8>,
@@ -116,7 +121,15 @@ pub struct Game {
     pub surfaces: Surfaces,
     /// Who is faster than sound.
     pub ahead: HashMap<Slot, bool>,
-    still: Vec<(usize, Thing)>,
+    /// Structural parts dynamically sheared off each plane in flight (bitmask over `0..PARTS`).
+    pub broken: HashMap<Slot, u16>,
+    /// Last observed health per slot, to detect fresh structural hits in real time.
+    prev_health: HashMap<Slot, u8>,
+    /// Per-life seed so every plane sheds parts in a unique, dynamic order.
+    break_seed: HashMap<Slot, u32>,
+    /// Previous Strike radar remaining hits, to trigger dynamic radar panel breakup on impact.
+    prev_radar: Option<u8>,
+    still: scenery::MapAssets,
     puff_clock: f32,
     #[cfg(feature = "demo")]
     demo: bool,
@@ -135,7 +148,7 @@ impl ClientGame for Game {
         let prefs = Prefs::load(touch);
         #[allow(unused_mut, reason = "only for pictures")]
         let mut gfx = Gfx::new(&start, Quality(prefs.quality));
-        let still = scenery::stand(&gfx.land, &gfx.models);
+        let still = scenery::MapAssets::new(&gfx.land, &gfx.models);
         let battle = Battle::new(&gfx.land);
         #[cfg(feature = "demo")]
         {
@@ -181,6 +194,8 @@ impl ClientGame for Game {
             firing: false,
             target: None,
             lock: 0.,
+            locked_sent: None,
+            rwr_locked: false,
             launched: 0.,
             since_round: 0.,
             hits: HashMap::new(),
@@ -204,6 +219,10 @@ impl ClientGame for Game {
             ride: None,
             surfaces: Surfaces::default(),
             ahead: HashMap::new(),
+            broken: HashMap::new(),
+            prev_health: HashMap::new(),
+            break_seed: HashMap::new(),
+            prev_radar: None,
             still,
             puff_clock: 0.,
             #[cfg(feature = "demo")]
@@ -308,7 +327,8 @@ impl Game {
             ToClient::Roster { pilots, settings, host, stage, strike, sky } => {
                 if self.gfx.land.map != settings.map {
                     self.gfx.set_map(settings.map, sky);
-                    self.still = scenery::stand(&self.gfx.land, &self.gfx.models);
+                    self.still = scenery::MapAssets::new(&self.gfx.land, &self.gfx.models);
+                    self.prev_radar = None;
                     self.battle = Battle::new(&self.gfx.land);
                     self.sync = Sync::default();
                     self.planes.clear();
@@ -317,6 +337,9 @@ impl Game {
                     self.weather = Weather::new();
                     self.effects = Effects::new();
                     self.launches = Launches::default();
+                    self.broken.clear();
+                    self.prev_health.clear();
+                    self.break_seed.clear();
                     self.hits.clear();
                     self.target = None;
                     self.lock = 0.;
@@ -332,12 +355,26 @@ impl Game {
                 self.pilots = pilots;
                 self.settings = settings;
                 self.host = host;
+                if let Some(strike) = strike {
+                    if let Some(prev) = self.prev_radar
+                        && strike.remaining < prev
+                    {
+                        let at = settings.map.layout().radar();
+                        scenery::break_radar(&mut self.effects, at, (self.now / 1000.) as f32, prev, strike.remaining);
+                    }
+                    self.prev_radar = Some(strike.remaining);
+                } else {
+                    self.prev_radar = None;
+                }
                 self.strike = strike;
                 if matches!(stage, Stage::Ready { .. }) {
                     self.doing = Doing::Menu;
                     self.replay.forget();
                     self.ride = None;
                     self.effects.clean();
+                    self.still = scenery::MapAssets::new(&self.gfx.land, &self.gfx.models);
+                    self.broken.clear();
+                    self.prev_health.clear();
                 }
                 if self.stage.fighting() && matches!(stage, Stage::Over { .. }) {
                     self.sounds.play(Cue::Kill, 1.2);
@@ -351,6 +388,7 @@ impl Game {
                 } else if matches!(self.stage, Stage::Over { .. }) && stage.fighting() {
                     self.replay.forget();
                     self.effects.clean();
+                    self.still = scenery::MapAssets::new(&self.gfx.land, &self.gfx.models);
                 }
                 self.stage = stage;
             }
@@ -358,44 +396,82 @@ impl Game {
                 let here = world.planes.iter().find(|p| p.slot == self.me);
                 if let Some(here) = here {
                     self.health = f32::from(here.health);
+                    self.rwr_locked = here.doing & doing::LOCKED != 0;
                     self.missing = None;
                 } else if self.doing == Doing::Fly {
+                    self.rwr_locked = false;
                     self.missing.get_or_insert(self.now);
+                } else {
+                    self.rwr_locked = false;
                 }
                 self.sync.hear(world, self.now);
             }
-            ToClient::Up { slot, pose } if slot == self.me => self.take_off(&pose),
-            ToClient::Up { .. } => {}
+            ToClient::Up { slot, pose } if slot == self.me => {
+                self.broken.remove(&slot);
+                self.prev_health.insert(slot, 100);
+                *self.break_seed.entry(slot).or_insert(u32::from(slot).wrapping_mul(2654435761)) =
+                    self.break_seed.get(&slot).copied().unwrap_or(0).wrapping_add(0x9E37_79B9);
+                self.take_off(&pose);
+            }
+            ToClient::Up { slot, .. } => {
+                self.broken.remove(&slot);
+                self.prev_health.insert(slot, 100);
+                *self.break_seed.entry(slot).or_insert(u32::from(slot).wrapping_mul(2654435761)) =
+                    self.break_seed.get(&slot).copied().unwrap_or(0).wrapping_add(0x9E37_79B9);
+            }
             ToClient::Down { slot, by, weapon, at, velocity } => {
                 let mut at = at;
-                if slot == self.me && self.doing != Doing::Menu {
+                let broken = self.broken.remove(&slot).unwrap_or(0);
+                self.prev_health.remove(&slot);
+                let controls = self.surfaces.of(slot).to_array();
+                let (turn, vel, number, color) = if slot == self.me && self.doing != Doing::Menu {
                     at = self.flight.at;
-                    self.effects.wreck(at, self.flight.velocity);
-                    self.camera.shake.shock(1.);
-                    self.doing = Doing::Dead { by: by.filter(|by| *by != self.me), at, since: self.now };
-                    self.sounds.gun(0.);
-                    self.sounds.warn(0., 0.);
+                    let num = self.pilot(self.me).map_or(self.prefs.plane, |p| p.plane);
+                    (self.flight.turn, self.flight.velocity, num, BLUE)
                 } else {
                     let seen = self.planes.iter().find(|p| p.slot == slot);
                     at = seen.map_or(at, |p| p.at);
-                    self.effects.wreck(at, velocity);
-                    if weapon != Weapon::Ground {
-                        self.battle.wreck(at, velocity);
-                    }
+                    let turn = seen.map_or_else(|| gfx::towards(velocity.normalize_or(Vec3::NEG_Z)), |p| p.turn);
+                    let num = self.pilot(slot).map_or(0, |p| p.plane);
+                    let col = if self.foe(slot) { RED } else { BLUE };
+                    (turn, velocity, num, col)
+                };
+                let (index, thing) = self.plane_thing(number, slot, (at, turn), color, 0., 1.);
+                let frame = AirframeState {
+                    plane: index,
+                    at,
+                    turn,
+                    velocity: vel,
+                    scale: thing.stretch.x,
+                    paint: thing.paint,
+                    state: thing.state,
+                    controls,
+                };
+                self.effects.shatter_plane(frame, &self.gfx.parts[index], broken, weapon);
+                if slot == self.me && self.doing != Doing::Menu {
+                    self.camera.shake.shock(1.);
+                    self.doing = Doing::Dead { by: by.filter(|by| *by != self.me), at, since: self.now };
+                    self.rwr_locked = false;
+                    self.sounds.gun(0.);
+                    self.sounds.warn(0., 0., 0.);
+                } else if weapon != Weapon::Ground {
+                    self.battle.wreck(at, velocity);
                 }
                 // Whoever has the time gets out.
                 if weapon != Weapon::Ground && at.y > self.gfx.land.surface(at) + 60. {
                     let color = if self.foe(slot) { RED } else { BLUE };
-                    self.effects.eject(at, if slot == self.me { self.flight.velocity } else { velocity }, color);
+                    self.effects.eject(at, vel, color);
                 }
                 if at.y < 25. && self.gfx.land.ground(at.x, at.z) < 0. {
                     self.effects.splash(at.with_y(0.), 2.6);
                 } else if at.y < self.gfx.land.surface(at) + 14. {
                     self.effects.scorch(at, 28.);
                 }
+                if at.y < self.gfx.land.surface(at) + 120. {
+                    self.still.blast(at, 58., 120., &mut self.effects, &self.gfx.parts);
+                }
                 if let Some(by) = by.filter(|by| *by != slot) {
-                    let velocity = if slot == self.me { self.flight.velocity } else { velocity };
-                    self.replay.caught(self.now, (by, slot), weapon, at, velocity);
+                    self.replay.caught(self.now, (by, slot), weapon, at, turn, vel, number, broken, controls);
                 }
                 self.sounds.play_at(Cue::Boom, 1.5, at, &view);
                 self.sounds.play_at(Cue::Far, 1.8, at, &view);
@@ -428,6 +504,7 @@ impl Game {
             ToClient::Hurting { weapon, .. } => self.hit_news(weapon),
             ToClient::Boom { at } => {
                 self.effects.explosion(at, Vec3::ZERO, 0.62);
+                self.still.blast(at, 46., 95., &mut self.effects, &self.gfx.parts);
                 if self.gfx.land.surface(at) + 12. > at.y && self.gfx.land.ground(at.x, at.z) < 0. {
                     self.effects.splash(at.with_y(0.), 1.6);
                 } else if self.gfx.land.surface(at) + 7. > at.y {
@@ -450,6 +527,7 @@ impl Game {
                 }
             }
             ToClient::Aces(aces) => self.aces = aces,
+            ToClient::Bonus { kind, points } => self.bonus_news(kind, points),
         }
     }
 
@@ -468,6 +546,8 @@ impl Game {
         self.jammed = false;
         self.target = None;
         self.lock = 0.;
+        self.locked_sent = None;
+        self.rwr_locked = false;
         self.camera.jump(&self.flight);
         self.battle.calm();
         self.sounds.say(Say::Go, self.now);
@@ -492,8 +572,12 @@ impl Game {
                 self.stick = Stick::default();
                 self.firing = false;
                 self.lock = 0.;
+                if self.locked_sent.is_some() {
+                    self.locked_sent = None;
+                    tell(&ToServer::Lock { at: None });
+                }
                 self.sounds.gun(0.);
-                self.sounds.warn(0., 0.);
+                self.sounds.warn(0., 0., 0.);
             }
         }
         if !self.replay.plays() {
@@ -636,7 +720,19 @@ impl Game {
         if wreck {
             let at = self.flight.at + self.flight.forward() * 420. + self.flight.right() * 60.;
             let at = at.with_y(at.y.max(self.gfx.land.surface(at) + 25.));
-            self.effects.wreck(at, self.flight.velocity * 0.8);
+            let num = self.prefs.plane;
+            let (index, thing) = self.plane_thing(num, Slot::MAX, (at, self.flight.turn), RED, 0., 1.);
+            let frame = AirframeState {
+                plane: index,
+                at,
+                turn: self.flight.turn,
+                velocity: self.flight.velocity * 0.8,
+                scale: thing.stretch.x,
+                paint: thing.paint,
+                state: thing.state,
+                controls: [0.; 4],
+            };
+            self.effects.shatter_plane(frame, &self.gfx.parts[index], 0, Weapon::Missile);
             self.battle.wreck(at, self.flight.velocity * 0.8);
             self.effects.eject(at, self.flight.velocity * 0.8, RED);
             self.felt(at, 1.);
@@ -805,7 +901,8 @@ impl Game {
             self.here_sent = self.now;
             let flags = (u8::from(stick.boost) * doing::BOOST)
                 | (u8::from(self.firing) * doing::FIRE)
-                | (u8::from(stick.brake) * doing::BRAKE);
+                | (u8::from(stick.brake) * doing::BRAKE)
+                | (u8::from(self.maneuver_status() == Status::Active) * doing::MANEUVER);
             tell(&ToServer::Here {
                 pose: Pose::new(self.flight.at, self.flight.turn, self.flight.velocity),
                 doing: flags,
@@ -816,14 +913,20 @@ impl Game {
         let loud = if self.camera.inside { 0.5 } else { 0.75 };
         self.sounds.engine(self.flight.power, loud, smooth(120., 420., speed) * 0.5 + smooth(4., 9., load) * 0.25);
         let alarm = self.threat().map_or(0., |far| 1. - (far / 2600.).min(0.99));
+        let rwr = if self.rwr_locked && alarm <= 0. { 1. } else { 0. };
         let lock = (self.lock / missile::LOCK_SECONDS).min(1.);
-        self.sounds.warn(alarm, if self.missiles >= 1. { lock } else { 0. });
+        self.sounds.warn(alarm, rwr, if self.missiles >= 1. { lock } else { 0. });
+    }
+
+    /// Position and distance of the nearest missile that follows us.
+    pub fn threat_missile(&self) -> Option<(Vec3, f32)> {
+        let missiles = self.sync.latest()?.missiles.iter().filter(|m| m.to == Some(self.me));
+        missiles.map(|m| (m.at, m.at.distance(self.flight.at))).min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     /// Distance of the nearest missile that follows us.
     pub fn threat(&self) -> Option<f32> {
-        let missiles = self.sync.latest()?.missiles.iter().filter(|m| m.to == Some(self.me));
-        missiles.map(|m| m.at.distance(self.flight.at)).min_by(f32::total_cmp)
+        self.threat_missile().map(|(_, far)| far)
     }
 
     /// Keep a target, and get a lock on it.
@@ -851,13 +954,24 @@ impl Game {
             self.target = slot;
             self.lock = 0.;
         }
-        let in_sight =
-            seen.is_some_and(|apart| apart.length() < missile::RANGE && forward.angle_between(apart) < missile::CONE);
+        let in_sight = seen.is_some_and(|apart| {
+            apart.length() < missile::RANGE
+                && forward.angle_between(apart) < missile::CONE
+                && self.gfx.land.visible(self.flight.at, self.flight.at + apart)
+        });
         self.lock = if in_sight {
             (self.lock + seconds).min(missile::LOCK_SECONDS)
         } else {
             (self.lock - seconds * 2.5).max(0.)
         };
+        let locking = (self.lock > 0.25 && self.missiles >= 1.)
+            .then_some(self.target)
+            .flatten()
+            .filter(|slot| *slot != RADAR_SITE);
+        if locking != self.locked_sent {
+            self.locked_sent = locking;
+            tell(&ToServer::Lock { at: locking });
+        }
     }
 
     pub fn locked(&self) -> bool {
@@ -964,17 +1078,34 @@ impl Game {
         let mut struck = Vec::new();
         let foes: Vec<&Seen> = self.planes.iter().filter(|p| self.foe(p.slot)).collect();
         let size = if self.touch { 9.5 } else { 7.5 };
+        let land = &self.gfx.land;
+        let parts = &self.gfx.parts;
+        let still = &mut self.still;
+        let mut hit_sounds = Vec::new();
+        let mut bullets = std::mem::take(&mut self.effects.bullets);
         // Rounds move at the end of the frame, so look at the way they are about to go.
-        self.effects.bullets.retain(|b| {
-            if !b.mine || b.age > gun::RANGE / gun::SPEED {
+        bullets.retain(|b| {
+            if b.age > gun::RANGE / gun::SPEED {
                 return true;
             }
-            let hit = foes.iter().find(|p| missile::closest(b.at, b.velocity, p.at, p.velocity, 0.034) < size);
-            if let Some(p) = hit {
-                struck.push((p.slot, p.at, p.velocity));
+            if b.mine {
+                let hit = foes.iter().find(|p| missile::closest(b.at, b.velocity, p.at, p.velocity, 0.034) < size);
+                if let Some(p) = hit {
+                    struck.push((p.slot, p.at, p.velocity));
+                    return false;
+                }
             }
-            hit.is_none()
+            // Low bullets can strike destructible houses, hangars, wind turbines, fuel trucks & parked jets!
+            if b.at.y < land.surface(b.at) + 240. && still.hit_bullet(b.at, b.velocity, 12., &mut self.effects, parts) {
+                hit_sounds.push(b.at);
+                return false;
+            }
+            true
         });
+        self.effects.bullets = bullets;
+        for at in hit_sounds {
+            self.sounds.play_at(Cue::Crack, 0.45, at, &self.camera.view);
+        }
         for (slot, at, velocity) in struck {
             *self.hits.entry(slot).or_default() += 1;
             let mut dice = dogfight_rules::Random(self.now.to_bits() ^ u64::from(slot) << 7 | 1);
@@ -1093,7 +1224,7 @@ impl Game {
         }
     }
 
-    fn plane_thing(
+    pub fn plane_thing(
         &self,
         number: u8,
         slot: Slot,
@@ -1108,17 +1239,100 @@ impl Game {
         let model = &self.gfx.models[index];
         let mut thing = Thing::new(at, turn, Vec3::splat(model.scale), color);
         thing.paint[3] = model.top;
-        const PAINT: [f32; PLANES.len()] = [0., 0., 0., 3., 2., 1., 2., 3., 3., 0., 1., 0.];
-        let camouflage = PAINT[index];
-        // With the number on its fins.
+        // Each aircraft carries its own bespoke real-world operator livery (`index % 16`),
+        // plus its two-digit tactical fin number packed above it (`* 16`).
         let seen = 10 + (index * 23 + slot * 37) % 90;
-        thing.state = [heat, damage, camouflage + 8. * seen as f32, plane(number).tip.x];
+        thing.state = [heat, damage, index as f32 + 16. * seen as f32, plane(number).tip.x];
         (index, thing)
+    }
+
+    /// Dynamically shear off peripheral surfaces (wingtips, fins, stabilizers/canards) when an
+    /// aircraft crosses damage thresholds while still flying. Restores parts if repaired at base.
+    fn update_breakdown(&mut self, seen: &Seen, number: u8, color: Vec3, controls: [f32; 4]) {
+        if self.replay.plays() {
+            return;
+        }
+        let (slot, health, at, turn, velocity) = (seen.slot, seen.health, seen.at, seen.turn, seen.velocity);
+        if health >= 98 {
+            self.broken.remove(&slot);
+            self.prev_health.insert(slot, health);
+            return;
+        }
+        let prev = self.prev_health.insert(slot, health).unwrap_or(100);
+        if health >= prev {
+            return;
+        }
+        // Up to 4 peripheral surfaces can dynamically tear off in flight at 78 / 56 / 34 / 16% HP.
+        let target_lost = [78_u8, 56, 34, 16].iter().filter(|&&t| health <= t).count();
+        let entry = self.broken.entry(slot).or_insert(0);
+        let mut broken = *entry;
+        let already = broken.count_ones() as usize;
+        if target_lost <= already {
+            return;
+        }
+        let index = usize::from(number).min(PLANES.len() - 1);
+        let seed = *self
+            .break_seed
+            .entry(slot)
+            .or_insert_with(|| u32::from(slot).wrapping_mul(2_654_435_761) ^ (index as u32 * 40_503));
+        // Build a per-plane dynamic break order over available breakable surfaces.
+        let mut order = BREAKABLE;
+        let mut rng = seed ^ 0xA5A5_5A5A;
+        for i in (1..order.len()).rev() {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let j = ((rng >> 16) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let (_, base_thing) = self.plane_thing(number, slot, (at, turn), color, 0., 1. - f32::from(health) / 100.);
+        let frame = AirframeState {
+            plane: index,
+            at,
+            turn,
+            velocity,
+            scale: base_thing.stretch.x,
+            paint: base_thing.paint,
+            state: base_thing.state,
+            controls,
+        };
+        let mut shed_any = false;
+        for &part_idx in &order {
+            if broken.count_ones() as usize >= target_lost {
+                break;
+            }
+            if broken & (1 << part_idx) != 0 {
+                continue;
+            }
+            let part = self.gfx.parts[index][part_idx];
+            if part.count == 0 {
+                continue;
+            }
+            broken |= 1 << part_idx;
+            self.effects.shed_part(frame, part_idx, part);
+            shed_any = true;
+        }
+        *self.broken.entry(slot).or_insert(0) = broken;
+        if shed_any {
+            self.sounds.play_at(Cue::Crack, 0.85, at, &self.camera.view);
+        }
+    }
+
+    /// Push either the whole intact jet (1 draw call) or its remaining attached structural sections.
+    fn push_plane(&self, things: &mut Vec<(usize, Thing)>, slot: Slot, (index, thing): (usize, Thing)) {
+        let broken = self.broken.get(&slot).copied().unwrap_or(0);
+        if broken == 0 || self.replay.plays() {
+            things.push((index, thing));
+            return;
+        }
+        for (part_idx, part) in self.gfx.parts[index].iter().enumerate() {
+            if (broken & (1 << part_idx)) == 0 && part.count > 0 {
+                things.push((part_model(index, part_idx), thing));
+            }
+        }
     }
 
     fn draw(&mut self, seconds: f32) {
         let eye = self.camera.view.eye;
-        let mut things = scenery::nearby(&self.still, eye, (self.now / 1000.) as f32);
+        let mut things = self.still.nearby(eye, (self.now / 1000.) as f32);
         let (mut dots, mut beams) = (Vec::new(), Vec::new());
         self.puff_clock += seconds;
         let puff = self.puff_clock > 0.035;
@@ -1146,10 +1360,12 @@ impl Game {
             let number = self.pilot(p.slot).map_or(0, |q| q.plane);
             let color = if self.foe(p.slot) { RED } else { BLUE };
             let heat = if p.doing & doing::BOOST != 0 { 1. } else { 0.15 };
+            let controls = self.surfaces.step(p.slot, surfaces::seen(number, plane(number), p), seconds).to_array();
+            self.update_breakdown(p, number, color, controls);
             let mut thing =
                 self.plane_thing(number, p.slot, (p.at, p.turn), color, heat, 1. - f32::from(p.health) / 100.);
-            thing.1.controls = self.surfaces.step(p.slot, surfaces::seen(number, plane(number), p), seconds).to_array();
-            things.push(thing);
+            thing.1.controls = controls;
+            self.push_plane(&mut things, p.slot, thing);
             let load = Load { slot: p.slot, number, left: p.missiles, at: p.at, turn: p.turn };
             self.racks(&mut things, load, seconds);
             self.dress(p, number, &mut beams, &mut dots, puff);
@@ -1160,22 +1376,32 @@ impl Game {
             let number = self.pilot(self.me).map_or(self.prefs.plane, |p| p.plane);
             let asked = surfaces::asked(number, &self.stick, self.flight.speed());
             let controls = self.surfaces.step(self.me, asked, seconds);
+            self.update_breakdown(&own, number, BLUE, controls.to_array());
             if !inside {
                 let heat = 0.12 + (self.flight.power - 0.9).max(0.) * 0.8;
                 let mut thing =
                     self.plane_thing(number, self.me, (own.at, own.turn), BLUE, heat, 1. - self.health / 100.);
                 thing.1.controls = controls.to_array();
-                things.push(thing);
+                self.push_plane(&mut things, self.me, thing);
                 let load = Load { slot: self.me, number, left: own.missiles, at: own.at, turn: own.turn };
                 self.racks(&mut things, load, seconds);
+            } else {
+                // First-person 3D fighter cockpit frame + painted nose cone matching the player's jet.
+                let long = (-plane(number).nose * 2.).max(15.);
+                let seat = own.at + own.turn * vec3(0., 1.25, -long * 0.24);
+                let cockpit = &self.gfx.models[gfx::assets::COCKPIT];
+                let mut thing = Thing::new(seat, own.turn, Vec3::splat(cockpit.scale), BLUE);
+                let camo = usize::from(number).min(PLANES.len() - 1) as f32;
+                let caution = f32::from(u8::from(self.threat().is_some() || self.rwr_locked || self.pull_up()));
+                thing.state = [caution, 1. - self.health / 100., camo, 99.];
+                things.push((gfx::assets::COCKPIT, thing));
             }
             let others = beams.len();
             self.dress(&own, number, &mut beams, &mut dots, puff && !inside);
             if inside {
                 beams.truncate(others);
-            } else {
-                self.gun_smoke(puff);
             }
+            self.gun_smoke(puff);
             focus = own.at;
         }
         if self.doing == Doing::Menu {

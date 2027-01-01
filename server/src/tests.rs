@@ -567,3 +567,24 @@ fn a_kill_by_debris_counts_for_who_made_it_but_not_against_friends() {
         assert_eq!((game.seats[0].kills, game.seats[0].stats.crashes), (0, 0));
     }
 }
+
+#[test]
+fn rwr_lock_warning_and_tactical_bonuses_work() {
+    let mut game = duel();
+    say(&mut game, 1, &ToServer::Lock { at: Some(1) });
+    run(&mut game, 1000, 1);
+    let worlds: Vec<_> = heard()
+        .into_iter()
+        .filter_map(|m| match m {
+            ToClient::World(w) => Some(w),
+            _ => None,
+        })
+        .collect();
+    assert!(worlds.iter().any(|w| w.planes.iter().any(|p| p.slot == 1 && p.doing & doing::LOCKED != 0)));
+    // First blood + gun kill bonus.
+    game.seats[1].health = 1.;
+    say(&mut game, 1, &ToServer::Hit { who: 1, rounds: 1 });
+    assert_eq!(game.seats[0].kills, 1);
+    assert!(game.seats[0].score >= 175, "expected base 100 + FirstBlood 50 + GunKill 25, got {}", game.seats[0].score);
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Bonus { kind: Bonus::FirstBlood, points: 50 })));
+}

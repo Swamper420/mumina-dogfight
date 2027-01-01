@@ -138,9 +138,16 @@ fn water(toward: vec3f) -> vec3f {
             let frost = smoothstep(0.37, 0.76, drift * 0.74 + puff(vec3f(p.xz / 47., 0.61)) * 0.26);
             let ice = mix(vec3f(0.09, 0.19, 0.26), vec3f(0.51, 0.64, 0.75), frost);
             let up = vec3f(0., 1., 0.);
-            let shade = textureSampleLevel(daylight, once, map, 0.).r * wide_shadow(d * far, up);
-            let lit = sky_ambient(up) + s.sunlight.rgb * s.sun.y * shade * cloud_shadow(p);
-            return haze(ice * lit, d, far);
+            let shade = textureSampleLevel(daylight, once, map, 0.).r * wide_shadow(d * far, up) * cloud_shadow(p);
+            let lit = sky_ambient(up) + s.sunlight.rgb * s.sun.y * shade;
+            let bare = 1. - frost;
+            let rough = mix(0.68, 0.14, bare);
+            let facing = max(-d.y, 0.03);
+            let shine = (0.03 + 0.97 * pow(1. - facing, 5.)) * bare * 0.65;
+            let m = normalize(vec3f(d.x, abs(d.y) + 0.02, d.z));
+            var c = mix(ice * lit, sky(m), shine);
+            c += s.sunlight.rgb * shade * min(glint(up, -d, rough), 8.) * bare * 0.28;
+            return haze(c, d, far);
         }
     }
     // What one pixel covers, longer the flatter it is looked at.
@@ -249,6 +256,24 @@ fn water(toward: vec3f) -> vec3f {
     }
     if carriers() {
         foam = max(foam, max(wake(p.xz, s.bases[0].xy, s.bases[0].z), wake(p.xz, s.bases[1].xy, s.bases[1].z)));
+    }
+    // Low-flying jets carve a churning downwash furrow behind them across the water.
+    if far < 1400. {
+        for (var i = 0; i < 8; i++) {
+            let st = s.stirs[i * 2];
+            let vel = s.stirs[i * 2 + 1];
+            if st.w <= 0. || vel.w <= 0. || st.y > 42. { continue; }
+            let spd = length(vel.xz);
+            if spd < 40. { continue; }
+            let dir = vel.xz / spd;
+            let rel = p.xz - st.xz;
+            let behind = -dot(rel, dir);
+            if behind < -8. || behind > 220. { continue; }
+            let across = abs(rel.x * dir.y - rel.y * dir.x);
+            let band = smoothstep(10. + behind * 0.08, 2.5, across) * smoothstep(-4., 12., behind) * exp(-behind / 95.);
+            let low_jet = smoothstep(42., 8., st.y);
+            foam = max(foam, band * low_jet * (0.55 + 0.45 * fine));
+        }
     }
     c = mix(c, vec3f(0.80, 0.84, 0.86) * (vec3f(0.30, 0.36, 0.44) * s.dim.rgb + BOLT * s.core.w + s.sunlight.rgb * sun * 0.34), clamp(foam, 0., 1.) * 0.9);
     return haze(c, d, far);

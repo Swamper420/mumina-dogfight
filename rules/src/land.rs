@@ -165,6 +165,24 @@ impl Land {
     pub fn surface(&self, at: Vec3) -> f32 {
         self.ground(at.x, at.z).max(0.)
     }
+
+    /// Whether terrain does not block the straight line between `from` and `to`.
+    #[must_use]
+    pub fn visible(&self, from: Vec3, to: Vec3) -> bool {
+        let span = from.distance(to);
+        if span < 80. {
+            return true;
+        }
+        let steps = ((span / 90.).ceil() as usize).clamp(2, 48);
+        for k in 1..steps {
+            let t = k as f32 / steps as f32;
+            let at = from.lerp(to, t);
+            if at.y < self.surface(at) + 4. {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -253,5 +271,18 @@ mod tests {
             assert!(large.ground(base.x, base.z) < -15.);
         }
         assert!((large.ground(layout.field.x, layout.field.z) - layout.field.y).abs() < 1.);
+    }
+
+    #[test]
+    fn terrain_blocks_line_of_sight_behind_mountains() {
+        let land = Map::Island.coarse();
+        let (peak_idx, &peak_h) = land.heights.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let size = land.map.layout().size;
+        let cell = size / land.points as f32;
+        let px = (peak_idx % land.points) as f32 * cell - size / 2.;
+        let pz = (peak_idx / land.points) as f32 * cell - size / 2.;
+        let low = peak_h - 350.;
+        assert!(!land.visible(vec3(px - 1800., low, pz), vec3(px + 1800., low, pz)));
+        assert!(land.visible(vec3(px - 1800., peak_h + 200., pz), vec3(px + 1800., peak_h + 200., pz)));
     }
 }

@@ -155,5 +155,6 @@ fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f
     let turned = max(dot(d, s.sun.xyz), 0.);
     let ahead = 0.46 + (0.7 * pow(turned, 4.) + 1.6 * pow(turned, 24.)) * (1. - 0.65 * solid);
     let c = s.sunlight.rgb * light * ahead * cloud_shadow(in.middle.xyz + s.eye.xyz) + (vec3f(0.36, 0.44, 0.56) * s.dim.rgb + BOLT * s.core.w) * sky_light;
-    return vec4f(mix(sky(vec3f(d.x, max(d.y, 0.03), d.z)) * solid, c, thin), solid);
+    let clear = clear_view(in.middle.xyz);
+    return vec4f(mix(sky(vec3f(d.x, max(d.y, 0.03), d.z)) * solid, c, thin) * clear, solid * clear);
 }

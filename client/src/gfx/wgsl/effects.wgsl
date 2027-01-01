@@ -127,7 +127,11 @@ struct Streak {
     let b = beam_.b.xyz - s.eye.xyz;
     let at = mix(a, b, end);
     let along = normalize(b - a + vec3f(0., 0., 1e-5));
-    let out_ = normalize(cross(along, normalize(at)) + vec3f(1e-6));
+    let view_dir = normalize(at + vec3f(0., 0., 1e-5));
+    let raw_cross = cross(along, view_dir);
+    // Avoid billboard collapse when viewing an afterburner or beam straight along its axis.
+    let fallback = cross(along, select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(along.y) > 0.9));
+    let out_ = normalize(select(raw_cross, fallback, dot(raw_cross, raw_cross) < 1e-4));
     // Never thinner than a pixel, only fainter.
     let half_width = mix(beam_.a.w, beam_.b.w, end);
     let least = length(at) * s.lens.w * 0.8;
@@ -179,12 +183,14 @@ fn streak_itself(in: Streak) -> vec4f {
         return vec4f((veil + fire + bead) * flicker * in.color.rgb * thin, 0.);
     }
     if kind == 2 {
-        // Vapour: soft, lit by the sun.
+        // Vapour: soft, lit by the sun, with warm rocket-motor glow right behind fresh missile exhaust.
         let at = in.near + s.eye.xyz;
         let wisps = puff(at / 31.) * 0.6 + puff(at / 9.) * 0.4;
         let soft = pow(1. - across, 1.3) * smoothstep(0.22, 0.62, wisps + (1. - across) * 0.16);
         let a = in.color.a * soft * smoothstep(3., 16., far);
-        return vec4f(mix(sky(in.near / far), in.color.rgb * 0.68 * steam(in.sun, in.uv.y, a), thin) * a, a);
+        let fresh = smoothstep(26., 1., in.long) * smoothstep(0.2, 0.8, in.color.a);
+        let motor = vec3f(2.8, 1.15, 0.35) * fresh * (1. - across * 0.6);
+        return vec4f(mix(sky(in.near / far), in.color.rgb * 0.68 * steam(in.sun, in.uv.y, a) + motor, thin) * a, a);
     }
     if kind == 4 {
         // A vortex: a thin core inside of a faint rope of air that turns around it. Later the rope

@@ -38,13 +38,19 @@ fn bump(uv: vec2f, dx: vec2f, dy: vec2f, which: i32) -> vec2f {
     return textureSampleGrad(bumps, tiles, uv, which, dx, dy).rg * 2. - 1.;
 }
 
-// The airfield: concrete, asphalt and paint, by metres across and along the runway.
-fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
+struct Paved {
+    color: vec3f,
+    paved: f32,
+    glow: vec3f,
+}
+
+// The airfield: concrete, asphalt, paint and night flood pools, by metres across and along the runway.
+fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> Paved {
     let turn = s.field.z;
     let q = p - s.field.xy;
     let across = q.x * cos(turn) - q.y * sin(turn);
     let along = q.x * sin(turn) + q.y * cos(turn);
-    if abs(across) > 330. || abs(along) > 1500. { return color; }
+    if abs(across) > 330. || abs(along) > 1500. { return Paved(color, 0., vec3f(0.)); }
     let soft = max(length(pixel) * 0.6, 0.05);
     let box = vec2f(abs(across), abs(along));
     var c = color;
@@ -55,8 +61,10 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
     for (var i = -1; i <= 1; i++) {
         links = min(links, smoothstep(-soft, soft, max(abs(along - f32(i) * 1000.) - 12., abs(across - 75.) - 46.)));
     }
+    let concrete = max(max(taxi, apron), 1. - links);
+    let paved = max(inside, concrete);
     let worn = 0.75 + 0.5 * puff(vec3f(p / 90., 0.2));
-    c = mix(c, vec3f(0.20, 0.20, 0.195) * worn, max(max(taxi, apron), 1. - links));
+    c = mix(c, vec3f(0.20, 0.20, 0.195) * worn, concrete);
     c = mix(c, vec3f(0.055, 0.057, 0.06) * worn, inside);
     let dash = step(0.5, fract(along / 60.)) * (1. - smoothstep(0.45, 0.45 + soft, abs(across)));
     let side = 1. - smoothstep(0.4, 0.4 + soft, abs(box.x - 27.));
@@ -68,21 +76,40 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
     if near > 0. {
         let slab = abs(fract(vec2f(across, along) / 7.5) - 0.5);
         let seam = smoothstep(0.488, 0.496, max(slab.x, slab.y));
-        c *= 1. - seam * near * 0.35 * max(max(taxi, apron), 1. - links);
+        c *= 1. - seam * near * 0.35 * concrete;
         let patch_ = hash2(floor(vec2f(across / 9., along / 31.)));
         c *= 1. - inside * near * 0.28 * step(0.82, patch_.x) * step(0.35, fract(along / 31.));
     }
     let stains = smoothstep(0.62, 0.80, puff(vec3f(q / 23., 0.45)) * 0.7 + puff(vec3f(q / 7., 0.15)) * 0.3) * apron;
     c = mix(c, vec3f(0.05), stains * 0.5);
-    // Yellow lines that lead planes along the taxiway, and mown strips of grass beside it.
+    // Yellow lines that lead planes along the taxiway, apron parking boxes, and blast-pad chevrons.
     let lead = (1. - smoothstep(0.25, 0.25 + soft, abs(across - 120.))) * taxi;
-    c = mix(c, vec3f(0.62, 0.42, 0.03), lead * 0.8);
+    let hold_bar = step(abs(across - 60.), 1.6) * step(0.45, fract(along / 1000. + 0.5)) * (1. - links);
+    let bay_box = apron * step(abs(across - 215.), 18.) * (1. - smoothstep(0.22, 0.22 + soft, abs(fract((along + 300.) / 27.) - 0.5) * 27.));
+    let chevron = inside * step(1280., box.y) * step(box.y, 1300.) * (1. - smoothstep(0.8, 0.8 + soft, abs(fract((box.y - box.x * 0.7) / 14.) - 0.5) * 14.));
+    c = mix(c, vec3f(0.66, 0.45, 0.04), clamp(max(max(lead, hold_bar * 0.7), max(bay_box * 0.55, chevron * 0.75)), 0., 1.) * 0.82);
     if !winter() {
-        let grass = (1. - max(max(inside, taxi), max(apron, 1. - links))) * step(box.x, 110.) * (1. - smoothstep(1200., 1300., box.y));
+        let grass = (1. - paved) * step(box.x, 110.) * (1. - smoothstep(1200., 1300., box.y));
         c *= 1. + grass * 0.13 * (step(0.5, fract(across / 24.)) * 2. - 1.);
     }
     let keys = step(1235., box.y) * step(box.y, 1275.) * step(0.45, fract(across / 5.4)) * step(box.x, 25.);
-    return mix(c, vec3f(0.72), inside * max(max(dash * step(box.y, 1200.), side), keys) * 0.85);
+    // Runway aiming point white blocks at 950 m.
+    let aiming = step(925., box.y) * step(box.y, 985.) * step(6.5, box.x) * step(box.x, 14.5);
+    c = mix(c, vec3f(0.75), inside * max(max(dash * step(box.y, 1200.), side), max(keys, aiming)) * 0.86);
+    var glow = vec3f(0.);
+    if s.sunlight.w > 0.05 {
+        // Runway edge lamp pools every 60 m, threshold bars, and apron floodlights.
+        let edge_z = (fract((along + 30.) / 60.) - 0.5) * 60.;
+        let edge_x = box.x - 31.;
+        let edge_pool = exp(-(edge_x * edge_x + edge_z * edge_z) * 0.012) * step(box.y, 1295.);
+        let thresh = exp(-pow(box.y - 1298., 2.) * 0.015) * smoothstep(32., 18., box.x);
+        let pole_z = (fract((along + 330.) / 132.) - 0.5) * 132.;
+        let pole_x = across - 262.;
+        let apron_pool = exp(-(pole_x * pole_x * 0.0005 + pole_z * pole_z * 0.0007)) * step(box.y, 430.);
+        glow = (vec3f(1.3, 0.92, 0.48) * (edge_pool * 0.55 + apron_pool * 0.45)
+            + vec3f(0.32, 0.95, 0.42) * thresh * 0.55) * s.sunlight.w;
+    }
+    return Paved(c, paved, glow);
 }
 
 @fragment fn surface(in: Ground) -> @location(0) vec4f {
@@ -137,9 +164,10 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
         let z = layer(p.xy * k, dpx.xy * k, dpy.xy * k, CLIFF, blend);
         let w = abs(n.x) / (abs(n.x) + abs(n.z) + 0.001);
         let rock = mix(z, x, smoothstep(0.35, 0.65, w));
-        // Colder than the photograph.
+        // Colder than the photograph, with subtle geological rock strata along steep faces.
         let grey = vec3f(dot(rock, vec3f(0.35, 0.45, 0.2)));
-        c = mix(c, mix(rock, grey * vec3f(0.98, 0.97, 1.0), 0.72) * 0.92, steep);
+        let strata = 0.90 + 0.18 * sin(p.y * 0.11 + puff(vec3f(p.xz / 180., 0.3)) * 5.0);
+        c = mix(c, mix(rock, grey * vec3f(0.98, 0.97, 1.0), 0.72) * 0.92 * strata, steep);
         let bx = bump(p.zy * k, dpx.zy * k, dpy.zy * k, CLIFF);
         let bz = bump(p.xy * k, dpx.xy * k, dpy.xy * k, CLIFF);
         tilt = mix(tilt, mix(bz, bx, w) * 1.6, steep);
@@ -177,15 +205,25 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
         let road = smoothstep(0.52, 0.83, baked.b);
         lake = 1. - smoothstep(0.16, 0.31, baked.b);
         let farm = 1. - smoothstep(0.385, 0.49, baked.b);
-        // Mapped parcels vary from green pasture to grain. 98 is the
-        // default crop value where only satellite land cover is available.
-        let crop = mix(vec3f(1.20, 1.71, 0.78), vec3f(2.93, 1.93, 0.90), smoothstep(0.33, 0.43, baked.b));
+        // Mapped parcels vary from green pasture to grain, with subtle plowed furrow lines close up.
+        let furrow = 1. + 0.06 * sin((p.x * 0.42 + p.z * 0.21)) * smoothstep(1400., 250., far) * farm;
+        let crop = mix(vec3f(1.20, 1.71, 0.78), vec3f(2.93, 1.93, 0.90), smoothstep(0.33, 0.43, baked.b)) * furrow;
         c *= select(mix(vec3f(1.08, 1.16, 0.94), crop, farm), vec3f(0.85 + 0.17 * farm), winter());
-        c = mix(c, select(vec3f(0.155, 0.148, 0.135), vec3f(0.20, 0.225, 0.25), winter()), road);
+        // Crisp weathered asphalt roads with subtle centerline & gravel shoulder contrast.
+        let asphalt = select(vec3f(0.125, 0.122, 0.118), vec3f(0.19, 0.215, 0.24), winter()) * (0.88 + 0.24 * speckle);
+        let road_center = smoothstep(0.76, 0.92, baked.b) * smoothstep(900., 180., far) * step(0.45, fract((p.x + p.z) / 18.));
+        let road_col = mix(asphalt, vec3f(0.58, 0.56, 0.50), road_center * select(0.42, 0.12, winter()));
+        c = mix(c, road_col, road);
+        // Rich darkened wet riverbank edge around lakes and streams.
+        let bank_wet = smoothstep(0.44, 0.29, baked.b) * (1. - lake) * select(0.32, 0.12, winter());
+        c *= 1. - bank_wet;
         c = mix(c, vec3f(0.012, 0.042, 0.048), lake);
         tilt *= 1. - max(road, lake);
     }
-    c = airfield(p.xz, abs(dpx.xz) + abs(dpy.xz), c);
+    let field = airfield(p.xz, abs(dpx.xz) + abs(dpy.xz), c);
+    c = field.color;
+    var paved = field.paved;
+    var lamp_glow = field.glow;
     if !carriers() {
         // Short paved strips and aprons at the two inland service bases.
         for (var i = 0; i < 2; i++) {
@@ -194,13 +232,20 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
             if dot(q, q) > 400. * 400. { continue; }
             let x = q.x * cos(base.z) - q.y * sin(base.z);
             let z = q.x * sin(base.z) + q.y * cos(base.z);
-            if abs(x - 63.) < 80. && abs(z) < 185. { c = vec3f(0.19); }
+            if abs(x - 63.) < 80. && abs(z) < 185. { c = vec3f(0.19); paved = 1.; }
             if abs(x) < 23. && abs(z) < 350. {
                 let dash = step(abs(x), 0.7) * step(0.5, fract(z / 32.));
                 c = vec3f(0.062 + 0.47 * max(dash, step(21.8, abs(x))));
+                paved = 1.;
+            }
+            if s.sunlight.w > 0.05 && abs(z) < 355. {
+                let ez = (fract((z + 25.) / 50.) - 0.5) * 50.;
+                let ex = abs(x) - 24.;
+                lamp_glow += vec3f(1.25, 0.88, 0.45) * exp(-(ex * ex + ez * ez) * 0.015) * 0.5 * s.sunlight.w;
             }
         }
     }
+    tilt *= 1. - paved;
     // Burnt where something fell.
     var embers = 0.;
     for (var i = 0; i < 8; i++) {
@@ -222,13 +267,14 @@ fn airfield(p: vec2f, pixel: vec2f, color: vec3f) -> vec3f {
     var light = s.sunlight.rgb * sun + sky_ambient(n) * lit.g * 1.05;
     // Light that comes back from the sunny side of the valley.
     light += weathered(vec3f(0.20, 0.17, 0.10)) * (1. - lit.g) * 0.6;
-    // Wet sand mirrors the sky, snow and rock shine a little.
-    let wet = max(max(lake, sandy * (1. - smoothstep(0.1, 1.9, p.y))), s.rim.w * 0.55 * smoothstep(0.75, 0.95, n.y));
+    // Wet sand and storm puddles on paved runways mirror the sky, snow and rock shine a little.
+    let puddles = paved * s.rim.w * smoothstep(0.42, 0.68, puff(vec3f(p.xz / 42., 0.35)));
+    let wet = max(max(lake, sandy * (1. - smoothstep(0.1, 1.9, p.y))), max(s.rim.w * 0.55 * smoothstep(0.75, 0.95, n.y), puddles * 0.92));
     let grain = dot(c, vec3f(0.33));
-    let rough = mix(mix(mix(0.95, 0.62 - grain * 0.5, steep), 0.50, snowy), 0.20, wet);
+    let rough = mix(mix(mix(mix(0.95, 0.62 - grain * 0.5, steep), 0.50, snowy), 0.58, paved), mix(0.20, 0.08, puddles), wet);
     let facing = max(dot(n, -d), 0.03);
     let mirrors = (0.04 + 0.96 * pow(1. - facing, 5.)) * (1. - rough) * (1. - rough);
-    c *= light + lamplight(in.near, n);
+    c *= light + lamplight(in.near, n) + lamp_glow;
     if mirrors > 0.004 {
         let m = reflect(d, n);
         c = mix(c, sky(normalize(vec3f(m.x, abs(m.y) + 0.05, m.z))) * lit.g, min(mirrors, 0.75));

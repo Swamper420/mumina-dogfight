@@ -7,7 +7,7 @@ use mumina_arcade_sdk::gpu::Canvas;
 use mumina_arcade_sdk::wgpu;
 
 use super::air;
-use super::assets::{self, Corner, Model, Picture};
+use super::assets::{self, Corner, Model, PARTS, Part, Picture};
 use super::{Beam, Dot, Fog, MOST_BEAMS, MOST_DOTS, MOST_FOGS, MOST_INK, MOST_THINGS, Scene, Thing, text, ui};
 
 pub const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -410,7 +410,7 @@ fn grid() -> (Vec<[f32; 2]>, Vec<u16>) {
 }
 
 impl Pipes {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, land: &Land) -> (Self, Vec<Model>) {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, land: &Land) -> (Self, Vec<Model>, Vec<[Part; PARTS]>) {
         use wgpu::BufferUsages as Usage;
         use wgpu::VertexStepMode::{Instance, Vertex};
         use wgpu::vertex_attr_array as attributes;
@@ -422,7 +422,7 @@ impl Pipes {
         };
         let scene = buffer(device, size_of::<Scene>(), Usage::UNIFORM);
         let grounds = grounds(device, queue, &scene, land);
-        let (corners, models) = assets::models();
+        let (corners, models, parts) = assets::models_with_parts();
         let (points, order) = grid();
 
         // ---- Shaders ----
@@ -441,7 +441,7 @@ impl Pipes {
         let cloud_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/clouds.wgsl")));
         let stir_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/stir.wgsl")));
         let effect_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/effects.wgsl")));
-        let fog_shader = with_common(include_str!("wgsl/fog.wgsl"));
+        let fog_shader = with_common(concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/fog.wgsl")));
         let post_shader = with_common(include_str!("wgsl/post.wgsl"));
         let ui_shader = shader(include_str!("wgsl/ui.wgsl").into());
 
@@ -720,7 +720,7 @@ impl Pipes {
             fog: fog_pipe,
             write,
         };
-        (pipes, models)
+        (pipes, models, parts)
     }
 }
 
@@ -773,7 +773,7 @@ mod tests {
             ("clouds", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/clouds.wgsl"))),
             ("stir", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/stir.wgsl"))),
             ("effects", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/effects.wgsl"))),
-            ("fog", include_str!("wgsl/fog.wgsl")),
+            ("fog", concat!(include_str!("wgsl/mist.wgsl"), include_str!("wgsl/fog.wgsl"))),
             ("post", include_str!("wgsl/post.wgsl")),
         ];
         let all = scene.map(|(name, wgsl)| (name, [common, wgsl].concat()));

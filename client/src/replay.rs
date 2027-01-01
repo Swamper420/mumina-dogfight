@@ -6,7 +6,8 @@ use dogfight_rules::message::{Slot, Weapon};
 use dogfight_rules::smooth;
 use glam::{Vec3, vec3};
 
-use crate::game::{Doing, Game};
+use crate::effects::AirframeState;
+use crate::game::{BLUE, Doing, Game, RED};
 use crate::launches::Flown;
 use crate::sound::Cue;
 use crate::sync::Seen;
@@ -30,10 +31,14 @@ pub struct Clip {
     /// When somebody was hit, and where.
     when: f64,
     at: Vec3,
+    turn: glam::Quat,
     velocity: Vec3,
     pub who: Slot,
     pub by: Slot,
     pub weapon: Weapon,
+    plane: u8,
+    broken: u16,
+    controls: [f32; 4],
 }
 
 pub struct Show {
@@ -117,12 +122,24 @@ impl Replay {
     }
 
     /// Somebody got somebody. Keep it in case it was the last time.
-    pub fn caught(&mut self, now: f64, (by, who): (Slot, Slot), weapon: Weapon, at: Vec3, velocity: Vec3) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn caught(
+        &mut self,
+        now: f64,
+        (by, who): (Slot, Slot),
+        weapon: Weapon,
+        at: Vec3,
+        turn: glam::Quat,
+        velocity: Vec3,
+        plane: u8,
+        broken: u16,
+        controls: [f32; 4],
+    ) {
         let seen = |slot| self.tape.iter().filter(|m| m.plane(slot).is_some()).count();
         // Whoever has just taken off makes no good film.
         if seen(who).min(seen(by)) > 40 {
             let moments = self.tape.iter().cloned().collect();
-            self.last = Some(Clip { moments, when: now, at, velocity, who, by, weapon });
+            self.last = Some(Clip { moments, when: now, at, turn, velocity, who, by, weapon, plane, broken, controls });
         }
     }
 
@@ -193,7 +210,8 @@ impl Game {
         // Eyes get used to the light as fast as ever.
         self.battle.flash *= (-7. * seconds).exp();
         let hit = !show.boom && show.clock >= clip.when;
-        let (at, velocity, missile) = (clip.at, clip.velocity, clip.weapon == Weapon::Missile);
+        let (at, turn, velocity, weapon, who, plane_num, broken, controls) =
+            (clip.at, clip.turn, clip.velocity, clip.weapon, clip.who, clip.plane, clip.broken, clip.controls);
         show.boom |= hit;
         if show.clock > clip.when + AFTER {
             self.end_replay();
@@ -201,10 +219,22 @@ impl Game {
             return seconds;
         }
         if hit {
-            if missile {
+            if weapon == Weapon::Missile {
                 self.effects.explosion(at, velocity * 0.5, 0.62);
             }
-            self.effects.wreck(at, velocity);
+            let color = if self.foe(who) { RED } else { BLUE };
+            let (index, thing) = self.plane_thing(plane_num, who, (at, turn), color, 0., 1.);
+            let frame = AirframeState {
+                plane: index,
+                at,
+                turn,
+                velocity,
+                scale: thing.stretch.x,
+                paint: thing.paint,
+                state: thing.state,
+                controls,
+            };
+            self.effects.shatter_plane(frame, &self.gfx.parts[index], broken, weapon);
             if at.y < self.gfx.land.surface(at) + 14. {
                 self.effects.scorch(at, 28.);
             }
@@ -282,7 +312,17 @@ mod tests {
             }
             replay.record(now, planes, Vec::new());
             if k == 300 {
-                replay.caught(now, (4, 7), Weapon::Gun, vec3(900., 900., 0.), Vec3::X * 200.);
+                replay.caught(
+                    now,
+                    (4, 7),
+                    Weapon::Gun,
+                    vec3(900., 900., 0.),
+                    Quat::IDENTITY,
+                    Vec3::X * 200.,
+                    0,
+                    0,
+                    [0.; 4],
+                );
             }
         }
         replay

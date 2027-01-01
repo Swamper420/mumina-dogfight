@@ -90,6 +90,19 @@ pub fn closest(a: Vec3, a_velocity: Vec3, b: Vec3, b_velocity: Vec3, seconds: f3
     (apart - moving * back).length()
 }
 
+/// Probability that deploying flares decoys a tracking missile at `distance` metres.
+/// Cutting afterburner (`!boosting`) and pulling hard (`load` in G) dramatically improve decoy odds.
+#[must_use]
+pub fn flare_chance(distance: f32, boosting: bool, load: f32) -> f32 {
+    if !(90. ..2500.).contains(&distance) {
+        return 0.;
+    }
+    let sweet = crate::smooth(90., 260., distance) * crate::smooth(2500., 1650., distance);
+    let heat_penalty = if boosting { 0.30 } else { 0. };
+    let evasive_bonus = crate::smooth(2.0, 6.5, load.abs()) * 0.18;
+    (0.66 + 0.16 * sweet - heat_penalty + evasive_bonus).clamp(0.22, 0.96)
+}
+
 #[cfg(test)]
 mod tests {
     use glam::vec3;
@@ -148,5 +161,17 @@ mod tests {
         let all: Vec<f32> = (0..12).map(|k| missed(k as f32 * 0.3)).collect();
         assert!(all.iter().any(|m| *m > FUSE), "{all:?}");
         assert!(all[0] < FUSE, "{all:?}");
+    }
+
+    #[test]
+    fn flare_effectiveness_rewards_cutting_boost_and_pulling() {
+        assert_eq!(flare_chance(50., false, 1.), 0.);
+        assert_eq!(flare_chance(3000., false, 1.), 0.);
+        let hot_straight = flare_chance(600., true, 1.);
+        let cool_straight = flare_chance(600., false, 1.);
+        let cool_breaking = flare_chance(600., false, 7.);
+        assert!(cool_straight > hot_straight + 0.25, "{hot_straight} -> {cool_straight}");
+        assert!(cool_breaking > cool_straight + 0.12, "{cool_straight} -> {cool_breaking}");
+        assert!(cool_breaking >= 0.90);
     }
 }

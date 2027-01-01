@@ -307,8 +307,8 @@ impl Sounds {
         self.change(|k| k.gun = loud);
     }
 
-    pub fn warn(&mut self, alarm: f32, lock: f32) {
-        self.change(|k| (k.alarm, k.lock) = (alarm, lock));
+    pub fn warn(&mut self, alarm: f32, rwr: f32, lock: f32) {
+        self.change(|k| (k.alarm, k.rwr, k.lock) = (alarm, rwr, lock));
     }
 
     /// How the pilot feels: shaken, pressed into the seat, wounded, and deafened, each from 0 to 1.

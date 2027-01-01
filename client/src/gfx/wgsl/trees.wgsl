@@ -146,11 +146,24 @@ fn sort_of(cell: vec2f, r: vec2f, q: vec2f) -> i32 {
         out.at = vec4f(0., 0., -1., 1.);
         return out;
     }
-    // The wind, and the wash of a jet right above.
-    let wash = smoothstep(130., 35., far);
-    let sway = sin(s.eye.w * 1.3 + r.x * 9.) * 0.03 + sin(s.eye.w * 11. + r.y * 40.) * 0.035 * wash;
+    // The wind, and the directional jet wash of low-flying aircraft right above the treetops.
+    var wash = 0.;
+    var push = vec2f(0.);
+    let world_tree = vec3f(at.x, h, at.y);
+    for (var k = 0; k < 8; k++) {
+        let st = s.stirs[k * 2];
+        let vel = s.stirs[k * 2 + 1];
+        if st.w <= 0. || vel.w == 0. { continue; }
+        let dist = length(world_tree - st.xyz);
+        let hit = smoothstep(140., 28., dist);
+        if hit > 0. {
+            wash = max(wash, hit);
+            push += normalize(world_tree.xz - st.xz + vec2f(0.01)) * hit * 0.14;
+        }
+    }
+    let sway = sin(s.eye.w * 1.3 + r.x * 9.) * 0.03 + sin(s.eye.w * 13. + r.y * 40.) * 0.045 * wash;
     let own = p;
-    p = p * grown + vec3f(sway * p.y, 0., sway * p.y);
+    p = p * grown + vec3f((sway + push.x) * p.y, 0., (sway + push.y) * p.y);
 
     let lit = textureSampleLevel(daylight, once, map, 0.);
     let open = lit.r * deep_shadow(near + p, 1) * cloud_shadow(near + s.eye.xyz) * neighbours(near + p, n);
@@ -160,9 +173,9 @@ fn sort_of(cell: vec2f, r: vec2f, q: vec2f) -> i32 {
     let sun = open * (max(facing, 0.) * 0.85 + 0.10 + through);
     var tint: vec3f;
     switch sort {
-        case SPRUCE: { tint = mix(vec3f(0.020, 0.050, 0.022), vec3f(0.042, 0.078, 0.026), q.y * r.y); }
-        case PINE: { tint = mix(vec3f(0.040, 0.075, 0.030), vec3f(0.070, 0.100, 0.036), r.y); }
-        default: { tint = mix(vec3f(0.070, 0.115, 0.020), vec3f(0.125, 0.140, 0.026), r.y); }
+        case SPRUCE: { tint = mix(vec3f(0.018, 0.052, 0.024), vec3f(0.045, 0.086, 0.030), q.y * r.y); }
+        case PINE: { tint = mix(vec3f(0.038, 0.078, 0.030), vec3f(0.076, 0.112, 0.038), r.y); }
+        default: { tint = mix(vec3f(0.078, 0.125, 0.022), vec3f(0.155, 0.162, 0.032), r.y); }
     }
     if small == 1 { tint = mix(vec3f(0.055, 0.075, 0.022), vec3f(0.105, 0.110, 0.034), r.y); }
     if small == 2 { tint = mix(vec3f(0.19, 0.185, 0.175), vec3f(0.30, 0.285, 0.265), r.y); }

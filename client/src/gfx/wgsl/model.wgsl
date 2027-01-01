@@ -78,7 +78,9 @@ fn swing(corner: Corner, controls: vec4f) -> vec4f {
 }
 
 @vertex fn shade_wide(corner: Corner, thing: Thing) -> @builtin(position) vec4f {
-    return s.wide * vec4f(turned(thing.turn, corner.at.xyz * thing.stretch) + thing.near, 1.);
+    let hinge = corner.hinge.xyz * thing.stretch;
+    let own = turned(swing(corner, thing.controls), corner.at.xyz * thing.stretch - hinge) + hinge;
+    return s.wide * vec4f(turned(thing.turn, own) + thing.near, 1.);
 }
 
 fn shadow(near: vec3f, n: vec3f) -> f32 {
@@ -338,25 +340,187 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
     }
     switch in.material {
         case 0: {
-            let blot = puff(p / vec3f(17., 9., 21.) + in.state.w) + (puff(p / 5.1) - 0.5) * 0.35;
-            let k = smoothstep(0.50, 0.53, blot);
-            switch i32(in.state.z) % 8 {
-                case 0: { color = mix(vec3f(0.115, 0.135, 0.16), vec3f(0.185, 0.21, 0.235), k); }
-                case 1: { color = mix(vec3f(0.055, 0.10, 0.165), vec3f(0.15, 0.225, 0.30), k); }
-                case 2: { color = mix(vec3f(0.065, 0.085, 0.04), vec3f(0.20, 0.155, 0.085), k); }
-                default: { color = mix(vec3f(0.032, 0.036, 0.042), vec3f(0.055, 0.061, 0.068), k); }
+            // 12 bespoke real-world operator liveries packed in `state.z % 16`.
+            let camo = i32(in.state.z) % 16;
+            let blot = puff(p / vec3f(14., 8., 17.) + f32(camo) * 1.37) + (puff(p / 4.6) - 0.5) * 0.34;
+            let k = smoothstep(0.49, 0.53, blot);
+            // Sharp angular geometric splinter pattern (for Gripen, J-20, F-22).
+            let sp_a = sin(p.x * 0.55 + p.z * 0.32 + f32(camo) * 1.1) + 0.55 * cos(p.z * 0.44 - p.x * 0.28);
+            let sp_b = sin(p.x * 0.38 - p.z * 0.52 + 1.4) - 0.45 * cos(p.x * 0.62 + p.z * 0.24);
+            let splinter = step(0.18, sp_a) * (1. - 0.45 * step(0.42, sp_b));
+            // Quantized pixel/digital blocks for the operational RuAF Su-57 "Shark" livery.
+            let qpix = floor(p / 0.68);
+            let pix_h = hash2(qpix.xz + vec2f(qpix.y * 3.1, 7.3)).x;
+            let upper = smoothstep(-0.18, 0.22, in.own_normal.y);
+            var belly = vec3f(0.24, 0.27, 0.30);
+            var belly_mix = 0.52;
+            var stealth_sheen = 0.;
+            switch camo {
+                // 0: F-16C Viper — USAF 2-tone Gunship Grey (FS 36118) dorsal over Compass Ghost Grey (FS 36270)
+                case 0: {
+                    let top_mask = smoothstep(-0.10, 0.35, in.own_normal.y) * smoothstep(-4.8, -3.5, p.z);
+                    let spine = smoothstep(1.35, 0.65, abs(p.x)) * smoothstep(-5.0, -3.8, p.z) * upper;
+                    color = mix(vec3f(0.23, 0.255, 0.285), vec3f(0.095, 0.112, 0.132), clamp(top_mask * 0.72 + spine * 0.45, 0., 1.));
+                    // Medium-grey fiberglass radome cone + dark matte anti-glare strip ahead of canopy.
+                    let radome = smoothstep(-4.85, -5.05, p.z);
+                    color = mix(color, vec3f(0.155, 0.172, 0.192), radome);
+                    let antiglare = step(abs(p.x), 0.34) * step(-5.3, p.z) * step(p.z, -4.6) * upper;
+                    color = mix(color, vec3f(0.032, 0.036, 0.042), antiglare * 0.85);
+                    belly = vec3f(0.27, 0.295, 0.325);
+                    belly_mix = 0.65;
+                    rough = 0.35 + plate.rough * 0.45;
+                }
+                // 1: F-14 Tomcat — US Navy TPS Gull Grey / Blue-Grey with dark anti-glare & tail band
+                case 1: {
+                    color = mix(vec3f(0.19, 0.22, 0.255), vec3f(0.115, 0.142, 0.178), upper * (0.45 + 0.55 * k));
+                    let radome = smoothstep(-7.5, -7.8, p.z);
+                    color = mix(color, vec3f(0.29, 0.285, 0.265), radome);
+                    let mask = step(abs(p.x), 0.48) * step(-7.7, p.z) * step(p.z, -5.5) * upper;
+                    color = mix(color, vec3f(0.028, 0.030, 0.036), mask * 0.85);
+                    belly = vec3f(0.32, 0.34, 0.355);
+                    belly_mix = 0.72;
+                    rough = 0.34 + 0.08 * k + plate.rough * 0.5;
+                }
+                // 2: Eurofighter Typhoon — RAF / Luftwaffe Camouflage Barley Grey (BS 381C 626)
+                case 2: {
+                    color = mix(vec3f(0.185, 0.205, 0.225), vec3f(0.22, 0.24, 0.26), k * 0.55);
+                    let radome = smoothstep(-5.3, -5.5, p.z);
+                    color = mix(color, vec3f(0.255, 0.265, 0.275), radome);
+                    let le_dark = smoothstep(-0.62, -0.88, in.own_normal.z) * step(1.2, abs(p.x));
+                    color = mix(color, vec3f(0.08, 0.09, 0.105), le_dark * 0.55);
+                    belly = vec3f(0.23, 0.25, 0.27);
+                    belly_mix = 0.45;
+                    rough = 0.37 + plate.rough * 0.45;
+                }
+                // 3: Rafale — French Armée de l'Air Satin Blue-Grey (Celomer 1620)
+                case 3: {
+                    color = mix(vec3f(0.135, 0.162, 0.195), vec3f(0.165, 0.195, 0.23), k * 0.5);
+                    let radome = smoothstep(-5.2, -5.45, p.z);
+                    color = mix(color, vec3f(0.095, 0.112, 0.132), radome);
+                    belly = vec3f(0.18, 0.205, 0.235);
+                    belly_mix = 0.40;
+                    rough = 0.32 + plate.rough * 0.45;
+                }
+                // 4: F-35A Lightning II — USAF / NATO / Finnish Air Force Have Glass V Charcoal RAM
+                case 4: {
+                    let base_ram = mix(vec3f(0.052, 0.058, 0.068), vec3f(0.078, 0.086, 0.098), k * 0.6);
+                    // Authentic lighter-grey sawtooth RAM panel tape borders across fuselage & wings.
+                    let tape_x = abs(fract((p.x + p.z * 0.36) * 0.55) - 0.5);
+                    let tape_z = abs(fract((p.z - abs(p.x) * 0.52) * 0.45) - 0.5);
+                    let ram_tape = max(smoothstep(0.045, 0.015, tape_x), smoothstep(0.045, 0.015, tape_z)) * 0.65;
+                    let edge_ram = smoothstep(-0.45, -0.82, in.own_normal.z) * 0.7;
+                    color = mix(base_ram, vec3f(0.175, 0.188, 0.205), clamp(ram_tape + edge_ram, 0., 0.85));
+                    belly = vec3f(0.068, 0.075, 0.086);
+                    belly_mix = 0.30;
+                    stealth_sheen = 0.26;
+                    rough = 0.28 + 0.06 * k + plate.rough * 0.35;
+                }
+                // 5: MiG-29 Fulcrum — RuAF / Eastern European 2-Tone Blue-Grey & Grey-Green
+                case 5: {
+                    color = mix(vec3f(0.14, 0.178, 0.165), vec3f(0.225, 0.25, 0.255), k);
+                    let radome = smoothstep(-5.6, -5.85, p.z);
+                    color = mix(color, vec3f(0.095, 0.105, 0.092), radome);
+                    belly = vec3f(0.23, 0.29, 0.35);
+                    belly_mix = 0.70;
+                    rough = 0.38 + 0.08 * k + plate.rough * 0.5;
+                }
+                // 6: JAS 39 Gripen — Swedish Air Force (Flygvapnet) Crisp Nordic Splinter
+                case 6: {
+                    let s1 = step(0.05, sin(p.x * 0.72 + p.z * 0.46) + 0.5 * cos(p.z * 0.62 - abs(p.x) * 0.38));
+                    let s2 = step(0.28, sin(p.z * 0.42 - p.x * 0.64 + 1.2));
+                    let dark_slate = vec3f(0.095, 0.118, 0.142);
+                    let mid_nordic = vec3f(0.175, 0.205, 0.232);
+                    let pale_ice = vec3f(0.265, 0.292, 0.318);
+                    color = mix(mix(mid_nordic, dark_slate, s1), pale_ice, s2 * (1. - s1 * 0.6));
+                    let radome = smoothstep(-4.8, -5.0, p.z);
+                    color = mix(color, vec3f(0.08, 0.092, 0.108), radome);
+                    belly = vec3f(0.285, 0.312, 0.34);
+                    belly_mix = 0.72;
+                    rough = 0.35 + plate.rough * 0.45;
+                }
+                // 7: J-20 Mighty Dragon — PLAAF Geometric Low-Vis Stealth Splinter
+                case 7: {
+                    let dark_g = vec3f(0.068, 0.078, 0.092);
+                    let silver_g = vec3f(0.185, 0.202, 0.222);
+                    let mid_g = vec3f(0.118, 0.132, 0.148);
+                    color = mix(mix(dark_g, mid_g, step(0.3, sp_b)), silver_g, splinter);
+                    let radome = smoothstep(-7.6, -7.9, p.z);
+                    color = mix(color, vec3f(0.155, 0.168, 0.185), radome);
+                    belly = vec3f(0.16, 0.175, 0.195);
+                    belly_mix = 0.45;
+                    stealth_sheen = 0.22;
+                    rough = 0.29 + plate.rough * 0.38;
+                }
+                // 8: F-22 Raptor — USAF Metallic Mod Eagle Stealth Scheme
+                case 8: {
+                    let mod_dark = vec3f(0.082, 0.092, 0.108);
+                    let mod_light = vec3f(0.185, 0.200, 0.220);
+                    color = mix(mod_dark, mod_light, smoothstep(0.45, 0.56, blot));
+                    // Signature lighter-silver stealth leading edges & radome frame.
+                    let le = smoothstep(-0.40, -0.78, in.own_normal.z);
+                    let radome = smoothstep(-6.9, -7.2, p.z);
+                    color = mix(color, vec3f(0.24, 0.255, 0.275), clamp(le * 0.65 + radome * 0.85, 0., 0.9));
+                    belly = vec3f(0.165, 0.18, 0.20);
+                    belly_mix = 0.45;
+                    stealth_sheen = 0.30;
+                    rough = 0.26 + 0.05 * k + plate.rough * 0.35;
+                }
+                // 9: MiG-31 Foxhound — RuAF Arctic High-Altitude Steel-Grey + Dark Charcoal Radome
+                case 9: {
+                    color = mix(vec3f(0.22, 0.242, 0.265), vec3f(0.265, 0.285, 0.308), k * 0.5);
+                    let radome = smoothstep(-7.8, -8.1, p.z);
+                    color = mix(color, vec3f(0.052, 0.058, 0.066), radome);
+                    let antiglare = step(abs(p.x), 0.45) * step(-8.1, p.z) * step(p.z, -7.0) * upper;
+                    color = mix(color, vec3f(0.028, 0.032, 0.036), antiglare * 0.85);
+                    belly = vec3f(0.27, 0.295, 0.32);
+                    belly_mix = 0.50;
+                    rough = 0.36 + plate.rough * 0.5;
+                }
+                // 10: Su-35S Flanker-E — Iconic RuAF 3-Tone Sky-Blue / Teal / Steel-Blue + White Radome
+                case 10: {
+                    let b2 = puff(p / vec3f(10., 7., 12.) + 4.2);
+                    let sky_b = vec3f(0.21, 0.33, 0.43);
+                    let teal_b = vec3f(0.105, 0.205, 0.295);
+                    let deep_b = vec3f(0.055, 0.095, 0.165);
+                    color = mix(sky_b, teal_b, smoothstep(0.44, 0.50, blot));
+                    color = mix(color, deep_b, smoothstep(0.54, 0.60, b2) * upper);
+                    // Classic crisp off-white Flanker dielectric radome nose cone & dielectric fin caps!
+                    let radome = smoothstep(-7.65, -7.90, p.z);
+                    let fin_cap = step(3.15, p.y) * step(4.5, p.z);
+                    color = mix(color, vec3f(0.62, 0.64, 0.66), clamp(radome + fin_cap * 0.85, 0., 1.));
+                    belly = vec3f(0.27, 0.39, 0.49);
+                    belly_mix = 0.78;
+                    rough = 0.34 + 0.07 * k + plate.rough * 0.48;
+                }
+                // 11: Su-57 Felon — Operational RuAF Pixel / Digital "Shark" Camouflage
+                default: {
+                    // Dark charcoal-blue pixel shark silhouette along spine/centerbody, pale ice-blue outer wings!
+                    let shark_core = smoothstep(4.2, 2.1, abs(p.x) + max(0., -p.z - 5.5) * 0.6) * upper;
+                    let pixel_dark = step(0.48, shark_core + (pix_h - 0.5) * 0.52);
+                    let pixel_mid = step(0.32, shark_core + (pix_h - 0.5) * 0.42);
+                    let ice_white = vec3f(0.46, 0.52, 0.58);
+                    let slate_blue = vec3f(0.145, 0.195, 0.255);
+                    let shark_dark = vec3f(0.036, 0.048, 0.068);
+                    color = mix(mix(ice_white, slate_blue, pixel_mid), shark_dark, pixel_dark);
+                    // Crisp white dielectric radome tip.
+                    let radome = smoothstep(-7.7, -8.0, p.z);
+                    color = mix(color, vec3f(0.58, 0.62, 0.66), radome);
+                    belly = vec3f(0.44, 0.51, 0.58);
+                    belly_mix = 0.80;
+                    stealth_sheen = 0.18;
+                    rough = 0.32 + plate.rough * 0.42;
+                }
             }
             // Light bellies.
-            color = mix(color, vec3f(0.25, 0.275, 0.30), smoothstep(-0.2, -0.75, in.own_normal.y) * 0.5);
-            // The team's colour on fins and wing tips.
-            let fin = smoothstep(0.52, 0.56, p.y / in.paint.w) * step(0.4, side.x);
-            let tip = smoothstep(0.80, 0.82, abs(p.x) / in.state.w);
-            let stripe = step(0.86, abs(p.x) / in.state.w) * step(abs(p.x) / in.state.w, 0.90);
-            color = mix(color, team, clamp(fin + tip, 0., 1.) * 0.92);
-            color = mix(color, vec3f(0.8), stripe * 0.8);
-            color *= 0.86 + 0.28 * puff(p / vec3f(6., 3., 1.7) + 0.3);
+            color = mix(color, belly, smoothstep(-0.2, -0.75, in.own_normal.y) * belly_mix);
+            // Tasteful team identification bands on upper fin tips & narrow wingtip stripes.
+            let fin = smoothstep(0.66, 0.70, p.y / in.paint.w) * step(0.4, side.x);
+            let tip = smoothstep(0.84, 0.86, abs(p.x) / in.state.w);
+            let stripe = step(0.88, abs(p.x) / in.state.w) * step(abs(p.x) / in.state.w, 0.91);
+            color = mix(color, team, clamp(fin + tip, 0., 1.) * 0.85);
+            color = mix(color, vec3f(0.82), stripe * 0.78);
+            color *= 0.88 + 0.24 * puff(p / vec3f(6., 3., 1.7) + 0.3);
             color *= max(1. + plate.tone * 1.9, 0.1);
-            rough = 0.33 + 0.09 * k + plate.rough * 0.55;
             // Soot settles around the nozzles, more of it behind the plates.
             if in.mark.w > 0. {
                 let near = length((p - in.mark.xyz) * vec3f(1., 1., 0.55));
@@ -366,7 +530,7 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
             }
             // Wind and rain wear down the paint where they hit it first.
             let worn = smoothstep(-0.55, -0.95, in.own_normal.z) * smoothstep(0.35, 0.65, puff(p / vec3f(0.9, 0.9, 1.4)));
-            color = mix(color, color * 1.35 + 0.03, worn * 0.7);
+            color = mix(color, color * 1.28 + 0.025, worn * 0.65);
             // A star on the wings, and the number on the fins.
             if side.y > 0.75 && in.badge.x != 0. {
                 let mine = star(vec2f(abs(p.x) - in.state.w * 0.60, in.badge.x - p.z) / 0.62);
@@ -374,7 +538,7 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
             }
             if side.x > 0.6 && p.y > in.paint.w * 0.25 && in.badge.y != 0. {
                 let text = vec2f((in.badge.y - p.z) * sign(in.own_normal.x) / 0.92 + 0.5, (in.paint.w * 0.42 - p.y) / 0.56 + 0.5) * vec2f(2.2, 1.);
-                let number = i32(in.state.z) / 8;
+                let number = i32(in.state.z) / 16;
                 let ink = digit(number / 10, text) + digit(number % 10, text - vec2f(1.2, 0.));
                 color = mix(color, color * 0.22, ink * 0.85);
             }
@@ -385,9 +549,10 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
                 step(abs(p.z - in.badge.y), 0.75) * step(abs(p.y - in.paint.w * 0.27), 0.05));
             color = mix(color, vec3f(0.30, 0.33, 0.22), strip);
             glow = vec3f(0.30, 0.95, 0.38) * strip * s.sunlight.w * 0.55;
-            // Scratches down to the metal.
-            metal = smoothstep(0.30, 0.42, plate.tone);
-            color = mix(color, vec3f(0.56, 0.57, 0.58), metal);
+            // Scratches down to the metal + stealth RAM sheen.
+            let scratch = smoothstep(0.30, 0.42, plate.tone);
+            metal = max(scratch, stealth_sheen);
+            color = mix(color, vec3f(0.56, 0.57, 0.58), scratch);
         }
         case 1: {
             // Titanium rings, blue and golden from the heat.
@@ -451,7 +616,18 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
             color = mix(color, vec3f(0.17, 0.075, 0.035), rust * 0.6);
             rough = mix(rough, 0.85, rust);
         }
-        case 6: { color = vec3f(0.13, 0.135, 0.14) * (0.85 + 0.3 * puff(p / 23.)) * (1. + plate.tone * 1.7); rough = 0.66 + plate.rough * 0.6; }
+        case 6: {
+            color = vec3f(0.13, 0.135, 0.14) * (0.85 + 0.3 * puff(p / 23.)) * (1. + plate.tone * 1.7);
+            rough = mix(0.66 + plate.rough * 0.6, 0.24, s.rim.w * 0.7);
+            // Analytic night/dusk deck-edge flood pools so carriers illuminate their flight decks.
+            if s.sunlight.w > 0.05 && side.y > 0.7 {
+                let along = fract((p.z + 120.) / 34.) - 0.5;
+                let edge_dist = min(abs(p.x - 19.), abs(p.x + 19.));
+                let pool = exp(-(edge_dist * edge_dist * 0.035 + along * along * 4.5));
+                let bow = exp(-dot(p.xz - vec2f(0., -118.), p.xz - vec2f(0., -118.)) * 0.004);
+                glow = (vec3f(1.25, 0.90, 0.48) * pool * 0.65 + vec3f(0.35, 0.95, 0.55) * bow * 0.45) * s.sunlight.w;
+            }
+        }
         case 7: { color = vec3f(0.75); rough = 0.4; }
         case 8: { color = vec3f(0.16, 0.17, 0.18) * (1. + plate.tone); rough = 0.5 + plate.rough * 0.3; }
         case 9: { color = vec3f(0.24, 0.035, 0.03); rough = 0.6; }
@@ -499,6 +675,8 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
             color = mix(color, vec3f(0.05, 0.06, 0.07), high);
             glow = vec3f(1.5, 0.95, 0.45) * high * s.sunlight.w * 0.7;
         }
+        // Wind turbine satin fiberglass / painted steel & pilot suit.
+        case 14: { color = in.paint.rgb; rough = 0.36; metal = 0.08; glow = in.paint.rgb * in.state.x; }
         // Beak and dark feathers.
         case 15: { color = vec3f(1., 0.39, 0.035); rough = 0.32; glow = color * 0.16; }
         case 16: { color = vec3f(0.018, 0.012, 0.04); rough = 0.38; }
@@ -508,23 +686,86 @@ fn surroundings(m: vec3f, rough: f32, world: vec3f, close: bool) -> vec3f {
             // The light is painted on already. Some of it stays in the shade and at night.
             glow = color * 0.2;
         }
+        case 23: {
+            // Cockpit MFDs, Up-Front Controller, HUD optics lens and master caution annunciators.
+            color = vec3f(0.008, 0.014, 0.012);
+            rough = 0.08;
+            if p.y > -0.40 {
+                // Recessed HUD projector optics lens glow.
+                let lens_r = length((p.xz - vec2f(0., -1.42)) * vec2f(12., 10.));
+                glow = vec3f(0.10, 0.92, 0.54) * exp(-lens_r * lens_r * 1.6) * 0.72;
+            } else if p.y > -0.44 && abs(p.x) > 0.095 {
+                // Master caution strip: pulses amber/red under missile/RWR/ground threat or heavy damage.
+                let alert = max(in.state.x, smoothstep(0.45, 0.75, in.state.y));
+                let blink = 0.40 + 0.60 * step(0.5, fract(s.eye.w * 4.2));
+                glow = mix(vec3f(0.04, 0.24, 0.14), vec3f(2.6, 0.42, 0.05) * blink, alert);
+            } else if abs(p.x) < 0.095 {
+                // Center Up-Front Controller (UFC) keypad & frequency readout.
+                let u = (p.x + 0.085) / 0.17;
+                let v = (p.y + 0.60) / 0.165;
+                let key = step(0.25, fract(u * 4.)) * step(0.25, fract(v * 4.)) * step(v, 0.72);
+                let readout = step(0.78, v) * step(0.10, u) * step(u, 0.90);
+                glow = vec3f(0.08, 0.55, 0.34) * (key * 0.18 + readout * 0.55);
+            } else {
+                // Crisp dark-glass fighter MFDs: left = tactical radar sweep, right = attitude/stores.
+                let cell = vec2f((abs(p.x) - 0.15) / 0.27, (p.y + 0.645) / 0.17);
+                let d_mid = cell - 0.5;
+                let r = length(d_mid);
+                let px_w = max(length(fwidth(cell)), 0.008);
+                let border = smoothstep(0.46, 0.495, max(abs(d_mid.x), abs(d_mid.y)));
+                var line = border * 0.45;
+                if p.x < 0. {
+                    // Left MFD: crisp radar scope rings + rotating sweep beam.
+                    line += smoothstep(px_w * 1.4, 0., abs(r - 0.34)) * 0.85;
+                    line += smoothstep(px_w * 1.2, 0., abs(r - 0.17)) * 0.45;
+                    line += max(smoothstep(px_w, 0., abs(d_mid.x)), smoothstep(px_w, 0., abs(d_mid.y))) * step(r, 0.36) * 0.32;
+                    let ang = fract((atan2(d_mid.y, d_mid.x) / (2. * PI) - s.eye.w * 0.45));
+                    line += exp(-ang * 9.) * step(r, 0.34) * 0.42;
+                } else {
+                    // Right MFD: artificial horizon & engine/systems bars.
+                    let horiz = smoothstep(px_w * 1.4, 0., abs(d_mid.y)) * step(abs(d_mid.x), 0.36);
+                    let pitch = smoothstep(px_w * 1.2, 0., abs(abs(d_mid.y) - 0.18)) * step(abs(d_mid.x), 0.16);
+                    let bar = step(0.12, cell.y) * step(cell.y, 0.22) * step(0.12, cell.x) * step(cell.x, 0.88 - in.state.y * 0.65);
+                    line += horiz * 0.85 + pitch * 0.5 + bar * 0.55;
+                }
+                glow = vec3f(0.06, 0.72, 0.44) * (0.04 + line);
+            }
+        }
+        case 24: {
+            // Matte anti-glare dark carbon cockpit interior, canopy bow & HUD housing.
+            let grain = puff(p * 14.);
+            color = vec3f(0.022, 0.025, 0.028) * (0.85 + 0.30 * grain);
+            rough = 0.72 + 0.12 * grain;
+            metal = 0.15;
+            open = 0.65;
+        }
         default: { color = in.paint.rgb; rough = 0.9; glow = in.paint.rgb * in.state.x; }
     }
-    // Snow settles on the upper faces of houses and hangars.
-    if winter() && (in.material == 11 || in.material == 13 || in.material == 21) {
+    // Snow settles on the upper faces of houses, hangars and wind turbines.
+    if winter() && (in.material == 11 || in.material == 13 || in.material == 14 || in.material == 21) {
         color = mix(color, vec3f(0.74, 0.80, 0.86), smoothstep(0.35, 0.85, in.normal.y));
     }
-    // Soot and bare metal where it was hit.
-    if in.state.y > 0.01 && in.material != 11 {
+    // Wet sheen on aircraft skin during storms.
+    if s.rim.w > 0.05 && (in.material == 0 || in.material == 4) {
+        rough = mix(rough, 0.14, s.rim.w * 0.55);
+    }
+    // Soot and bare metal where aircraft OR map buildings/hangars/radar were struck, with glowing embers on heavy damage.
+    if in.state.y > 0.01 && in.material != 23 && in.material != 24 {
         let deep = puff(p / 6.3 + in.state.w) * 0.8 + puff(p / 1.7) * 0.28 + 0.14 + in.state.y * 0.42;
         let bare = smoothstep(1.00, 1.05, deep) * smoothstep(1.16, 1.08, deep);
-        color = mix(color, vec3f(0.42, 0.41, 0.40), bare * 0.8);
-        metal = max(metal, bare * 0.8);
+        color = mix(color, vec3f(0.42, 0.41, 0.40), bare * 0.72);
+        metal = max(metal, bare * select(0.8, 0.25, in.material == 11 || in.material == 13));
         let wound = smoothstep(1.05, 1.24, deep) * 0.88;
         color = mix(color, vec3f(0.015), wound);
+        glow *= 1. - wound * 0.9;
         metal *= 1. - wound;
         rough = mix(rough, 0.95, wound);
         tilt += vec3f(puff(p / 0.9) - 0.5, puff(p.zxy / 0.9) - 0.5, 0.) * wound * 1.4;
+        if in.state.y > 0.50 {
+            let hot_rim = smoothstep(1.03, 1.11, deep) * smoothstep(1.24, 1.13, deep);
+            let pulse = 0.75 + 0.25 * sin(s.eye.w * 7. + p.z * 3.);
+            glow += vec3f(4.8, 1.05, 0.12) * hot_rim * smoothstep(0.50, 0.90, in.state.y) * pulse;
+        }
     }
 
     // Details further away than a pixel can show only make it rougher.

@@ -91,6 +91,8 @@ pub struct Knobs {
     pub music: f32,
     /// Of a missile that gets closer, from 0 to 1.
     pub alarm: f32,
+    /// Pre-launch RWR radar lock warning, from 0 to 1.
+    pub rwr: f32,
     /// How far the lock is, from 0 to 1.
     pub lock: f32,
     pub rough: f32,
@@ -240,6 +242,15 @@ impl Machine {
                 let on = f32::from(u8::from(self.beep_time < long * 0.55));
                 self.beep_phase = (self.beep_phase + 1180. / RATE).fract();
                 beep = (if self.beep_phase < 0.5 { 1. } else { -1. }) * on * 0.075;
+            } else if goal.rwr > 0. {
+                // Distinct RWR radar-lock double chirp before a missile is even fired.
+                let long = 0.52;
+                if self.beep_time > long {
+                    self.beep_time = 0.;
+                }
+                let on = f32::from(u8::from(self.beep_time < 0.065 || (0.115..0.18).contains(&self.beep_time)));
+                self.beep_phase = (self.beep_phase + 1680. / RATE).fract();
+                beep = (self.beep_phase * std::f32::consts::TAU).sin() * on * 0.055 * goal.rwr;
             } else if goal.lock > 0. {
                 let full = goal.lock >= 1.;
                 let long = 0.17;
@@ -399,6 +410,7 @@ mod tests {
             gun: 1.,
             music: 0.4,
             alarm: 0.6,
+            rwr: 0.,
             lock: 0.,
             rough: 1.,
             strain: 1.,
