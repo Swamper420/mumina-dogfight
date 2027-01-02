@@ -1,6 +1,6 @@
 # Dogfight
 
-![An F-15 banks over the island in a storm while lightning strikes behind the cliffs](docs/storm.webp)
+![An F-16C banks over the Torne Valley in a storm](docs/storm.webp)
 
 Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players and bots. It is a game for the arcade of a [Mumina](https://github.com/Swamper420/mumina) server, so you keep talking to your friends while you shoot at them.
 
@@ -8,15 +8,17 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 
 - Twelve planes with guns, guided missiles and flares, including the F-16C Viper, F-35A Lightning II, JAS 39 Gripen, F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57, each in 1:1 real-world PBR operator camouflage with national insignia
 - Rewritten damage-reactive flight physics: lost wingtips, fins, stabilizers, engine hits and hydraulic damage physically alter lift, roll trim, yaw stability, thrust and response; hold airbrake + pull for High-G / G-limiter override (11–12+ G) with G-LOC blackout, redout and over-G airframe stress
-- Dynamic structural breakdown: struck aircraft shear off wingtips, fins and stabilizers in flight and shatter into real 3D airframe sections when destroyed; towns, hangars, wind turbines, parked jets and the Strike radar site break apart under fire
-- Toholampi and Ylitornio-Aavasaksa with satellite-coloured farmland and boreal forests, mapped roads, rivers and timber villages
-- Teams, everyone for themselves, or Strike with an airfield radar to attack or defend
-- Day, sunset, night, storm, winter and misty mornings, with clouds to hide in
-- Fog that gathers in the valleys and swirls behind low planes, and vapour that bursts over the wings in hard turns
+- Dynamic structural breakdown and battlefield destruction: struck aircraft shear off wingtips, fins and stabilizers in flight and shatter into real 3D airframe sections; explosions carve live blast craters into the terrain, leave deferred scorch decals, and break apart towns, hangars, wind turbines, parked jets and the Strike radar site
+- Real fuel management and aerial refueling: full afterburner burns through a tank in three minutes — form up behind the orbiting **TEXACO 1** and **SHELL 2** KC-46 tankers to refuel from the flying boom, or pass over your base
+- Live render-to-texture warp portals (`1`) and Miku grape cluster carpet bombs (`2`)
+- Toholampi and Ylitornio-Aavasaksa with satellite-coloured farmland and boreal forests, mapped roads, bridges, moving traffic, 3D close-up grass, rivers and detailed Finnish timber villages
+- Teams, everyone for themselves, or Strike with two flanking SAM batteries shielding an airfield command radar
+- Independent time of day, calendar date (summer, Finnish *Ruska* autumn and snow-covered winter below 0 °C), temperature, humidity and weather (`Clear`, `Mist`, `Storm` or `Varied`)
+- Fog that gathers in the valleys and swirls behind low planes, vapour that bursts over the wings in hard turns, and omnidirectional dynamic shadows from explosions, missiles and flares
 - A camera that rides along with your missile
 - Pilots under the glass, numbers on the fins and forests that throw real shadows
 - Slow-motion final kills in timed battles
-- Three maps, each with two team bases and a shared airfield for repairs
+- Three maps, each with two team bases and a shared airfield for repairs and refueling
 - Keyboard on the desktop, thumbs on the phone
 
 | | |
@@ -55,21 +57,23 @@ The game uses a single water level, so the terrain follows the river's fall and 
 
 Follow the Torne north from Ylitornio. At the bridge, Övertorneå is on your left and Aavasaksa rises on your right. The landscape covers about 33 km on each side, including scenery beyond the usual 25 km battle area. The river is at zero on the altimeter. The two carriers on the river and the runway west of it are fictional. The border bridge uses a continuous series of decks and piers. The gravel road near the fictional runway takes a detour around its southern end.
 
-### Winter
+### Seasons, time and weather
 
 ![Snow falling above the frozen Torne and the border bridge at Aavasaksa](docs/winter.webp)
 
-The host can choose **Battle → Sky → Winter** on any map. From **Varied**, press **Left** twice. Leave it on **Varied** to cycle through day, sunset, storm, night, winter and mist. Snow falls below the clouds, the rivers freeze around the open water by the carriers, and the runways stay clear.
+Under **Battle**, the host can set **Time**, **Date**, **Temp**, **Humidity** and **Weather** (`Varied`, `Clear`, `Mist`, `Storm`) independently on any map. Leave **Time**, **Date** and **Weather** on **Varied** (and **Temp** / **Humidity** on **Auto**) to cycle across times of day, seasons and weather between rounds.
+
+Setting **Temp** to `0 °C` or below (or choosing a winter **Date** with **Temp** on **Auto**) brings winter: snow falls below the clouds, rivers freeze around the open water by the carriers, and the runways stay clear. Above-freezing dates in September and October shift the forests and ground into Finnish *Ruska* autumn colours.
 
 ### Mist
 
 ![Aavasaksa standing out of the fog that fills the Torne valley](docs/mist.webp)
 
-**Battle → Sky → Mist** is an early morning with a low sun. Cold air has run down the hills and filled the valleys with fog, so only the fells and the tops of the trees stick out. Fly low and you cut a path through it that slowly closes behind you. Explosions blow holes into it. The other skies have thinner patches of fog in the same places.
+**Battle → Weather → Mist** fills the valleys with thick fog, leaving only the fells and the tops of the trees sticking out. Fly low and you cut a path through it that slowly closes behind you. Explosions blow holes into it. Higher **Humidity** increases condensation vapour, mist density and cloud cover.
 
 ## How to play
 
-![Behind an enemy at 11 g, with the lock on and the orange ring ahead of it](docs/fight.jpg)
+![Chasing an enemy over Toholampi at Mach 1.22 with missile lock](docs/fight.jpg)
 
 Roll to the side and pull to turn. A bank tilts the lift sideways, so pull enough to hold your height. Roll back to level when you want to fly straight. Keep an enemy in front of you until the box says LOCK, then launch. For the gun, shoot at the orange ring, not at the plane. No mouse is needed, not even in the menu.
 
@@ -85,6 +89,8 @@ Roll to the side and pull to turn. A bank tilts the lift sideways, so pull enoug
 | Space | gun |
 | Enter, F, R | missile |
 | X, C, G | flares, against a missile behind you |
+| 1 | warp portal: 1st press shoots a ground portal, 2nd press warps out of it and leaves a live air portal behind (once per round) |
+| 2 | Miku grape bomb: drops a giant Miku canister that splits midair into 10 bomblets (10 s cooldown) |
 | V | cockpit |
 | Z, B | hold to fly along with your [missile](docs/missile.webp) and see it hit |
 | T | next target |
@@ -98,12 +104,13 @@ On a phone, move your left thumb sideways to roll and pull down to raise the nos
 - The missiles you have left hang under your plane, and everybody can count them. The outer ones go first. Each is pushed off its rack and falls clear before its motor lights. Racks fill up again as you reload.
 - A missile loses you if you turn hard at the last moment, or use flares.
 - A plane that blows up leaves a cloud of scrap for a few seconds. Fly through it and it hurts, friend or foe. Turn away when you see **DEBRIS**. If the scrap finishes off an enemy, whoever shot down the first plane gets the kill.
-- Fly over your team's carrier or landing strip, or the shared airfield, for repairs and faster refills of missiles and flares.
+- Fly over your team's carrier or landing strip, or the shared airfield, for repairs, refueling and faster refills of missiles and flares.
+- A full tank holds three minutes of full afterburner (dry cruise burns much slower). Two KC-46 aerial refueling tankers (**TEXACO 1** at 2,200 m and **SHELL 2** at 2,600 m) orbit the battle area — fly behind a tanker's refueling boom to refill a full tank in six seconds.
 - **CORNER** shows the speed in km/h for the fastest instantaneous level turn at your altitude. It lights up within 6% of that speed. **DEG/S** shows how fast your flight path is turning, including pulls and dives.
 - The nose does not point exactly where you go. In a hard turn it leads, and the small circle with wings shows where the plane is really headed. **AOA** is the angle between the two, up and down. It lights up when the wings have nearly no more to give, and you feel them shake.
 - Too slow, and the nose drops by itself until there is enough speed. Straight up you run out of it, slide back on your tail and fall around. Let go of the stick and wait.
 - Above corner speed, ease off the throttle or use the airbrake. Below it, ease off the stick and accelerate. Holding a hard turn costs speed. Diving brings it back.
-- The host chooses the map, mode, number of planes, bot skill and sky. Teams and Alone also have a round timer.
+- The host chooses the map, mode, number of planes, bot skill, time, date, temperature, humidity and weather. Teams and Alone also have a round timer.
 - Timed battles replay the last kill in slow motion. Esc skips it.
 - Hard turns press water out of the air: first as two twisted vortices behind the wing tips, then as a cloud over the wings. It takes less in damp weather and near the clouds. High up, the engines leave contrails. All of it shows where a plane went.
 - When you break the sound barrier, the number below the speed lights up and you hear a [double boom](docs/sonic-boom.ogg).
@@ -115,9 +122,9 @@ On a phone, move your left thumb sideways to roll and pull down to raise the nos
 
 The host picks **Battle → Mode → Strike**. From the default settings press **Tab**, **Down**, **Right**, then **Enter** to ready up. On a phone, use the arrows and tap **Ready**. The first launch starts five seconds after both sides have pilots and at least one player is ready. Bots can fill empty seats.
 
-- **First to three wins.** There is no round clock. Teams swap attack and defense every round. The HUD shows your role, surviving aircraft on each side, rounds won and the radar's three health segments.
-- **Attack.** Follow the orange diamond to the radar beside the shared runway. Within 4.2 km, aim at the diamond until **LOCK** appears. Press **Enter**, **F**, **R** or tap **Missile**. Three guided missile impacts from your team destroy the radar. Terrain can block a shot.
-- **Defend.** Intercept the attackers before the third hit. Either team wins by eliminating the entire opposing wing. If both teams go down together, the defenders win if the radar survives.
+- **First to three wins.** There is no round clock. Teams swap attack and defense every round. The HUD shows your role, surviving aircraft on each side, rounds won, the two flanking SAM batteries and the radar's four health segments.
+- **Attack.** Follow the orange diamonds to the airfield site. Within 2.3 km, lock on and launch guided missiles (`Enter`, `F`, `R` or tap **Missile**). Destroy both flanking SAM batteries (two hits each) to drop the radar shield, then land four missile impacts on the Main Command Radar to destroy it. Terrain can block a shot.
+- **Defend.** Intercept the attackers before the radar falls. Either team wins by eliminating the entire opposing wing. If both teams go down together, the defenders win if the radar survives.
 - **One life per round.** Downed pilots spectate a surviving teammate and fly again at the next launch. Late arrivals can select **Join next round**. Esc returns to the hangar and gives up your current plane. Ready up again to rejoin.
 
 The scoreboard appears for eight seconds between rounds and fourteen seconds after the match. The next match starts automatically if both sides are ready. Changing maps or modes starts a fresh match.
@@ -197,11 +204,12 @@ The Python builders are the source for both the scenes and the game meshes. Manu
 ```sh
 blender -b --factory-startup --python-exit-code 1 -P tools/blender_jets.py -- assets/models.bin assets/models.bin f14
 blender -b --factory-startup --python-exit-code 1 -P tools/blender_scenery.py -- assets/models.bin assets/scenery.bin dormer
+blender -b --factory-startup --python-exit-code 1 -P tools/blender_air_tanker.py -- blender/air_tanker.blend assets/air_tanker.bin
 blender -b --factory-startup --python-exit-code 1 -P tools/blender_files.py -- target/blender f14 dormer
 ./build.sh
 ```
 
-The third command writes fresh editable scenes to `target/blender`, leaving the copies in `blender/` alone. Use any filename from `blender/` without the extension. The jet builder handles the twelve aircraft, and the scenery builder handles the carrier and all other props. The builders preserve unselected records in the existing game files.
+The fourth command writes fresh editable scenes to `target/blender`, leaving the copies in `blender/` alone. Use any filename from `blender/` without the extension. The jet builder handles the twelve aircraft, the scenery builder handles the carrier and all other props, and `tools/blender_air_tanker.py` builds the KC-46 aerial refueling tanker. The builders preserve unselected records in the existing game files.
 
 On the two valley maps, [close scenery](client/src/gfx/assets/close.rs) adds window frames, sills, gutters and porch details to the packed meshes at startup. If you move a wall or change the slope of a roof in Blender, adjust the matching coordinates there too. Nearby street trees and [forest branches](client/src/gfx/wgsl/trees.wgsl) share [procedural foliage textures](client/src/gfx/foliage.rs). The four channels hold spruce, pine, birch and leafless winter twigs.
 
