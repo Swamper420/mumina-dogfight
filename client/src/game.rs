@@ -1844,7 +1844,13 @@ impl Game {
                     self.flight.power.clamp(0., 1.5),
                     (self.flight.load() / 9.).clamp(-0.5, 1.5),
                 ];
-                things.push((gfx::assets::COCKPIT, thing));
+                #[cfg(feature = "demo")]
+                let show_cockpit = !self.bare;
+                #[cfg(not(feature = "demo"))]
+                let show_cockpit = true;
+                if show_cockpit {
+                    things.push((gfx::assets::COCKPIT, thing));
+                }
             }
             let others = beams.len();
             self.dress(&own, number, &mut beams, &mut dots, puff && !inside);
