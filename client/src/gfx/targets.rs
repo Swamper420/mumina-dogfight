@@ -8,8 +8,8 @@ use super::mist::Stirred;
 use super::pipes::{DUST, HDR, OPEN, Pipes, SAMPLES, texture_group};
 
 const HALVES: usize = 6;
-/// The half that streaks are made from.
-const WIDE: usize = 2;
+/// The half that streaks are made from (1/4 res for crisp BF3-style anamorphic streaks).
+const WIDE: usize = 1;
 
 pub struct Targets {
     pub size: Vec2,
@@ -144,7 +144,7 @@ impl Targets {
         let mut draw = |pipeline, from: usize, to: &wgpu::TextureView, clear| {
             let mut pass = pass(encoder, &[(to, None, clear)], None);
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_bind_group(0, &pipes.film_group, &[]);
             pass.set_bind_group(1, &self.sources[from], &[]);
             pass.draw(0..3, 0..1);
         };

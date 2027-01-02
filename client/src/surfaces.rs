@@ -1,6 +1,6 @@
 //! What moves on the planes while they turn: rudders, ailerons, flaps, tailplanes, and the wings of
 //! the F-14. Which corners turn around which hinge is in `assets/models.bin`, see
-//! `tools/surfaces.py`.
+//! `tools/blender_jets.py`.
 
 use std::collections::HashMap;
 
@@ -14,7 +14,7 @@ use crate::sync::Seen;
 
 /// The one whose wings sweep back.
 const TOMCAT: u8 = 1;
-/// Where they turn on the right side, and how far, as in `tools/surfaces.py`.
+/// Where they turn on the right side, and how far, as in `tools/blender_jets.py`.
 const SWEEP_AT: Vec3 = vec3(2.9, 0.42, 2.2);
 const SWEEP: f32 = 46.;
 

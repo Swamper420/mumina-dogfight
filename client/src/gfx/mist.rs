@@ -180,23 +180,17 @@ impl Stirred {
             moved: f32::MIN,
             highest: 0.,
         };
-        all.settle(queue, land);
+        all.settle(device, queue, land);
         all
     }
 
     /// Another land has its mist elsewhere.
-    pub fn settle(&mut self, queue: &wgpu::Queue, land: &Land) {
+    pub fn settle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, land: &Land) {
         let pools = Pools::new(land);
         self.highest = pools.highest;
         self.corner = IVec2::MAX / 2;
         self.moved = f32::MIN;
-        let side = POOLS as u32;
-        queue.write_texture(
-            self.pools.as_image_copy(),
-            &pools.bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
-            self.pools.size(),
-        );
+        super::pipes::write_texture(device, queue, self.pools.as_image_copy(), &pools.bytes, 4, self.pools.size());
     }
 
     /// Whether the air moves in this picture, and what the shaders need to know about it.

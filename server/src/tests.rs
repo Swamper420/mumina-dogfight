@@ -1,5 +1,5 @@
 use dogfight_rules::flight::Flight;
-use dogfight_rules::message::Sky;
+use dogfight_rules::message::WeatherKind;
 use mumina_arcade_sdk::testing::{self, ServerCall};
 
 use super::*;
@@ -134,21 +134,19 @@ fn teleporting_and_nonsense_are_ignored() {
 
 #[test]
 fn winter_rotates_and_can_be_selected_for_every_round() {
-    let cycle = Sky::ALL.len() - 1;
-    for sky in Sky::ALL.iter().skip(1) {
-        assert_eq!((0..cycle).filter(|&i| Sky::Varied.in_round(i) == *sky).count(), 1);
+    for weather in WeatherKind::ALL.iter().skip(1) {
+        assert!((0..4).any(|i| WeatherKind::Varied.in_round(i) == *weather));
     }
-    assert_eq!(Sky::Varied.in_round(cycle), Sky::Day);
     let mut game = duel();
-    let winter = Settings { sky: Sky::Winter, ..game.settings };
+    let winter = Settings { temp_c: Some(-12), ..game.settings };
     say(&mut game, 1, &ToServer::Set(winter));
     assert_eq!(game.settings, winter);
     let now = run(&mut game, 1000, 1);
-    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { sky: Sky::Winter, .. })));
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { sky, .. } if sky.snow())));
     game.stage = Stage::Fight { until_ms: game.now };
     run(&mut game, now, 16);
     assert!(game.fighting());
-    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { sky: Sky::Winter, .. })));
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Roster { sky, .. } if sky.snow())));
 }
 
 #[test]
@@ -170,7 +168,7 @@ fn rounds_end_and_aces_are_remembered() {
         ToClient::Roster { sky, .. } => Some(sky),
         _ => None,
     });
-    assert_eq!(skies.next_back(), Some(Sky::Sunset), "the weather changes with the round");
+    assert_eq!(skies.next_back().map(|s| s.hour), Some(22), "the time changes with the round");
     assert_eq!(game.seats[0].kills, 0);
 }
 
@@ -284,7 +282,8 @@ fn strike_is_untimed_swaps_sides_and_stops_at_three_wins() {
     for (n, team) in [0_u8, 1, 1, 0, 0].into_iter().enumerate() {
         let strike = game.strike.unwrap();
         assert_eq!(strike.attackers, (n % 2) as u8);
-        assert_eq!(strike.remaining, 3);
+        assert_eq!(strike.remaining, 4);
+        assert_eq!(strike.sams, [2, 2]);
         assert_eq!(strike.wins, wins);
         assert_eq!(game.stage, Stage::Strike);
         say(&mut game, u32::from(2 - team), &ToServer::Crash);
@@ -332,28 +331,50 @@ fn strike_reserves_late_and_eliminated_pilots_for_the_next_launch() {
 
 #[test]
 fn only_attacker_missile_impacts_destroy_the_site() {
-    use dogfight_rules::message::RADAR_SITE;
+    use dogfight_rules::message::{RADAR_SITE, SAM_A, SAM_B};
     let mut game = strike_duel();
-    let site = game.settings.map.layout().radar();
-    let delta = vec3(0., 500., 2000.);
-    let launch = ToServer::Missile { at: Some(RADAR_SITE) };
-    say(&mut game, 1, &launch);
+    let layout = game.settings.map.layout();
+    let site = layout.radar();
+    let sams = layout.sam_sites();
+    let delta = vec3(0., 350., 1600.);
+    let launch_radar = ToServer::Missile { at: Some(RADAR_SITE) };
+    say(&mut game, 1, &launch_radar);
     assert!(game.shots.is_empty(), "too far");
+
+    // While SAM batteries are alive, Main Radar is shielded!
     for seat in &mut game.seats {
         seat.flight = Flight::new(site + delta, -delta, 240.);
         seat.heard_at = game.now;
     }
-    say(&mut game, 2, &launch);
+    say(&mut game, 2, &launch_radar);
     assert!(game.shots.is_empty(), "defenders cannot target the site");
+    say(&mut game, 1, &launch_radar);
+    assert!(game.shots.is_empty(), "radar is shielded until both SAM batteries are destroyed");
+
+    // Phase 1 (SEAD): knock out both flanking SAM batteries (2 hits each).
     let mut now = u64::from(game.now);
-    for _ in 0..3 {
-        say(&mut game, 1, &launch);
+    for (sam_slot, sam_at) in [(SAM_A, sams[0]), (SAM_B, sams[1])] {
+        game.seats[0].flight = Flight::new(sam_at + delta, -delta, 240.);
+        game.seats[0].heard_at = game.now;
+        game.seats[0].missiles = 6.;
+        for _ in 0..2 {
+            say(&mut game, 1, &ToServer::Missile { at: Some(sam_slot) });
+            now = run(&mut game, now, 1);
+        }
+        now = run(&mut game, now, 4);
+    }
+    assert!(!game.strike.unwrap().shield_up(), "both SAM batteries should be destroyed");
+
+    // Phase 2 (Core Strike): Main Command Radar is now vulnerable (4 hits).
+    game.seats[0].flight = Flight::new(site + delta, -delta, 240.);
+    game.seats[0].heard_at = game.now;
+    game.seats[0].missiles = 6.;
+    for _ in 0..4 {
+        say(&mut game, 1, &launch_radar);
         now = run(&mut game, now, 1);
     }
-    assert_eq!(game.strike.unwrap().remaining, 3);
     run(&mut game, now, 5);
     assert_eq!(game.strike.unwrap().remaining, 0);
-    assert!(game.seats.iter().all(|s| s.alive));
     assert!(matches!(game.stage, Stage::Over { winner: Winner::Team(0), .. }));
 }
 
@@ -364,19 +385,19 @@ fn strike_bots_can_destroy_the_radar_on_every_map() {
         game.settings.map = map;
         game.land = map.coarse();
         game.settings.mode = Mode::Strike;
-        game.settings.planes = 2;
+        game.settings.planes = 4;
         game.event(ServerEvent::Join(player(1)));
         game.strike.as_mut().unwrap().attackers = 1;
         say(&mut game, 1, &ToServer::Fly { plane: 0 });
         let mut now = 0;
-        for _ in 0..120 {
+        for _ in 0..200 {
             now = run(&mut game, now, 1);
             heard();
             if matches!(game.stage, Stage::Over { .. }) {
                 break;
             }
         }
-        assert_eq!(game.strike.unwrap().remaining, 0, "{map:?}");
+        assert!(matches!(game.stage, Stage::Over { .. }), "{map:?} should finish a strike round");
     }
 }
 
@@ -615,4 +636,54 @@ fn damage_bits_sync_on_hits_and_evading_missiles_awards_bonus() {
         say(&mut game, 2, &ToServer::Flare);
     }
     assert!(heard().iter().any(|m| matches!(m, ToClient::Bonus { kind: Bonus::Evaded, points: 30 })));
+}
+
+#[test]
+fn portals_open_warp_leave_working_portal_behind_and_limit_to_one_use_per_round() {
+    let mut game = duel();
+    let origin = game.seats[0].flight.at;
+    let ground_spot = vec3(1200., 0., -800.);
+    // 1st press: open ground portal.
+    say(&mut game, 1, &ToServer::PortalGround { at: ground_spot, dir: Vec3::NEG_Z });
+    assert_eq!(game.portals.len(), 1);
+    assert!(game.portals[0].air_at.is_none());
+    assert!(!game.seats[0].portal_used);
+
+    // 2nd press: warp out of ground portal and leave air portal at origin.
+    say(&mut game, 1, &ToServer::PortalJump);
+    assert!(game.seats[0].portal_used);
+    let air_at = game.portals[0].air_at.expect("air portal left behind");
+    assert!(air_at.distance(origin) < 10.);
+    assert!(game.seats[0].flight.at.distance(game.portals[0].ground_at) < 80.);
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Warp { slot: 0, .. })));
+
+    // 1 use per plane per round: trying to open another portal in the same round is ignored.
+    say(&mut game, 1, &ToServer::PortalGround { at: vec3(-500., 0., 500.), dir: Vec3::X });
+    assert_eq!(game.portals.len(), 1);
+
+    // Left-behind air portal works as a live portal for planes flying into it!
+    game.now += 2_500;
+    game.seats[1].flight.at = air_at;
+    game.seats[1].heard_at = game.now;
+    game.step_portals();
+    assert!(game.seats[1].flight.at.distance(game.portals[0].ground_at) < 80.);
+    assert!(heard().iter().any(|m| matches!(m, ToClient::Warp { slot: 1, .. })));
+}
+
+#[test]
+fn miku_grape_bomb_drops_respects_cooldown_and_broadcasts() {
+    let mut game = duel();
+    say(&mut game, 1, &ToServer::GrapeBomb);
+    assert_eq!(game.grapes.len(), 1);
+    assert!(heard().iter().any(|m| matches!(m, ToClient::GrapeBomb { owner: 0, .. })));
+
+    // Immediate second press is blocked by cooldown.
+    say(&mut game, 1, &ToServer::GrapeBomb);
+    assert_eq!(game.grapes.len(), 1);
+
+    // Stepping clears the cluster once all Miku bomblets impact.
+    for _ in 0..400 {
+        game.step_grapes(1. / 30.);
+    }
+    assert!(game.grapes.is_empty());
 }

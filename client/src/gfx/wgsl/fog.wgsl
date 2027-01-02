@@ -46,10 +46,10 @@ fn room(shape: vec4f) -> Box {
 fn cone(r: f32, z: f32, from_: f32, to: f32, wide: f32, torn: f32) -> f32 {
     let k = (z - from_) / (to - from_);
     if k <= 0. || k >= 1.08 { return 0.; }
-    let rim = wide * pow(k, 0.62);
+    let rim = wide * pow(max(k, 1e-5), 0.62);
     let part = r / rim;
     // Thin in the middle, more so once torn.
-    let shell = smoothstep(1., 0.90, part) * mix(mix(0.035, 0.0, torn), 1., pow(smoothstep(0.42 + 0.2 * torn, 0.95, part), 1.6));
+    let shell = smoothstep(1., 0.90, part) * mix(mix(0.035, 0.0, torn), 1., pow(max(smoothstep(0.42 + 0.2 * torn, 0.95, part), 1e-5), 1.6));
     return shell * smoothstep(0.02, 0.30, k) * (1. - smoothstep(0.86, 1.08, k)) * (0.25 + 0.75 * k * k);
 }
 
@@ -149,10 +149,10 @@ fn sheet(q: vec3f, thick: f32, tips: f32, side: f32, seed: f32, lumps: f32) -> f
     }
     let solid = 1. - through;
     if solid <= 0.003 { discard; }
-    let far = length(in.middle.xyz);
+    let far = max(length(in.middle.xyz), 1e-4);
     let thin = 1. - air(in.middle.xyz / far, far);
     // Drops of water throw light ahead: bright against the sun.
-    let turned = max(dot(d, s.sun.xyz), 0.);
+    let turned = max(dot(d, s.sun.xyz), 1e-5);
     let ahead = 0.46 + (0.7 * pow(turned, 4.) + 1.6 * pow(turned, 24.)) * (1. - 0.65 * solid);
     let c = s.sunlight.rgb * light * ahead * cloud_shadow(in.middle.xyz + s.eye.xyz) + (vec3f(0.36, 0.44, 0.56) * s.dim.rgb + BOLT * s.core.w) * sky_light;
     let clear = clear_view(in.middle.xyz);

@@ -10,10 +10,11 @@ mod strike;
 #[cfg(test)]
 mod tests;
 
+use dogfight_rules::grape::{self, GrapeCluster, GrapeEvent};
 use dogfight_rules::land::Land;
 use dogfight_rules::message::{
-    Bonus, Mode, Now, Pilot, Pose, Settings, Slot, Stage, Strike, ToClient, ToServer, Weapon, Winner, World, doing,
-    pack, unpack,
+    Bonus, Mode, Now, Pilot, PortalPair, Pose, RADAR_SITE, SAM_A, SAM_B, Settings, Slot, Stage, Strike, ToClient,
+    ToServer, Weapon, Winner, World, doing, pack, unpack,
 };
 use dogfight_rules::{EDGE, HEALTH, MOST_PLANES, Random, gun, missile};
 use glam::{Vec3, vec3};
@@ -35,11 +36,14 @@ pub struct Dogfight {
     seats: Vec<Seat>,
     shots: Vec<Shot>,
     wrecks: Vec<Wreck>,
+    portals: Vec<PortalPair>,
+    grapes: Vec<GrapeCluster>,
     next_shot: u16,
     settings: Settings,
     host: Slot,
     stage: Stage,
     strike: Option<Strike>,
+    sam_ready: [u32; 2],
     /// How many were played, for the weather.
     round: usize,
     now: u32,
@@ -60,10 +64,13 @@ impl ServerGame for Dogfight {
             seats: Vec::new(),
             shots: Vec::new(),
             wrecks: Vec::new(),
+            portals: Vec::new(),
+            grapes: Vec::new(),
             next_shot: 0,
             settings: Settings::default(),
             host: 0,
             strike: None,
+            sam_ready: [0; 2],
             stage: Stage::Fight { until_ms: 0 },
             round: 0,
             now: 0,
@@ -231,6 +238,8 @@ impl Dogfight {
     fn reset_seats(&mut self, fresh_match: bool) {
         self.shots.clear();
         self.wrecks.clear();
+        self.portals.clear();
+        self.grapes.clear();
         self.first_blood = false;
         for seat in &mut self.seats {
             seat.new_round(self.now);
@@ -262,7 +271,7 @@ impl Dogfight {
             host: self.host,
             stage: self.stage,
             strike: self.strike,
-            sky: self.settings.sky.in_round(self.round),
+            sky: self.settings.sky(self.round),
         };
         send(To::Everyone, &roster);
     }
@@ -277,7 +286,16 @@ impl Dogfight {
 
     fn hear(&mut self, i: usize, message: ToServer) {
         let now = self.now;
-        if !self.fighting() && matches!(message, ToServer::Missile { .. } | ToServer::Flare) {
+        if !self.fighting()
+            && matches!(
+                message,
+                ToServer::Missile { .. }
+                    | ToServer::Flare
+                    | ToServer::PortalGround { .. }
+                    | ToServer::PortalJump
+                    | ToServer::GrapeBomb
+            )
+        {
             return;
         }
         if self.strike.is_some()
@@ -362,6 +380,9 @@ impl Dogfight {
             }
             ToServer::Missile { at } => self.launch(i, at),
             ToServer::Flare => self.flare(i),
+            ToServer::PortalGround { at, dir } => self.open_ground_portal(i, at, dir),
+            ToServer::PortalJump => self.portal_jump(i),
+            ToServer::GrapeBomb => self.drop_grape_bomb(i),
             ToServer::Crash => {
                 if self.seats[i].alive {
                     self.crash(i);
@@ -661,6 +682,9 @@ impl Dogfight {
         self.change_stage();
         if self.strike.is_none() || self.fighting() {
             self.fly_bots(seconds);
+            self.step_sams();
+            self.step_portals();
+            self.step_grapes(seconds);
             self.move_shots(seconds);
             self.move_wrecks(seconds);
             self.service(seconds);
@@ -786,13 +810,188 @@ impl Dogfight {
                 missiles: s.missiles as u8,
             }
         });
-        let world =
-            World { now_ms: now, planes: planes.collect(), missiles: self.shots.iter().map(Shot::now).collect() };
+        let world = World {
+            now_ms: now,
+            planes: planes.collect(),
+            missiles: self.shots.iter().map(Shot::now).collect(),
+            portals: self.portals.clone(),
+        };
         server::send_bytes(To::Everyone, pack(&ToClient::World(world)), true);
+    }
+
+    /// 1st press of `1`: open the ground exit portal where the portal shot struck.
+    fn open_ground_portal(&mut self, i: usize, at: Vec3, dir: Vec3) {
+        let seat = &self.seats[i];
+        if !seat.alive || seat.portal_used || !at.is_finite() || !dir.is_finite() {
+            return;
+        }
+        if at.x.abs().max(at.z.abs()) > EDGE - 200. {
+            return;
+        }
+        if self.portals.iter().any(|p| p.owner == seat.slot) {
+            return;
+        }
+        let ground_at = at.with_y(self.land.surface(at) + 12.);
+        let horiz = dir.with_y(0.).normalize_or(Vec3::NEG_Z);
+        let ground_dir = (horiz * 0.72 + Vec3::Y * 0.69).normalize();
+        self.portals.push(PortalPair { owner: seat.slot, ground_at, ground_dir, air_at: None, air_dir: Vec3::NEG_Z });
+    }
+
+    /// 2nd press of `1`: warp out of our ground portal and leave an active air portal behind.
+    fn portal_jump(&mut self, i: usize) {
+        let now = self.now;
+        let slot = self.seats[i].slot;
+        if !self.seats[i].alive || self.seats[i].portal_used {
+            return;
+        }
+        let Some(p_idx) = self.portals.iter().position(|p| p.owner == slot && p.air_at.is_none()) else {
+            return;
+        };
+        let from = self.seats[i].place(now);
+        let air_dir = self.seats[i].flight.forward().normalize_or(Vec3::NEG_Z);
+        let ground_at = self.portals[p_idx].ground_at;
+        let ground_dir = self.portals[p_idx].ground_dir;
+        self.portals[p_idx].air_at = Some(from);
+        self.portals[p_idx].air_dir = air_dir;
+        self.seats[i].portal_used = true;
+        self.warp_seat(i, from, ground_at + ground_dir * 38., ground_dir);
+    }
+
+    /// Live traversal for any plane flying into either end of an active portal pair.
+    fn step_portals(&mut self) {
+        if self.portals.is_empty() {
+            return;
+        }
+        const PORTAL_RADIUS: f32 = 34.;
+        let now = self.now;
+        let mut warps: Vec<(usize, Vec3, Vec3, Vec3)> = Vec::new();
+        for (i, seat) in self.seats.iter().enumerate() {
+            if !seat.alive || now < seat.portal_cooldown_until {
+                continue;
+            }
+            let at = seat.place(now);
+            for pair in &self.portals {
+                let Some(air_at) = pair.air_at else { continue };
+                if at.distance(air_at) < PORTAL_RADIUS {
+                    warps.push((i, air_at, pair.ground_at + pair.ground_dir * 42., pair.ground_dir));
+                    break;
+                } else if at.distance(pair.ground_at) < PORTAL_RADIUS {
+                    warps.push((i, pair.ground_at, air_at + pair.air_dir * 42., pair.air_dir));
+                    break;
+                }
+            }
+        }
+        for (i, from, to, exit_dir) in warps {
+            self.warp_seat(i, from, to, exit_dir);
+        }
+    }
+
+    fn warp_seat(&mut self, i: usize, from: Vec3, to: Vec3, exit_dir: Vec3) {
+        let now = self.now;
+        let dir = exit_dir.normalize_or(Vec3::Y);
+        let safe_to = to.with_y(to.y.max(self.land.surface(to) + 22.));
+        let seat = &mut self.seats[i];
+        let min_speed = dogfight_rules::planes::plane(seat.plane).cruise * 0.85;
+        let speed = seat.flight.velocity.length().max(min_speed);
+        let turn = dogfight_rules::flight::look(dir, Vec3::Y);
+        seat.flight.at = safe_to;
+        seat.flight.turn = turn;
+        seat.flight.velocity = dir * speed;
+        seat.heard_at = now;
+        seat.portal_cooldown_until = now + 1_800;
+        let pose = Pose::new(seat.flight.at, seat.flight.turn, seat.flight.velocity);
+        send(To::Everyone, &ToClient::Warp { slot: seat.slot, pose, from, to: safe_to });
     }
 
     fn outside(at: Vec3) -> bool {
         at.x.abs().max(at.z.abs()) > EDGE - 1500.
+    }
+
+    /// Key `2`: drop a Miku grape cluster bomb from under the plane.
+    fn drop_grape_bomb(&mut self, i: usize) {
+        let now = self.now;
+        if !self.seats[i].alive || now < self.seats[i].grape_ready_at {
+            return;
+        }
+        let owner = self.seats[i].slot;
+        let at = self.seats[i].place(now) - self.seats[i].flight.up() * 3.5;
+        let velocity = self.seats[i].flight.velocity - self.seats[i].flight.up() * 14.;
+        let seed = self.dice.roll().to_bits() ^ now ^ (u32::from(owner) << 16);
+        self.seats[i].grape_ready_at = now + grape::COOLDOWN_MS;
+        self.grapes.push(GrapeCluster::drop(owner, at, velocity, seed));
+        send(To::Everyone, &ToClient::GrapeBomb { owner, at, velocity, seed });
+    }
+
+    fn step_grapes(&mut self, seconds: f32) {
+        if self.grapes.is_empty() {
+            return;
+        }
+        let mut impacts: Vec<(Slot, Vec3)> = Vec::new();
+        let mut events = Vec::new();
+        for cluster in &mut self.grapes {
+            events.clear();
+            cluster.step(&self.land, seconds, &mut events);
+            for ev in &events {
+                if let GrapeEvent::Impact(at) = *ev {
+                    impacts.push((cluster.owner, at));
+                }
+            }
+        }
+        self.grapes.retain(|c| !c.done());
+
+        let now = self.now;
+        let layout = self.settings.map.layout();
+        for (owner, at) in impacts {
+            let Some(owner_idx) = self.seat(owner) else { continue };
+            // Splash damage against enemy planes caught near the carpet impact.
+            for j in 0..self.seats.len() {
+                if !self.seats[j].alive || !self.enemies(&self.seats[owner_idx], &self.seats[j]) {
+                    continue;
+                }
+                if self.seats[j].place(now).distance(at) < grape::BLAST_RADIUS {
+                    self.hurt(j, owner_idx, grape::BLAST_DAMAGE, Weapon::Missile, Some(at));
+                }
+            }
+            // In Strike mode, attackers can also grape-bomb the enemy SAMs and radar site.
+            if let Some(strike) = &mut self.strike
+                && self.seats[owner_idx].team == strike.attackers
+            {
+                let sams = layout.sam_sites();
+                let sites = [(RADAR_SITE, layout.radar()), (SAM_A, sams[0]), (SAM_B, sams[1])];
+                for (site_slot, site_at) in sites {
+                    if site_at.distance(at) >= 48. {
+                        continue;
+                    }
+                    let left = match site_slot {
+                        RADAR_SITE if !strike.shield_up() && strike.remaining > 0 => {
+                            strike.remaining -= 1;
+                            Some(strike.remaining)
+                        }
+                        SAM_A if strike.sams[0] > 0 => {
+                            strike.sams[0] -= 1;
+                            Some(strike.sams[0])
+                        }
+                        SAM_B if strike.sams[1] > 0 => {
+                            strike.sams[1] -= 1;
+                            Some(strike.sams[1])
+                        }
+                        _ => None,
+                    };
+                    if let Some(left) = left {
+                        self.seats[owner_idx].stats.radar_hits += 1;
+                        self.seats[owner_idx].score += 75;
+                        if let Some(id) = self.seats[owner_idx].player {
+                            send(
+                                To::One(id),
+                                &ToClient::Hurting { who: site_slot, health: left, weapon: Weapon::Missile },
+                            );
+                            send(To::One(id), &ToClient::Bonus { kind: Bonus::RadarHit, points: 75 });
+                        }
+                        self.news = true;
+                    }
+                }
+            }
+        }
     }
 }
 

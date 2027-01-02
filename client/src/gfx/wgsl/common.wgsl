@@ -13,7 +13,7 @@ struct Scene {
     mood: vec4f,     // grey, red, blur of speed, jolt
     lens: vec4f,     // sun on the screen, how much of it shows, radians in a pixel
     blasts: array<vec4f, 4>, // shock waves: middle on the screen, radius and strength
-    lamps: array<vec4f, 8>,  // lights near the eye: place and reach, then colour
+    lamps: array<vec4f, 32>, // up to 16 lights near the eye: place and reach, then colour
     extra: vec4f,    // drops on the lens, number of lamps, sunbeams, flash
     heat: array<vec4f, 2>, // hot air behind nozzles and at the gun: middle on the screen, radius and strength
     // The weather, see air.rs.
@@ -28,14 +28,22 @@ struct Scene {
     mist: vec4f,     // how thick, how much higher than usual, how patchy
     // From near the eye to the wide shadow map.
     wide: mat4x4f,
-    scorch: array<vec4f, 8>, // burnt ground: near x and z, radius, and how much still glows
+    scorch: array<vec4f, 16>, // blast craters & burnt ground: near x and z, radius, and how much still glows
     field: vec4f, // runway x, z, angle and width of the map in metres
     bases: array<vec4f, 2>, // x, z, angle
     flags: vec4f,    // valley, carrier bases, winter, corners in the shade
-    sight: vec4f,    // how quickly the eye gets used to the light, steps through mist
+    sight: vec4f,    // how quickly the eye gets used to the light, steps through mist, lamp shadow count
     drift: vec4f,    // corner of the moving air, width of its squares, top of the highest mist
     shift: vec4f,    // how many squares it moved, and seconds of this step
     stirs: array<vec4f, 16>, // who stirs it: place and reach, then speed and force
+    prev_view: mat4x4f,      // previous frame view matrix for velocity motion blur
+    cam_vel: vec4f,          // x: active decal count, yzw: camera eye delta
+}
+
+struct Decal {
+    pos_radius: vec4f,   // world xyz, radius
+    normal_kind: vec4f,  // normal xyz, kind (0=crater/scorch, 1=blast/bullet soot, 2=oil/fuel)
+    extra: vec4f,        // age, ember glow, seed, unused
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 @group(0) @binding(1) var tiles: sampler;
@@ -52,6 +60,7 @@ struct Scene {
 
 @group(0) @binding(12) var wide_shadows: texture_depth_2d;  // of houses, ships and all planes
 @group(0) @binding(13) var miku: texture_2d_array<f32>;   // clothes, boots, hair, face
+@group(0) @binding(15) var lamp_shadows: texture_depth_2d;  // omnidirectional shadows of top dynamic lamps
 
 // Light of the sun on a clear day.
 const DAYLIGHT = vec3f(4.3, 3.35, 2.35);
@@ -59,7 +68,8 @@ const DAYLIGHT = vec3f(4.3, 3.35, 2.35);
 const BOLT = vec3f(0.62, 0.70, 1.05);
 fn valley() -> bool { return s.flags.x > 0.5; }
 fn carriers() -> bool { return s.flags.y > 0.5; }
-fn winter() -> bool { return s.flags.z > 0.5; }
+fn winter() -> bool { return s.flags.z > 0.75; }
+fn autumn() -> bool { return s.flags.z > 0.25 && s.flags.z < 0.75; }
 const PI = 3.14159265;
 
 fn sky_base(d: vec3f) -> vec3f {
@@ -100,10 +110,13 @@ fn air(d: vec3f, far: f32) -> f32 {
 
 fn haze(color: vec3f, d: vec3f, far: f32) -> vec3f {
     // Exclude the razor-sharp solar core so backlit mountain faces stay cleanly silhouetted.
-    let away = sky_base(normalize(vec3f(d.x, max(d.y, 0.03), d.z)));
+    var away = sky_base(normalize(vec3f(d.x, max(d.y, 0.03), d.z)));
     var mist = air(d, far);
     // Fade the distant valley to the horizon before the surveyed area ends.
     if valley() {
+        // A cooler skylight component separates the wooded ridges in clear air.
+        let horizon = mix(s.rim.rgb, s.zenith.rgb, .32);
+        away = mix(away, horizon, .37 * smoothstep(.17, .56, s.sun.y) * (1. - mist));
         let p = abs(s.eye.xz + d.xz * far);
         mist = max(mist, smoothstep(13800., s.field.w * 0.5 - 32., max(p.x, p.y)));
     }
@@ -138,6 +151,12 @@ fn cloud(p: vec3f, cover: f32, fine: bool) -> f32 {
     if d <= 0. { return 0.; }
     if fine {
         d -= (1. - puff(q / 730.)) * 0.20 * (1. - d) + (1. - puff(q / 210.)) * 0.07;
+        if valley() {
+            // Break up the sunward edge of cumulus without changing the weather.
+            let billow = puff(q / vec3f(1250., 790., 980.)) - .385;
+            let wisp = puff(q.zxy / 390. + billow * .36) - .385;
+            d += (.76 * billow + .33 * wisp) * (1. - smoothstep(.1, .53, d));
+        }
     }
     return clamp(d * 3.2, 0., 1.);
 }
@@ -181,7 +200,104 @@ fn glint(n: vec3f, to_eye: vec3f, rough: f32) -> f32 {
     return a * a / (PI * k * k) * 0.25;
 }
 
-// What explosions, flares and muzzles throw on a surface.
+// Omnidirectional cubemap shadow map lookup for dynamic lamps (missiles, explosions, flares, afterburners).
+fn lamp_shadow(index: i32, near: vec3f, n: vec3f) -> f32 {
+    let lamp = s.lamps[index * 2];
+    let far_z = max(lamp.w, 3.);
+    let raw = near - lamp.xyz;
+    let dist = length(raw);
+    if dist <= 2.2 || dist >= far_z { return 1.; }
+    let d = raw + n * clamp(dist * 0.018, 0.12, 2.5);
+    let a = abs(d);
+    var face = 0;
+    var depth = 1.;
+    var x_ndc = 0.;
+    var y_ndc = 0.;
+    if a.x >= a.y && a.x >= a.z {
+        if d.x >= 0. {
+            face = 0;
+            depth = d.x;
+            x_ndc = d.z / depth;
+            y_ndc = d.y / depth;
+        } else {
+            face = 1;
+            depth = -d.x;
+            x_ndc = -d.z / depth;
+            y_ndc = d.y / depth;
+        }
+    } else if a.y >= a.z {
+        if d.y >= 0. {
+            face = 2;
+            depth = d.y;
+            x_ndc = d.x / depth;
+            y_ndc = d.z / depth;
+        } else {
+            face = 3;
+            depth = -d.y;
+            x_ndc = d.x / depth;
+            y_ndc = -d.z / depth;
+        }
+    } else {
+        if d.z >= 0. {
+            face = 4;
+            depth = d.z;
+            x_ndc = -d.x / depth;
+            y_ndc = d.y / depth;
+        } else {
+            face = 5;
+            depth = -d.z;
+            x_ndc = d.x / depth;
+            y_ndc = d.y / depth;
+        }
+    }
+    const LAMP_NEAR = 2.0;
+    if depth <= LAMP_NEAR { return 1.; }
+    // Bias in linear metres before perspective conversion for uniform acne rejection at all ranges.
+    let depth_b = max(depth - clamp(depth * 0.012, 0.08, 1.8), LAMP_NEAR);
+    let z_ndc = (far_z / (far_z - LAMP_NEAR)) * (1. - LAMP_NEAR / depth_b);
+    if z_ndc <= 0. || z_ndc >= 0.9999 { return 1.; }
+    let slot = index * 6 + face;
+    let tile = vec2f(f32(slot % 4), f32(slot / 4));
+    let local = clamp(vec2f(x_ndc * 0.5 + 0.5, -y_ndc * 0.5 + 0.5), vec2f(1.5 / 256.), vec2f(1. - 1.5 / 256.));
+    let uv = (tile + local) / vec2f(4., 3.);
+    var sum = 0.;
+    for (var k = 0; k < 4; k++) {
+        let shift = (vec2f(f32(k & 1), f32(k >> 1u)) - 0.5) * vec2f(1.2 / 1024., 1.2 / 768.);
+        sum += textureSampleCompareLevel(lamp_shadows, compares, uv + shift, z_ndc);
+    }
+    return sum * 0.25;
+}
+
+// Cheap heightfield raymarch so mountains and ridges block missile and explosion light.
+fn lamp_terrain_shadow(near: vec3f, lamp_near: vec3f) -> f32 {
+    if s.quality.y < 0.6 { return 1.; }
+    let wp = near + s.eye.xyz;
+    let wl = lamp_near + s.eye.xyz;
+    if min(wp.y, wl.y) > 1500. { return 1.; }
+    let d = wl - wp;
+    if dot(d, d) < 18. * 18. { return 1.; }
+    let limit = s.field.w * 0.49;
+    if max(max(abs(wp.x), abs(wp.z)), max(abs(wl.x), abs(wl.z))) > limit { return 1.; }
+    var vis = 1.;
+    for (var k = 1; k <= 6; k++) {
+        let q = mix(wp, wl, f32(k) / 7.);
+        let h = land_height(q.xz);
+        vis = min(vis, smoothstep(-3., 7., q.y - h));
+        if vis <= 0.01 { return 0.; }
+    }
+    return vis;
+}
+
+// Combined geometric + terrain shadow visibility for dynamic lamp `index`.
+fn lamp_visibility(index: i32, near: vec3f, n: vec3f) -> f32 {
+    var vis = lamp_terrain_shadow(near, s.lamps[index * 2].xyz);
+    if vis > 0.01 && index < i32(s.sight.z) {
+        vis *= lamp_shadow(index, near, n);
+    }
+    return vis;
+}
+
+// What missiles, explosions, flares, afterburners and muzzles throw on a surface.
 fn lamplight(near: vec3f, n: vec3f) -> vec3f {
     var sum = vec3f(0.);
     for (var i = 0; i < i32(s.extra.y); i++) {
@@ -190,12 +306,52 @@ fn lamplight(near: vec3f, n: vec3f) -> vec3f {
         let part = dot(to, to) / (lamp.w * lamp.w);
         if part >= 1. { continue; }
         let facing = max(dot(n, normalize(to)) * 0.8 + 0.2, 0.);
-        sum += s.lamps[i * 2 + 1].rgb * (1. - part) * (1. - part) * facing / (1. + 60. * part);
+        let vis = lamp_visibility(i, near, n);
+        sum += s.lamps[i * 2 + 1].rgb * (1. - part) * (1. - part) * facing * vis / (1. + 22. * part);
     }
     return sum;
 }
 
-// Shadows that planes, houses and ships throw on something with this normal, up to a kilometre away.
+// Omnidirectional dynamic lamp illumination for clouds, smoke trails, mist and precipitation.
+fn lamplight_omni(near: vec3f) -> vec3f {
+    var sum = vec3f(0.);
+    for (var i = 0; i < i32(s.extra.y); i++) {
+        let lamp = s.lamps[i * 2];
+        let to = lamp.xyz - near;
+        let part = dot(to, to) / (lamp.w * lamp.w);
+        if part >= 1. { continue; }
+        sum += s.lamps[i * 2 + 1].rgb * (1. - part) * (1. - part) / (1. + 18. * part);
+    }
+    return sum;
+}
+
+// Real-time multi-bounce Global Illumination: ground albedo bounce + local emissive wrap bounce
+// from nearby missiles, explosions, fires, afterburners, and portals.
+fn gi_bounce(world: vec3f, n: vec3f, near: vec3f) -> vec3f {
+    let ground_col = select(
+        select(vec3f(0.14, 0.18, 0.10), vec3f(0.24, 0.16, 0.08), autumn()),
+        vec3f(0.56, 0.64, 0.76),
+        winter(),
+    );
+    let down = max(-n.y, 0.) * 0.65 + (1. - abs(n.y)) * 0.25;
+    let sun_up = max(s.sun.y, 0.05);
+    var bounce = ground_col * s.sunlight.rgb * sun_up * down * 0.36;
+    let snow_boost = select(1., 1.45, winter());
+    // Secondary diffuse wrap-around bounce from bright local lamps (missiles/explosions/fires/portals).
+    for (var i = 0; i < i32(s.extra.y); i++) {
+        let lamp = s.lamps[i * 2];
+        let to = lamp.xyz - near;
+        let reach = lamp.w * 1.5;
+        let part = dot(to, to) / max(reach * reach, 1.);
+        if part >= 1. { continue; }
+        let atten = (1. - part) * (1. - part) / (1. + 14. * part);
+        let vis = mix(0.28, 1., lamp_visibility(i, near, n));
+        bounce += s.lamps[i * 2 + 1].rgb * atten * vis * (0.28 + 0.28 * max(-n.y, 0.) * snow_boost);
+    }
+    return bounce;
+}
+
+// PCSS-inspired soft shadows that planes, houses and ships throw on something with this normal.
 fn wide_shadow(near: vec3f, n: vec3f) -> f32 {
     let q = s.wide * vec4f(near + n * 1.3, 1.);
     let edge = max(abs(q.x), abs(q.y));
@@ -206,10 +362,13 @@ fn wide_shadow(near: vec3f, n: vec3f) -> f32 {
     let cs = cos(angle);
     let sn = sin(angle);
     let rot = mat2x2f(cs, -sn, sn, cs);
-    let taps = select(4, 8, s.quality.x > 30.);
+    // Estimate penumbra spread from height above ground (contact-hardening PCSS approximation).
+    let agl = max(world.y - land_height(world.xz), 0.);
+    let penumbra = clamp(1.15 + agl * 0.025, 1.15, 3.6);
+    let taps = select(4, 10, s.quality.x > 30.);
     var sum = 0.;
     for (var i = 0; i < taps; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(taps)) * 1.45 / 2048.;
+        let r = sqrt((f32(i) + 0.5) / f32(taps)) * penumbra / 2048.;
         let a = f32(i) * 2.39996;
         let shift = rot * vec2f(cos(a), sin(a)) * r;
         sum += textureSampleCompareLevel(wide_shadows, compares, uv + shift, q.z - 0.00025);

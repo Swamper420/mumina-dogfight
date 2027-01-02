@@ -134,8 +134,11 @@ impl Flight {
             }
             Maneuver::PowerLoop => {
                 stick.pitch = 1.;
-                stick.throttle = 1.;
-                stick.boost = true;
+                // Hold near corner speed for a tight, snappy vertical loop; pour on afterburner
+                // when climbing over the top so the jet never stalls inverted.
+                let climbing = self.velocity.y > 0. || self.up().y < 0.;
+                stick.throttle = if climbing || self.speed() < 260. { 1. } else { 0.4 };
+                stick.boost = (climbing && self.speed() < 295.) || self.speed() < 235.;
             }
             Maneuver::Roll => {
                 stick.roll = run.direction;
@@ -166,7 +169,7 @@ impl Flight {
             }
             Maneuver::Roll => {
                 run.angle -= self.rates.z * dt * run.direction;
-                run.angle + self.rates.z.abs() / 10. >= TAU || run.time >= 6.
+                run.angle + self.rates.z.abs() / 15. >= TAU || run.time >= 6.
             }
             Maneuver::Break => run.time >= 2.8,
         };

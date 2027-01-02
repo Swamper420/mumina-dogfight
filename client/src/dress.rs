@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 
 use dogfight_rules::damage::bits;
 use dogfight_rules::flight::sound_speed;
-use dogfight_rules::message::{Sky, doing};
+use dogfight_rules::message::doing;
 use dogfight_rules::planes::plane;
 use dogfight_rules::smooth;
 use glam::{Vec3, vec3};
@@ -85,10 +85,10 @@ impl Game {
         if !inside {
             self.night_lights(p, wing, plane.nozzle.z, broken, dots);
         }
-        if damp.roots > 0.04 && load > 0. && far < 900. {
+        if damp.roots > 0.04 && load > 0. && far < 1600. {
             self.effects.strakes(plane, p.at, p.turn, damp.roots, clock, seed);
         }
-        if far < 1800. {
+        if far < 3200. {
             // Air that hits the wings this hard never flows evenly.
             let shakes = (clock * 23. + seed).sin() * (clock * 14.3 + seed * 2.).sin();
             let press = damp.sheet * (1. + 0.14 * shakes);
@@ -109,7 +109,7 @@ impl Game {
         if puff && ground > 0.5 && p.at.y - ground < 30. && speed > 90. {
             let at = p.at - back * 12.;
             let at = at.with_y(self.gfx.land.surface(at) + 0.5);
-            let snow = self.gfx.sky() == Sky::Winter;
+            let snow = self.gfx.sky().snow();
             self.effects.kick_up(at, p.velocity, smooth(30., 6., p.at.y - ground), snow);
         }
         if puff && broken != 0 {
@@ -120,27 +120,33 @@ impl Game {
                 if broken & (1 << part_idx) != 0 && emitted < 2 {
                     let seam = self.gfx.parts[idx][part_idx].seam;
                     let at = p.at + p.turn * seam;
-                    self.effects.smoke(at, p.velocity * 0.16, 0.95, 2.0, 0.14, 0.42);
-                    if p.health < 40 {
-                        self.effects.fire(at, p.velocity * 0.68, 0.9, 0.22);
+                    self.effects.smoke(at, p.velocity * 0.16, 2.4, 5.2, 0.04, 0.80);
+                    if p.health < 65 {
+                        self.effects.fire(at, p.velocity * 0.68, 2.0, 0.44);
+                    }
+                    if (clock * 14. + f32::from(p.slot)).sin() > -0.15 {
+                        self.effects.spark_burst(at, p.velocity * 0.72, 8, 42.);
                     }
                     emitted += 1;
                 }
             }
         }
-        if puff && (p.health < 48 || engine_hit) {
-            let bad = (1. - f32::from(p.health) / 48.).max(if engine_hit { 0.35 } else { 0. });
+        if puff && (p.health < 65 || engine_hit) {
+            let bad = (1. - f32::from(p.health) / 65.).max(if engine_hit { 0.45 } else { 0. });
             let at = p.at + back * 3.;
             self.effects.smoke(
                 at,
                 p.velocity * 0.12,
-                1.1 + bad * 1.3,
-                2.2 + bad * 2.,
-                0.13 - bad * 0.07,
-                0.35 + bad * 0.4,
+                2.2 + bad * 2.6,
+                4.2 + bad * 3.8,
+                (0.05 - bad * 0.035).max(0.014),
+                (0.66 + bad * 0.28).min(0.94),
             );
-            if p.health < 25 || (engine_hit && sputter > 0.35) {
-                self.effects.fire(at, p.velocity * 0.75, 1.5, 0.35);
+            if p.health < 48 || (engine_hit && sputter > 0.15) {
+                self.effects.fire(at, p.velocity * 0.72, 2.0 + bad * 1.2, 0.52);
+            }
+            if p.health < 45 || (engine_hit && sputter > 0.20) {
+                self.effects.spark_burst(at, p.velocity * 0.70, 8, 46.);
             }
         }
     }

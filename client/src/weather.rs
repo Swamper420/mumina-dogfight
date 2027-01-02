@@ -2,7 +2,7 @@
 //! towers that show the way when it is dark.
 
 use dogfight_rules::land::Land;
-use dogfight_rules::message::Sky;
+use dogfight_rules::message::{Sky, WeatherKind};
 use dogfight_rules::{Random, smooth};
 use glam::{Quat, Vec3, Vec4, vec3};
 
@@ -78,7 +78,9 @@ impl Weather {
 
     /// Everything of this moment. `light` is how bright lightning is.
     pub fn paint(&self, sky: Sky, seconds: f32, beams: &mut Vec<Beam>, dots: &mut Vec<Dot>) {
-        if !matches!(sky, Sky::Storm | Sky::Winter) {
+        let storm = sky.weather == WeatherKind::Storm;
+        let snow = sky.snow();
+        if !storm && !snow {
             return;
         }
         let light = self.light();
@@ -103,12 +105,13 @@ impl Weather {
         }
         let density = smooth(CLOUDS + 350., CLOUDS - 100., self.eye.y);
         if density > 0.02 {
-            self.drops(sky == Sky::Winter, density, light, seconds, beams);
+            self.drops(snow, density, light, seconds, beams);
         }
     }
 
     /// Drops hang on a grid that falls and repeats, so nothing has to be remembered. Each is drawn
-    /// as the streak that it leaves on film.
+    /// as the streak that it leaves on film, flagged (`more.x = 5.`) so `effects.wgsl` lights it by
+    /// sun, moonlight, lightning, explosions, afterburners, and portals!
     fn drops(&self, snow: bool, density: f32, light: f32, seconds: f32, beams: &mut Vec<Beam>) {
         // Shorter, wider glints reveal flakes even at flying speed.
         let (fall, exposure, width, tint) = if snow {
@@ -128,7 +131,8 @@ impl Weather {
             }
             let color = (tint * shows * (1. + light * 3.)).to_array();
             let (a, b) = (self.eye + apart - streak * 0.5, self.eye + apart + streak * 0.5);
-            let more = [LINE, 0., 0., 0.];
+            // Kind 5 = lit precipitation streak in effects.wgsl.
+            let more = [5., 0., 0., 0.];
             beams.push(Beam { a: a.extend(width), b: b.extend(width), color_a: color, color_b: color, more });
         }
     }
@@ -165,7 +169,7 @@ pub fn lamp(dots: &mut Vec<Dot>, eye: Vec3, at: Vec3, color: Vec3, size: f32, re
 
 /// Lamps on the ground. `dark` is 1 at night and 0 on a clear day.
 pub fn beacons(land: &Land, eye: Vec3, dark: f32, seconds: f32, dots: &mut Vec<Dot>) {
-    const REACH: f32 = 6500.;
+    const REACH: f32 = 11_000.;
     if dark < 0.05 {
         return;
     }
@@ -255,8 +259,8 @@ impl Game {
                 let at = self.weather.strike(&view, &self.gfx.land);
                 // It is heard sooner than in nature, or nobody would know what it belongs to.
                 let heard = view.eye.lerp(at, 0.3);
-                self.sounds.play_at(Cue::Far, 9., heard, &view);
-                self.sounds.play_at(Cue::Deep, 5., heard, &view);
+                self.sounds.play_at(Cue::Thunder, 6.5, heard, &view);
+                self.sounds.play_at(Cue::Deep, 3.2, heard, &view);
             }
             if view.eye.y < CLOUDS + 200. {
                 self.battle.wet = self.battle.wet.max(0.40 * rain);
@@ -311,10 +315,10 @@ mod tests {
             weather.paint(sky, 3., &mut beams, &mut Vec::new());
             beams.len()
         };
-        for sky in [Sky::Storm, Sky::Winter] {
+        for sky in [Sky::STORM, Sky::WINTER] {
             assert!((150..=900).contains(&count(sky, 400.)));
             assert_eq!(count(sky, 3000.), 0);
         }
-        assert_eq!(count(Sky::Day, 400.), 0);
+        assert_eq!(count(Sky::DAY, 400.), 0);
     }
 }

@@ -26,7 +26,7 @@ pub const RELOAD: f32 = 9.;
 pub const FLARE_RELOAD: f32 = 13.;
 /// Nap-of-the-earth altitude threshold (AGL) below which ground clutter degrades radar/IR locks.
 pub const NOE_ALTITUDE: f32 = 115.;
-const TOP: f32 = 720.;
+const TOP: f32 = 820.;
 const TURN: f32 = 0.35;
 
 #[derive(Clone, Copy, Debug)]
@@ -82,8 +82,11 @@ impl Missile {
                 let steer_vec = (aim.normalize_or(along) + pro_nav * 0.14).normalize_or(along);
                 let steer_angle = along.angle_between(steer_vec);
                 let axis = along.cross(steer_vec).normalize_or(Vec3::Y);
-                let energy = (speed / TOP).clamp(0.45, 1.0);
-                let most = TURN * seconds * energy * (1. - 0.30 * (self.age / LIFE));
+                let energy = (speed / 720.).clamp(0.45, 1.0);
+                // Cap maximum fin G-load above 720 m/s so Mach 2.4 missiles widen their turn radius
+                // realistically and remain dodgeable with a well-timed late break.
+                let high_speed_radius = (720. / speed.max(720.)).powi(2);
+                let most = TURN * seconds * energy * high_speed_radius * (1. - 0.30 * (self.age / LIFE));
                 let applied = steer_angle.min(most);
                 heading = Quat::from_axis_angle(axis, applied) * along;
                 // Hard missile turns bleed kinetic energy (induced fin drag).
@@ -91,7 +94,7 @@ impl Missile {
             }
         }
         if self.age >= DROP {
-            let motor = if self.age < DROP + BURN { 335. } else { -36. };
+            let motor = if self.age < DROP + BURN { 340. } else { -36. };
             let next_speed = (speed + (motor - turn_drag) * seconds).clamp(110., TOP);
             self.velocity = heading * next_speed;
         }

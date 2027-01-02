@@ -3,12 +3,11 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import struct
 import urllib.parse
 import urllib.request
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
 SIDE = 2048
 CELL = 16
@@ -114,41 +113,8 @@ def terrain(area, h, land, pads):
 
 
 def scenery(area, ways):
-    # Rasterise narrow lines at 4 m, then average to keep tracks continuous.
-    roads = Image.new("L", (SIDE * 4, SIDE * 4))
-    draw = ImageDraw.Draw(roads)
-    houses = []
-    for way in ways:
-        if way["type"] != "way" or "waterway" in way["tags"]:
-            continue
-        tags = way["tags"]
-        pts = [area.point(p) for p in way["geometry"]]
-        if "building" not in tags:
-            width = {"trunk": 6, "primary": 6, "secondary": 5, "tertiary": 4}.get(tags.get("highway"), 3)
-            offset = SIDE * 2 + 2
-            line = [(round(x / 4) + offset, round(z / 4) + offset) for x, z in pts]
-            draw.line(line, 255, width)
-            continue
-        if len(pts) < 4:
-            continue
-        # Orient boxes to each building's longest wall and thin out small sheds.
-        dx, dz = max(((u - x, v - z) for (x, z), (u, v) in zip(pts, pts[1:])), key=lambda d: math.hypot(*d))
-        yaw = math.atan2(-dz, dx)
-        c, s = math.cos(yaw), math.sin(yaw)
-        a, b = zip(*[(x * c - z * s, x * s + z * c) for x, z in pts])
-        w, d = max(a) - min(a), max(b) - min(b)
-        x, z = (min(a) + max(a)) / 2, (min(b) + max(b)) / 2
-        x, z = round(x * c + z * s), round(z * c - x * s)
-        if max(abs(x), abs(z)) > 14000 or w * d < 80 or min(w, d) < 1:
-            continue
-        floors = tags.get("building:levels", "")
-        high = int(floors) * 3 + 2 if floors.isdigit() else (9 if w * d > 350 else 5)
-        houses.append(struct.pack("<hhBBBB", x, z, min(255, round(w)), min(255, round(d)),
-                                  min(60, high), round(yaw * 128 / math.pi) % 256))
-    (area.out / "houses.bin").write_bytes(b"".join(houses))
-    road = np.asarray(roads.resize((SIDE, SIDE), Image.Resampling.BOX))
-    sparse(area.out / "roads.bin", road)
-    print(len(houses), "buildings")
+    from streets import surveyed
+    surveyed(area, ways)
 
 
 def sparse(path, mask):

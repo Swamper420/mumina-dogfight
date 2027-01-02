@@ -109,23 +109,30 @@ impl Controls {
         let key = |name: &str| f32::from(u8::from(self.held.contains(name)));
         let goal = vec2(key("ArrowRight") - key("ArrowLeft"), key("ArrowUp") - key("ArrowDown"));
         let roll = (goal.x + key("d") - key("a")).clamp(-1., 1.);
-        let slide = |now: f32, goal: f32| {
-            // Letting go or turning around is quicker than pulling.
-            let pace = if goal * now > 0. || now == 0. { 5.5 } else { 13. };
+        let slide = |now: f32, goal: f32, pull_pace: f32, release_pace: f32| {
+            // Smooth, deliberate pull-in with crisp release/reversal for steady aiming.
+            let pace = if goal * now > 0. || now == 0. { pull_pace } else { release_pace };
             now + (goal - now).clamp(-pace * seconds, pace * seconds)
         };
-        self.axes = vec2(slide(self.axes.x, roll), slide(self.axes.y, goal.y));
-        self.rudder = slide(self.rudder, key("e") - key("q"));
+        self.axes = vec2(slide(self.axes.x, roll, 5.6, 16.), slide(self.axes.y, goal.y, 4.2, 14.));
+        self.rudder = slide(self.rudder, key("e") - key("q"), 5.0, 14.);
     }
 
     /// The thumb and keys directly control roll and pitch. Give the centre
-    /// of the thumb stick finer control for small aiming corrections.
+    /// of the stick finer control for small aiming corrections.
     pub fn flight_stick(&self, climb: bool) -> Stick {
-        let axes = self.stick().map_or(self.axes, |(from, to)| {
-            let pull = ((to - from) * vec2(1., -1.) / STICK).clamp_length_max(1.);
-            pull * (0.35 + 0.65 * pull.length())
-        });
-        Stick { roll: axes.x * 0.52, pitch: if climb { axes.y } else { -axes.y }, yaw: self.rudder, ..Stick::default() }
+        let axes = self.stick().map_or_else(
+            || {
+                let curve = |v: f32, linear: f32| v * (linear + (1. - linear) * v.abs());
+                vec2(curve(self.axes.x, 0.45), curve(self.axes.y, 0.35))
+            },
+            |(from, to)| {
+                let pull = ((to - from) * vec2(1., -1.) / STICK).clamp_length_max(1.);
+                pull * (0.35 + 0.65 * pull.length())
+            },
+        );
+        let yaw = self.rudder * (0.5 + 0.5 * self.rudder.abs());
+        Stick { roll: axes.x * 0.76, pitch: if climb { axes.y } else { -axes.y }, yaw, ..Stick::default() }
     }
 
     fn mouse(&mut self, kind: PointerKind, at: Vec2, button: Button) {
@@ -238,6 +245,20 @@ mod tests {
         assert_eq!(controls.axes, Vec2::ZERO);
         controls.hear(&finger(0, PointerKind::Down, 10., 10.));
         assert!(controls.mouse.is_none() && controls.taps.is_empty() && !controls.gun());
+    }
+
+    #[test]
+    fn keyboard_pitch_has_fine_center_control_and_reaches_full_deflection() {
+        let key = |down, key: &str| ClientEvent::Key { down, repeat: false, key: key.into(), text: String::new() };
+        let mut controls = Controls { scale: 1., size: vec2(1000., 500.), flying: true, ..Controls::default() };
+        controls.hear(&key(true, "ArrowDown"));
+        controls.step(0.05);
+        let tap = controls.flight_stick(false).pitch;
+        assert!(tap > 0.05 && tap < 0.15, "short tap should give fine pitch adjustment: {tap}");
+        for _ in 0..20 {
+            controls.step(0.05);
+        }
+        assert_eq!(controls.flight_stick(false).pitch, 1.);
     }
 
     #[test]

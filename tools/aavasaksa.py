@@ -16,6 +16,7 @@ QUERY = f"""[out:json][timeout:60];
   way[highway~"^({ROADS})$"]({BOUNDS});
   way[railway=rail]({BOUNDS});
   way[building]({BOUNDS});
+  relation[building]({BOUNDS});
 );
 out geom;"""
 

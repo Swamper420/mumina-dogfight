@@ -6,27 +6,31 @@ use std::collections::{HashMap, VecDeque};
 
 use dogfight_rules::Random;
 use dogfight_rules::land::Land;
-use dogfight_rules::message::Weapon;
+use dogfight_rules::message::{PortalPair, Weapon};
 use dogfight_rules::smooth;
 use glam::{Quat, Vec3, Vec4, vec3};
 
 use crate::gfx::assets::{
-    BOX, CHUTE, MINI_MIKU, PART_CORE, PART_LEFT_FIN, PART_LEFT_STAB, PART_LEFT_TIP, PART_LEFT_WING, PART_NOSE,
-    PART_RIGHT_FIN, PART_RIGHT_STAB, PART_RIGHT_TIP, PART_RIGHT_WING, PARTS, PILOT, Part, SHARD, part_model,
+    CHUTE, MINI_MIKU, PART_CORE, PART_LEFT_FIN, PART_LEFT_STAB, PART_LEFT_TIP, PART_LEFT_WING, PART_NOSE,
+    PART_RIGHT_FIN, PART_RIGHT_STAB, PART_RIGHT_TIP, PART_RIGHT_WING, PARTS, PILOT, Part, ROOF_SLAB, RUBBLE_CHUNK,
+    SHARD, part_model,
 };
-use crate::gfx::{Beam, Bend, Dot, Fog, Lamp, Thing};
+use crate::gfx::{Beam, Bend, Decal, Dot, Fog, Lamp, MOST_DECALS, Thing};
 use vapour::Burst;
 
 const SMOKE: f32 = 0.;
 const FIRE: f32 = 1.;
 const RING: f32 = 2.;
 pub const GLOW: f32 = 3.;
+const FIREBALL: f32 = 5.;
 
 pub const LINE: f32 = 0.;
 const FLAME: f32 = 1.;
 const VAPOUR: f32 = 2.;
+const DEBRIS_SMOKE: f32 = 3.;
 /// Air that spins, with water in its core.
 const VORTEX: f32 = 4.;
+const SPARK: f32 = 6.;
 
 #[derive(Clone, Copy)]
 struct Particle {
@@ -68,6 +72,18 @@ struct Shard {
     heavy: bool,
 }
 
+struct StreakSpark {
+    at: Vec3,
+    velocity: Vec3,
+    drag: f32,
+    gravity: f32,
+    width: f32,
+    age: f32,
+    life: f32,
+    color: Vec3,
+    smokes: bool,
+}
+
 /// An actual sheared-off 3D structural section of a specific aircraft OR destructible map asset.
 struct Piece {
     model: usize,
@@ -88,6 +104,12 @@ struct Piece {
     left: f32,
     burns: bool,
     heavy: bool,
+    /// Bounces once and comes to rest as persistent ground rubble instead of vanishing on impact.
+    settles: bool,
+    bounces: u8,
+    trail_id: Option<u32>,
+    cook_off: Option<(f32, u8)>,
+    is_aircraft: bool,
 }
 
 /// Snapshot of an aircraft at the instant a part shears off or the whole airframe breaks apart.
@@ -140,6 +162,7 @@ struct Blaze {
     at: Vec3,
     size: f32,
     left: f32,
+    permanent: bool,
 }
 
 /// Burnt ground.
@@ -193,17 +216,23 @@ impl Bead {
 pub struct Effects {
     dice: Random,
     particles: Vec<Particle>,
+    streaks: Vec<StreakSpark>,
     shards: Vec<Shard>,
     pieces: Vec<Piece>,
     pub bullets: Vec<Bullet>,
     /// By whose they are and which one.
     trails: HashMap<(u32, u8), Trail>,
+    next_trail: u32,
     /// Air that spins above the wings, in this picture only.
     strakes: Vec<Beam>,
     lights: Vec<Light>,
     waves: Vec<Wave>,
     blazes: Vec<Blaze>,
     scorches: Vec<Scorch>,
+    /// Up to 256 persistent world-space deferred decals (terrain + buildings/bridges/carriers).
+    decals: Vec<Decal>,
+    /// Persistent fractured rubble & roof slabs resting on the ground around destroyed structures.
+    settled: Vec<(usize, Thing)>,
     casings: Vec<Casing>,
     chutes: Vec<Chute>,
     fuses: Vec<Fuse>,
@@ -213,6 +242,8 @@ pub struct Effects {
     clock: f32,
     /// What went off by itself since the last look, and how large it was.
     pub bangs: Vec<(Vec3, f32)>,
+    /// Heavy ground impacts that should deform terrain & blast nearby structures: `(at, radius, depth)`.
+    pub craters: Vec<(Vec3, f32, f32)>,
 }
 
 impl Effects {
@@ -220,15 +251,19 @@ impl Effects {
         Self {
             dice: Random(0x9E37_79B9_7F4A_7C15),
             particles: Vec::new(),
+            streaks: Vec::new(),
             shards: Vec::new(),
             pieces: Vec::new(),
             bullets: Vec::new(),
             trails: HashMap::new(),
+            next_trail: 100_000,
             strakes: Vec::new(),
             lights: Vec::new(),
             waves: Vec::new(),
             blazes: Vec::new(),
             scorches: Vec::new(),
+            decals: Vec::new(),
+            settled: Vec::new(),
             casings: Vec::new(),
             chutes: Vec::new(),
             fuses: Vec::new(),
@@ -237,13 +272,32 @@ impl Effects {
             puff_clock: 0.,
             clock: 0.,
             bangs: Vec::new(),
+            craters: Vec::new(),
         }
     }
 
     fn add(&mut self, particle: Particle) {
-        if self.particles.len() < 6000 {
+        if self.particles.len() < 13000 {
             self.particles.push(particle);
         }
+    }
+
+    fn add_piece(&mut self, piece: Piece) {
+        if self.pieces.len() >= 340 {
+            let idx = self.pieces.iter().position(|p| !p.heavy).unwrap_or(0);
+            self.pieces.remove(idx);
+        }
+        self.pieces.push(piece);
+    }
+
+    fn alloc_trail(&mut self) -> u32 {
+        let id = self.next_trail;
+        self.next_trail = if self.next_trail >= u32::MAX - 1 { 100_000 } else { self.next_trail + 1 };
+        id
+    }
+
+    pub fn queue_fuse(&mut self, wait: f32, at: Vec3, velocity: Vec3, size: f32) {
+        self.fuses.push(Fuse { wait, at, velocity, size });
     }
 
     fn particle(&mut self, kind: f32, at: Vec3, velocity: Vec3, size: f32, life: f32, color: Vec4) -> Particle {
@@ -280,17 +334,56 @@ impl Effects {
 
     pub fn fire(&mut self, at: Vec3, velocity: Vec3, size: f32, life: f32) {
         let mut p = self.particle(FIRE, at, velocity, size, life, Vec4::ONE);
-        p.rise = 5.;
+        // Keep flames oriented skyward with only gentle flicker tilt & sway.
+        p.turn = self.dice.both() * 0.24;
+        p.spin = self.dice.both() * 0.16;
+        p.rise = 7.5 + self.dice.roll() * 4.;
+        p.grow = size * 0.35;
+        p.drag = 0.42;
         self.add(p);
     }
 
-    fn sparks(&mut self, at: Vec3, velocity: Vec3, many: u32, speed: f32) {
+    pub fn fireball(&mut self, at: Vec3, velocity: Vec3, size: f32, life: f32) {
+        let mut p = self.particle(FIREBALL, at, velocity, size, life, Vec4::ONE);
+        p.turn = self.dice.roll() * std::f32::consts::TAU;
+        p.spin = self.dice.both() * 0.9;
+        p.rise = 9.0 + self.dice.roll() * 6.0;
+        p.grow = size * 1.05;
+        p.drag = 0.30;
+        self.add(p);
+    }
+
+    pub fn spark_burst(&mut self, at: Vec3, velocity: Vec3, many: u32, speed: f32) {
         for _ in 0..many {
-            let way = velocity + self.dice.ball() * speed;
-            let life = 0.25 + self.dice.roll() * 0.7;
-            let mut p = self.particle(GLOW, at, way, 0.5, life, Vec4::new(7., 3.4, 1.2, 0.));
-            p.rise = -14.;
-            p.grow = -0.3;
+            if self.streaks.len() >= 2600 {
+                break;
+            }
+            let raw = self.dice.ball();
+            let way = raw.normalize_or(Vec3::Y) * (0.45 + 0.55 * raw.length().min(1.));
+            let vel = velocity + way * speed * (0.45 + 0.85 * self.dice.roll());
+            let drag = 0.48 + self.dice.roll() * 0.20;
+            let gravity = -18.;
+            let width = 0.18 + self.dice.roll() * 0.26;
+            let life = 0.65 + self.dice.roll() * 1.20;
+            let hot = self.dice.roll();
+            let color = vec3(15., 4.8, 0.7).lerp(vec3(22., 13., 4.5), hot);
+            let smokes = self.dice.roll() < 0.40;
+            self.streaks.push(StreakSpark { at, velocity: vel, drag, gravity, width, age: 0., life, color, smokes });
+        }
+    }
+
+    /// Buoyant golden ember sparks rising and curling gently in a fire's thermal column.
+    fn embers(&mut self, at: Vec3, velocity: Vec3, many: u32, spread: f32) {
+        for _ in 0..many {
+            let drift = vec3(self.dice.both() * spread, 4. + self.dice.roll() * 3., self.dice.both() * spread);
+            let life = 2.4 + self.dice.roll() * 2.8;
+            let size = 0.36 + self.dice.roll() * 0.32;
+            let hot = self.dice.roll();
+            let color = Vec4::new(13. + hot * 3., 4.0 + hot * 1.4, 0.65 + hot * 0.4, 0.);
+            let mut p = self.particle(GLOW, at, velocity + drift, size, life, color);
+            p.rise = 3.2 + self.dice.roll() * 3.8;
+            p.drag = 0.58;
+            p.grow = -size * 0.25;
             self.add(p);
         }
     }
@@ -303,17 +396,39 @@ impl Effects {
 
     /// Something on the ground burns for so many seconds.
     pub fn blaze(&mut self, at: Vec3, size: f32, seconds: f32) {
-        if self.blazes.len() < 18 {
-            self.blazes.push(Blaze { at, size, left: seconds });
+        if self.blazes.len() >= 64 {
+            let Some(idx) = self.blazes.iter().position(|b| !b.permanent) else {
+                return;
+            };
+            self.blazes.remove(idx);
         }
+        self.blazes.push(Blaze { at, size, left: seconds, permanent: false });
+    }
+
+    /// Add a persistent world-space deferred decal (projected onto terrain and structures).
+    pub fn decal(&mut self, at: Vec3, normal: Vec3, radius: f32, kind: f32) {
+        if self.decals.len() >= MOST_DECALS {
+            self.decals.remove(0);
+        }
+        let seed = self.dice.roll() * 10.;
+        self.decals.push(Decal {
+            pos_radius: [at.x, at.y, at.z, radius],
+            normal_kind: [normal.x, normal.y, normal.z, kind],
+            meta: [0., if kind < 0.5 { 1. } else { 0.35 }, seed, 0.],
+        });
+    }
+
+    pub fn decals(&self) -> &[Decal] {
+        &self.decals
     }
 
     /// The ground stays black for the rest of the round.
     pub fn scorch(&mut self, at: Vec3, radius: f32) {
-        if self.scorches.iter().any(|mark| mark.at.distance(at) < radius * 0.5) {
+        self.decal(at, Vec3::Y, radius, 0.);
+        if self.scorches.iter().any(|mark| mark.at.distance(at) < radius * 0.45) {
             return;
         }
-        if self.scorches.len() >= 40 {
+        if self.scorches.len() >= 64 {
             self.scorches.remove(0);
         }
         self.scorches.push(Scorch { at, radius, age: 0. });
@@ -340,57 +455,139 @@ impl Effects {
     /// The same, for as long as somebody asks for it.
     pub fn keep_burning(&mut self, at: Vec3, size: f32) {
         match self.blazes.iter_mut().find(|blaze| blaze.at == at) {
-            Some(blaze) => blaze.left = blaze.left.max(40.),
-            None => self.blaze(at, size, 40.),
+            Some(blaze) => {
+                blaze.left = blaze.left.max(40.);
+                blaze.permanent = true;
+            }
+            None => {
+                if self.blazes.len() >= 64 {
+                    let Some(idx) = self.blazes.iter().position(|b| !b.permanent) else {
+                        return;
+                    };
+                    self.blazes.remove(idx);
+                }
+                self.blazes.push(Blaze { at, size, left: 40., permanent: true });
+            }
         }
     }
 
     /// Another round, and nothing has happened yet.
     pub fn clean(&mut self) {
         self.scorches.clear();
+        self.decals.clear();
         self.blazes.clear();
+        self.settled.clear();
+        self.craters.clear();
     }
 
     /// Everything that moves is gone. What the battle did to the ground stays.
     pub fn cut(&mut self) {
         let old = std::mem::replace(self, Self::new());
-        (self.dice, self.scorches, self.blazes) = (old.dice, old.scorches, old.blazes);
+        (self.dice, self.scorches, self.decals, self.blazes, self.settled) =
+            (old.dice, old.scorches, old.decals, old.blazes, old.settled);
     }
 
     /// A shell bursts in the air.
     pub fn flak(&mut self, at: Vec3) {
-        self.glow(at, Vec3::ZERO, 16., 0.10, vec3(12., 7., 3.));
-        self.light(at, Vec3::ZERO, 160., 0.12, vec3(9., 5., 2.));
-        self.sparks(at, Vec3::ZERO, 9, 80.);
+        self.glow(at, Vec3::ZERO, 26., 0.12, vec3(18., 10., 4.2));
+        self.light(at, Vec3::ZERO, 550., 0.22, vec3(42., 22., 8.));
+        self.spark_burst(at, Vec3::ZERO, 28, 110.);
         for _ in 0..6 {
             let way = self.dice.ball();
-            let (size, life) = (3. + self.dice.roll() * 3., 3.5 + self.dice.roll() * 3.);
-            self.smoke(at + way * 2., way * 13., size, life, 0.055, 0.8);
+            let big = 5.0 + self.dice.roll() * 4.0;
+            let life = 0.25 + self.dice.roll() * 0.17;
+            self.fireball(at + way * 1.6, way * 16., big, life);
+        }
+        for _ in 0..18 {
+            let way = self.dice.ball();
+            let (size, life) = (6.0 + self.dice.roll() * 6.0, 8.0 + self.dice.roll() * 6.0);
+            let shade = 0.03 + self.dice.roll() * 0.03;
+            self.smoke(at + way * 2.5, way * 16., size, life, shade, 0.86);
         }
     }
 
     /// `size` 1 is a plane.
     pub fn explosion(&mut self, at: Vec3, velocity: Vec3, size: f32) {
-        self.light(at, velocity * 0.2, 800. * size, 0.9, vec3(26., 11.5, 4.4));
-        self.waves.push(Wave { at, velocity: Vec3::ZERO, pace: 330., size, age: 0. });
-        self.glow(at, velocity * 0.2, 90. * size, 0.22, vec3(14., 8., 4.));
-        self.glow(at, velocity * 0.2, 34. * size, 0.7, vec3(5., 2.2, 0.7));
-        let mut ring = self.particle(RING, at, Vec3::ZERO, 8. * size, 0.45, Vec4::new(0.9, 0.75, 0.6, 0.));
-        ring.grow = 190. * size;
-        self.add(ring);
-        let many = (26. * size.sqrt()) as u32;
-        for i in 0..many {
+        // Lights: dramatic warm orange illumination without stacking secondary cook-offs into pure white.
+        let light_scale = size.min(1.4);
+        self.light(at, velocity * 0.2, 1400. * light_scale, 1.75, vec3(18., 6.8, 1.4));
+        self.light(at, velocity * 0.2, 720. * light_scale, 0.12, vec3(14., 8.5, 3.2));
+        // Waves & Rings.
+        self.waves.push(Wave { at, velocity: Vec3::ZERO, pace: 420., size: size * 1.45, age: 0. });
+        let mut outer_ring = self.particle(RING, at, Vec3::ZERO, 14. * size, 0.72, Vec4::new(0.62, 0.52, 0.44, 0.));
+        outer_ring.grow = 360. * size;
+        self.add(outer_ring);
+        let mut inner_ring = self.particle(RING, at, Vec3::ZERO, 7. * size, 0.30, Vec4::new(1.65, 0.58, 0.11, 0.));
+        inner_ring.grow = 220. * size;
+        self.add(inner_ring);
+        // Stage 0: Crisp flash glows (kept tight so ACES preserves rich orange-black fireball contrast).
+        self.glow(at, velocity * 0.2, 46. * size, 0.08, vec3(7.5, 3.8, 1.2));
+        self.glow(at, velocity * 0.18, 76. * size, 0.28, vec3(2.4, 0.78, 0.12));
+        self.glow(at, velocity * 0.15, 34. * size, 0.72, vec3(1.5, 0.42, 0.06));
+        // Stage 1: Roiling FIREBALLs + mushroom cap crown + inner FIRE tongues.
+        let fireballs = (52. * size.sqrt()).clamp(26., 76.) as u32;
+        for _ in 0..fireballs {
             let way = self.dice.ball();
-            let push = way * (34. * size) + velocity * (0.15 + 0.4 * self.dice.roll());
-            let life = 1.1 + self.dice.roll() * 1.5;
-            let big = (4. + self.dice.roll() * 7.) * size;
-            self.fire(at + way * 3. * size, push, big, life);
-            if i % 2 == 0 {
-                let life = 4. + self.dice.roll() * 4.;
-                self.smoke(at + way * 6. * size, push * 0.45, big * 1.15, life, 0.10, 0.62);
-            }
+            let big = (9.5 + self.dice.roll() * 16.5) * size;
+            let life = 1.8 + self.dice.roll() * 2.0;
+            let vel = way * (72. * size)
+                + velocity * (0.12 + 0.34 * self.dice.roll())
+                + Vec3::Y * (16. + self.dice.roll() * 22.);
+            self.fireball(at + way * 9.5 * size, vel, big, life);
         }
-        self.sparks(at, velocity * 0.4, (46. * size) as u32, 95. * size);
+        // Mushroom cap & thermal stem: 12 extra upward-surging FIREBALLs in a rising toroidal crown.
+        for k in 0..12 {
+            let ang = k as f32 * std::f32::consts::TAU / 12. + self.dice.roll() * 0.35;
+            let dir = vec3(ang.cos(), 0., ang.sin());
+            let vel = dir * (26. * size) + Vec3::Y * ((34. + self.dice.roll() * 24.) * size);
+            let big = (11. + self.dice.roll() * 8.) * size;
+            let life = 2.2 + self.dice.roll() * 1.4;
+            let turn = self.dice.roll() * std::f32::consts::TAU;
+            let spin = self.dice.both() * 0.9;
+            let rise = 14. + self.dice.roll() * 6.;
+            let mut p =
+                self.particle(FIREBALL, at + dir * (4. * size) + Vec3::Y * (3. * size), vel, big, life, Vec4::ONE);
+            p.turn = turn;
+            p.spin = spin;
+            p.rise = rise;
+            p.grow = big * 1.05;
+            p.drag = 0.30;
+            self.add(p);
+        }
+        let tongues = (16. * size.sqrt()).clamp(6., 24.) as u32;
+        for _ in 0..tongues {
+            let way = self.dice.ball();
+            let big = (8. + self.dice.roll() * 8.) * size;
+            let life = 1.2 + self.dice.roll() * 1.0;
+            let vel = way * (18. * size) + velocity * 0.2 + Vec3::Y * (10. + self.dice.roll() * 10.);
+            self.fire(at + way * 2.2 * size, vel, big, life);
+        }
+        // Stage 2: Towering persistent billowing oily black smoke cloud.
+        let smoke_many = (46. * size.sqrt()).clamp(22., 68.) as u32;
+        for _ in 0..smoke_many {
+            let way = self.dice.ball();
+            let smoke_big = (13. + self.dice.roll() * 16.) * size;
+            let life = 18. + self.dice.roll() * 14.;
+            let shade = 0.014 + self.dice.roll() * 0.022;
+            let solid = 0.88 + self.dice.roll() * 0.10;
+            let smoke_vel = way * (24. * size) + velocity * 0.16 + Vec3::Y * (6. + self.dice.roll() * 9.);
+            let rise = 5.5 + self.dice.roll() * 4.5;
+            let mut p = self.particle(
+                SMOKE,
+                at + way * 4.8 * size,
+                smoke_vel,
+                smoke_big,
+                life,
+                Vec4::new(shade, shade * 0.96, shade * 0.92, solid),
+            );
+            p.rise = rise;
+            p.grow = smoke_big * 1.6;
+            p.drag = 0.28;
+            self.add(p);
+        }
+        // Stage 3: Blazing spark streaks & buoyant embers.
+        self.spark_burst(at, velocity * 0.35, (95. * size).clamp(40., 160.) as u32, 190. * size);
+        self.embers(at, velocity * 0.2, (55. * size.sqrt()).clamp(20., 80.) as u32, 36. * size);
     }
 
     /// A single structural surface (wingtip, fin, stabilizer, or canard) shears off mid-flight when struck!
@@ -410,30 +607,47 @@ impl Effects {
         let mut state = frame.state;
         state[0] = 0.;
         state[1] = state[1].max(0.75);
-        if self.pieces.len() < 96 {
-            self.pieces.push(Piece {
-                model: part_model(frame.plane, part_idx),
-                at: world_at,
-                pivot: part.pivot,
-                velocity: frame.velocity * 0.82 + kick,
-                turn: frame.turn,
-                spin,
-                stretch: Vec3::splat(frame.scale),
-                paint: frame.paint,
-                state,
-                controls: frame.controls,
-                flutter: 13.5,
-                drag: 0.62,
-                left: 8.5,
-                burns: self.dice.roll() < 0.35,
-                heavy: false,
-            });
+        let burns = self.dice.roll() < 0.85;
+        let trail_id = if burns { Some(self.alloc_trail()) } else { None };
+        self.add_piece(Piece {
+            model: part_model(frame.plane, part_idx),
+            at: world_at,
+            pivot: part.pivot,
+            velocity: frame.velocity * 0.82 + kick,
+            turn: frame.turn,
+            spin,
+            stretch: Vec3::splat(frame.scale),
+            paint: frame.paint,
+            state,
+            controls: frame.controls,
+            flutter: 13.5,
+            drag: 0.62,
+            left: 22.0,
+            burns,
+            heavy: false,
+            settles: true,
+            bounces: 0,
+            trail_id,
+            cook_off: None,
+            is_aircraft: true,
+        });
+        // Bright sparks, mini fireballs, shear flash, dark smoke puffs, and torn hull shrapnel at the break seam.
+        self.spark_burst(seam_at, frame.velocity * 0.78 + outward * 14., 45, 85.);
+        for _ in 0..8 {
+            let way = self.dice.ball();
+            let big = 4.0 + self.dice.roll() * 3.5;
+            let life = 0.32 + self.dice.roll() * 0.23;
+            self.fireball(seam_at + way * 1.1, frame.velocity * 0.72 + outward * 10. + way * 12., big, life);
         }
-        // Bright sparks, shear flash, smoke puff, and torn hull shrapnel right at the break seam!
-        self.sparks(seam_at, frame.velocity * 0.78 + outward * 12., 18, 38.);
-        self.glow(seam_at, frame.velocity * 0.8, 4.2, 0.14, vec3(10., 5.5, 2.0));
-        self.smoke(seam_at, frame.velocity * 0.45 + outward * 6., 2.2, 2.4, 0.11, 0.65);
-        for _ in 0..3 {
+        self.glow(seam_at, frame.velocity * 0.8, 7.5, 0.16, vec3(16., 8.5, 3.0));
+        for _ in 0..4 {
+            let way = self.dice.ball();
+            let big = 2.4 + self.dice.roll() * 1.4;
+            let life = 3.0 + self.dice.roll() * 1.8;
+            let shade = 0.06 + self.dice.roll() * 0.05;
+            self.smoke(seam_at + way * 0.9, frame.velocity * 0.45 + outward * 6. + way * 5., big, life, shade, 0.72);
+        }
+        for i in 0..10 {
             let way = self.dice.ball();
             self.shards.push(Shard {
                 at: seam_at + way * 0.8,
@@ -442,7 +656,7 @@ impl Effects {
                 spin: self.dice.ball() * 16.,
                 size: 0.45 + self.dice.roll() * 0.65,
                 left: 5.0,
-                burns: false,
+                burns: i < 4,
                 heavy: false,
             });
         }
@@ -451,7 +665,12 @@ impl Effects {
     /// Catastrophic dynamic breakup on kill or crash: every remaining intact structural section of
     /// this specific aircraft shears apart with weapon-specific blast physics and tumbling debris!
     pub fn shatter_plane(&mut self, frame: AirframeState, parts: &[Part; PARTS], broken_mask: u16, weapon: Weapon) {
-        self.explosion(frame.at, frame.velocity, 1.);
+        let blast_scale = match weapon {
+            Weapon::Missile => 1.75,
+            Weapon::Ground => 1.85,
+            Weapon::Gun | Weapon::Debris => 1.45,
+        };
+        self.explosion(frame.at, frame.velocity, blast_scale);
         let (blast_min, blast_max, keep_vel, spin_scale, up_kick) = match weapon {
             Weapon::Missile => (28., 64., 0.62, 1.35, 6.),
             Weapon::Ground => (18., 44., 0.48, 1.20, 28.),
@@ -494,63 +713,80 @@ impl Effects {
             let mut state = frame.state;
             state[0] = 0.; // Kill afterburner glow on torn airframe
             state[1] = if is_core || is_nose { 0.98 } else { 0.86 };
-            let burns = is_core || is_nose || (is_wing && self.dice.roll() < 0.55);
+            let burns = is_core || is_nose || (is_wing && self.dice.roll() < 0.88) || self.dice.roll() < 0.60;
+            let trail_id = burns.then(|| self.alloc_trail());
+            let cook_off = if is_core {
+                Some((0.20 + self.dice.roll() * 0.25, 5))
+            } else if is_nose {
+                Some((0.35 + self.dice.roll() * 0.35, 2))
+            } else {
+                None
+            };
             if is_core {
                 core_spawned = true;
             }
-            if self.pieces.len() < 128 {
-                self.pieces.push(Piece {
-                    model: part_model(frame.plane, part_idx),
-                    at: world_at,
-                    pivot: part.pivot,
-                    velocity: piece_vel,
-                    turn: frame.turn,
-                    spin,
-                    stretch: Vec3::splat(frame.scale),
-                    paint: frame.paint,
-                    state,
-                    controls: frame.controls,
-                    flutter: if is_core {
-                        0.
-                    } else if is_nose {
-                        2.5
-                    } else if is_wing {
-                        14.
-                    } else {
-                        11.
-                    },
-                    drag: if is_core {
-                        0.82
-                    } else if is_nose {
-                        0.76
-                    } else {
-                        0.62
-                    },
-                    left: if is_core { 12. } else { 9.5 },
-                    burns,
-                    heavy: is_core,
-                });
-            }
+            self.add_piece(Piece {
+                model: part_model(frame.plane, part_idx),
+                at: world_at,
+                pivot: part.pivot,
+                velocity: piece_vel,
+                turn: frame.turn,
+                spin,
+                stretch: Vec3::splat(frame.scale),
+                paint: frame.paint,
+                state,
+                controls: frame.controls,
+                flutter: if is_core {
+                    0.
+                } else if is_nose {
+                    2.5
+                } else if is_wing {
+                    14.
+                } else {
+                    11.
+                },
+                drag: if is_core {
+                    0.82
+                } else if is_nose {
+                    0.76
+                } else {
+                    0.62
+                },
+                left: if is_core {
+                    36.
+                } else if is_nose {
+                    28.
+                } else {
+                    24.
+                },
+                burns,
+                heavy: is_core,
+                settles: !is_core,
+                bounces: 0,
+                trail_id,
+                cook_off,
+                is_aircraft: true,
+            });
         }
         // Mix in smaller torn metal shrapnel plates alongside the real airframe sections.
-        for i in 0..9 {
+        for i in 0..28 {
             let way = self.dice.ball();
             self.shards.push(Shard {
                 at: frame.at + way * 3.5,
-                velocity: frame.velocity * (0.45 + 0.45 * self.dice.roll()) + way * 48. + Vec3::Y * up_kick * 0.5,
+                velocity: frame.velocity * (0.45 + 0.45 * self.dice.roll()) + way * 85. + Vec3::Y * up_kick * 0.5,
                 turn: Quat::from_scaled_axis(way * 3.),
                 spin: self.dice.ball() * 12.,
-                size: 0.55 + self.dice.roll() * 1.4,
-                left: 7.5,
-                burns: i < 3,
+                size: 0.8 + self.dice.roll() * 1.6,
+                left: 14.0,
+                burns: i < 14,
                 heavy: !core_spawned && i == 0,
             });
         }
-        // Secondary fuel & ordnance cook-offs.
+        // Tight mid-air fuel-vapor secondary blasts.
         for _ in 0..3 {
-            let wait = 0.16 + self.dice.roll() * 1.1;
+            let wait = 0.12 + self.dice.roll() * 0.43;
             let vel = frame.velocity * 0.45;
-            let size = 0.24 + self.dice.roll() * 0.30;
+            let size = 0.70 + self.dice.roll() * 0.40;
             let at = frame.at + vel * wait * 0.8 + self.dice.ball() * 14. - Vec3::Y * 5. * wait * wait;
             self.fuses.push(Fuse { wait, at, velocity: vel, size });
         }
@@ -571,78 +807,334 @@ impl Effects {
         burns: bool,
         heavy: bool,
     ) {
-        if self.pieces.len() < 128 {
-            self.pieces.push(Piece {
-                model,
-                at,
-                pivot: Vec3::ZERO,
-                velocity,
-                turn,
+        let trail_id = burns.then(|| self.alloc_trail());
+        self.add_piece(Piece {
+            model,
+            at,
+            pivot: Vec3::ZERO,
+            velocity,
+            turn,
+            spin,
+            stretch,
+            paint: color.extend(1.).to_array(),
+            state: [0., 0.88, 0., -1.],
+            controls: [0.; 4],
+            flutter: if heavy { 0. } else { 5.5 },
+            drag: 0.72,
+            left: 9.0,
+            burns,
+            heavy,
+            settles: false,
+            bounces: 0,
+            trail_id,
+            cook_off: None,
+            is_aircraft: false,
+        });
+    }
+
+    /// Launch a fractured masonry chunk or broken roof slab that bounces and settles on the ground.
+    #[allow(clippy::too_many_arguments)]
+    pub fn toss_rubble(
+        &mut self,
+        model: usize,
+        at: Vec3,
+        turn: Quat,
+        stretch: Vec3,
+        color: Vec3,
+        velocity: Vec3,
+        spin: Vec3,
+        burns: bool,
+        settles: bool,
+    ) {
+        let seed = self.dice.roll() * 10.;
+        self.add_piece(Piece {
+            model,
+            at,
+            pivot: Vec3::ZERO,
+            velocity,
+            turn,
+            spin,
+            stretch,
+            paint: color.extend(1.).to_array(),
+            state: [0., 0.82, 0., seed],
+            controls: [0.; 4],
+            flutter: if model == ROOF_SLAB { 4.2 } else { 0. },
+            drag: if model == ROOF_SLAB { 0.72 } else { 0.86 },
+            left: 11.0,
+            burns,
+            heavy: false,
+            settles,
+            bounces: 0,
+            trail_id: None,
+            cook_off: None,
+            is_aircraft: false,
+        });
+    }
+
+    /// Explosive ground-impact dirt/earth fountain + shock dust ring + flying soil clods.
+    pub fn earth_plume(&mut self, at: Vec3, radius: f32) {
+        let scale = (radius / 16.).clamp(0.55, 2.2);
+        // Dark vertical soil & mud geyser.
+        let columns = (36. * scale) as u32;
+        for _ in 0..columns {
+            let spread = self.dice.ball().with_y(0.) * (radius * 0.45);
+            let vel = vec3(
+                spread.x * 0.9 + self.dice.both() * 10.,
+                (42. + self.dice.roll() * 58.) * scale.sqrt(),
+                spread.z * 0.9 + self.dice.both() * 10.,
+            );
+            let life = 2.2 + self.dice.roll() * 1.6;
+            let mut p = self.particle(
+                SMOKE,
+                at + spread * 0.4 + Vec3::Y * 1.5,
+                vel,
+                5.8 * scale,
+                life,
+                Vec4::new(0.14, 0.10, 0.07, 0.82),
+            );
+            p.rise = -22.;
+            p.drag = 0.68;
+            p.grow = 6.0 * scale;
+            self.add(p);
+        }
+        // Expanding radial ground-hugging pyroclastic shock dust ring.
+        for k in 0..28 {
+            let ang = k as f32 * std::f32::consts::TAU / 28. + self.dice.roll() * 0.32;
+            let dir = vec3(ang.cos(), 0., ang.sin());
+            let vel = dir * (20. + self.dice.roll() * 24.) * scale + Vec3::Y * (2.5 + self.dice.roll() * 3.5);
+            let life = 6. + self.dice.roll() * 4.;
+            let mut p = self.particle(
+                SMOKE,
+                at + dir * (radius * 0.28) + Vec3::Y * 1.2,
+                vel,
+                4.8 * scale,
+                life,
+                Vec4::new(0.30, 0.26, 0.21, 0.66),
+            );
+            p.rise = 1.4;
+            p.drag = 0.42;
+            p.grow = 10.5 * scale;
+            self.add(p);
+        }
+        self.spark_burst(at + Vec3::Y * 2., Vec3::Y * 24., 32, 65. * scale);
+        // Flying dark earth clods & shattered rock chunks.
+        let clods = (14. * scale).min(22.) as usize;
+        for _ in 0..clods {
+            let way = self.dice.ball();
+            let dir = vec3(way.x, 0.75 + self.dice.roll() * 1.1, way.z).normalize_or(Vec3::Y);
+            let vel = dir * (18. + self.dice.roll() * 28.) * scale.sqrt();
+            let s = (0.7 + self.dice.roll() * 1.3) * scale.sqrt();
+            let spin = self.dice.ball() * 11.;
+            let settles = self.dice.roll() < 0.35;
+            self.toss_rubble(
+                RUBBLE_CHUNK,
+                at + Vec3::Y * 1.5 + way.with_y(0.) * (radius * 0.25),
+                Quat::from_scaled_axis(way * 3.),
+                vec3(s * 1.1, s * 0.75, s),
+                vec3(0.16, 0.12, 0.08),
+                vel,
                 spin,
-                stretch,
-                paint: color.extend(1.).to_array(),
-                state: [0., 0.88, 0., -1.],
-                controls: [0.; 4],
-                flutter: if heavy { 0. } else { 5.5 },
-                drag: 0.72,
-                left: 9.0,
-                burns,
-                heavy,
-            });
+                false,
+                settles,
+            );
         }
     }
 
-    /// Dynamic structural collapse of a ground building, hangar, fuel truck, or tower when destroyed!
-    pub fn collapse_structure(&mut self, at: Vec3, size: Vec3, color: Vec3, volatile: bool) {
-        let scale = (size.max_element() / 16.).clamp(0.45, 1.5);
+    /// Masonry/plaster chips & dust puff on a non-lethal structural hit.
+    pub fn structural_chip(&mut self, at: Vec3, push: Vec3, color: Vec3) {
+        let out = push.normalize_or(Vec3::Y);
+        self.decal(at, -out, 2.2, 1.);
+        let mut p = self.particle(SMOKE, at, out * 7. + Vec3::Y * 4., 2.4, 2.2, Vec4::new(0.38, 0.35, 0.31, 0.58));
+        p.drag = 0.45;
+        p.grow = 3.2;
+        self.add(p);
+        let way = self.dice.ball();
+        let chunk_scale = 0.7 + self.dice.roll() * 0.8;
+        let spin = self.dice.ball() * 12.;
+        self.toss_rubble(
+            RUBBLE_CHUNK,
+            at,
+            Quat::from_scaled_axis(way * 3.),
+            vec3(0.65, 0.45, 0.60) * chunk_scale,
+            color * 0.85,
+            out * 14. + way * 10. + Vec3::Y * 6.,
+            spin,
+            false,
+            false,
+        );
+    }
+
+    /// Ground-hugging collapse dust billow emitted while a building is actively pancaking.
+    pub fn collapse_dust(&mut self, at: Vec3, size: Vec3, progress: f32) {
+        let footprint = size.x.max(size.z).max(8.);
+        let count = if progress < 0.5 { 4 } else { 3 };
+        for _ in 0..count {
+            let ang = self.dice.roll() * std::f32::consts::TAU;
+            let rad = footprint * (0.25 + 0.45 * progress);
+            let dir = vec3(ang.cos(), 0., ang.sin());
+            let from = at + dir * rad + Vec3::Y * (1.2 + self.dice.roll() * 2.5);
+            let vel = dir * (8. + self.dice.roll() * 12.) + Vec3::Y * (2.5 + self.dice.roll() * 5.5);
+            let life = 4.2 + self.dice.roll() * 3.4;
+            let shade = 0.28 + self.dice.roll() * 0.14;
+            let mut p = self.particle(
+                SMOKE,
+                from,
+                vel,
+                (3.0 + footprint * 0.18).min(9.5),
+                life,
+                Vec4::new(shade * 1.06, shade * 1.0, shade * 0.92, 0.68),
+            );
+            p.drag = 0.48;
+            p.rise = 1.6;
+            p.grow = (4.0 + footprint * 0.14).min(8.0);
+            self.add(p);
+        }
+    }
+
+    /// High-fidelity structural collapse of a ground building, hangar, fuel truck, or tower:
+    /// billowing pyroclastic dust surge, jagged masonry chunks, tumbling roof slabs with rafters,
+    /// directional blast ejecta, and persistent ground rubble!
+    pub fn collapse_structure(&mut self, at: Vec3, size: Vec3, color: Vec3, push: Vec3, volatile: bool) {
+        let scale = (size.max_element() / 16.).clamp(0.48, 1.8);
+        let bias = push.clamp_length_max(28.);
         if volatile {
-            self.explosion(at + Vec3::Y * 2., Vec3::Y * 14., 0.9 * scale);
-            self.blaze(at, 1.2 * scale, 70.);
-            self.scorch(at, 18. * scale);
+            self.explosion(at + Vec3::Y * 2.5, Vec3::Y * 14. + bias * 0.4, 1.8 * scale);
+            self.earth_plume(at, 28. * scale);
+            self.blaze(at, 2.2 * scale, 120.);
+            self.scorch(at, 36. * scale);
+            for _ in 0..3 {
+                let wait = 0.22 + self.dice.roll() * 0.83;
+                let off = self.dice.ball().with_y(0.) * (size.x.max(size.z) * 0.32);
+                let sz = (0.7 + self.dice.roll() * 0.45) * scale;
+                self.fuses.push(Fuse {
+                    wait,
+                    at: at + off + Vec3::Y * (2.5 + self.dice.roll() * 3.),
+                    velocity: Vec3::Y * 10.,
+                    size: sz,
+                });
+            }
         } else {
-            self.sparks(at + Vec3::Y * (size.y * 0.4), Vec3::Y * 18., 22, 34.);
-            self.glow(at + Vec3::Y * 3., Vec3::ZERO, 18. * scale, 0.22, vec3(9., 5., 2.));
-            self.scorch(at, 14. * scale);
-            self.blaze(at, 0.75 * scale, 45.);
-            for _ in 0..14 {
-                let way = self.dice.ball();
-                let vel = vec3(way.x * 22., 8. + self.dice.roll() * 18., way.z * 22.) * scale;
-                let life = 4.5 + self.dice.roll() * 3.;
-                self.smoke(at + way * (size * 0.35), vel, 4.5 * scale, life, 0.26, 0.65);
+            for _ in 0..12 {
+                let off = self.dice.ball().with_y(0.) * (size.x.max(size.z) * 0.25);
+                let big = (4.5 + self.dice.roll() * 4.0) * scale;
+                let life = 0.65 + self.dice.roll() * 0.50;
+                let fy = 2. + self.dice.roll() * size.y * 0.35;
+                let vy = 8. + self.dice.roll() * 10.;
+                self.fireball(at + off + Vec3::Y * fy, bias * 0.25 + Vec3::Y * vy, big, life);
+            }
+            self.spark_burst(at + Vec3::Y * (size.y * 0.45), Vec3::Y * 20. + bias * 0.5, 65, 65.);
+            self.glow(at + Vec3::Y * 3.5, Vec3::ZERO, 14. * scale, 0.16, vec3(10., 4.2, 1.2));
+            self.scorch(at, 20. * scale);
+            self.blaze(at, 1.0 * scale, 72.);
+            for _ in 0..2 {
+                let wait = 0.35 + self.dice.roll() * 0.40;
+                let sz = (0.42 + self.dice.roll() * 0.20) * scale;
+                self.fuses.push(Fuse { wait, at: at + Vec3::Y * (size.y * 0.35), velocity: Vec3::Y * 8., size: sz });
+            }
+            // Dense pyroclastic radial concrete/plaster dust surge hugging the ground.
+            for k in 0..36 {
+                let ang = k as f32 * std::f32::consts::TAU / 36. + self.dice.roll() * 0.24;
+                let dir = vec3(ang.cos(), 0., ang.sin());
+                let speed = (12. + self.dice.roll() * 20.) * scale;
+                let vel = dir * speed + bias * 0.25 + Vec3::Y * (4. + self.dice.roll() * 12.) * scale;
+                let life = 10. + self.dice.roll() * 6.;
+                let shade = 0.24 + self.dice.roll() * 0.14;
+                let solid = 0.68 + self.dice.roll() * 0.14;
+                let from = at + dir * (size.x.max(size.z) * 0.28) + Vec3::Y * (1.5 + self.dice.roll() * size.y * 0.3);
+                let mut p = self.particle(
+                    SMOKE,
+                    from,
+                    vel,
+                    5.2 * scale,
+                    life,
+                    Vec4::new(shade * 1.05, shade * 0.99, shade * 0.91, solid),
+                );
+                p.drag = 0.44;
+                p.rise = 1.8;
+                p.grow = 12. * scale;
+                self.add(p);
+            }
+            // Localized dark smoldering smoke rising from the center of the ruin.
+            for _ in 0..18 {
+                let off = self.dice.ball().with_y(0.) * (size.x.max(size.z) * 0.24);
+                let shade = 0.045 + self.dice.roll() * 0.04;
+                let life = 7.5 + self.dice.roll() * 5.5;
+                let from = at + off + Vec3::Y * (2. + self.dice.roll() * 3.);
+                let vel = bias * 0.12 + Vec3::Y * (5.5 + self.dice.roll() * 6.5);
+                let solid = 0.76 + self.dice.roll() * 0.10;
+                let mut p = self.particle(
+                    SMOKE,
+                    from,
+                    vel,
+                    4.2 * scale,
+                    life,
+                    Vec4::new(shade, shade * 0.98, shade * 0.95, solid),
+                );
+                p.drag = 0.62;
+                p.rise = 4.2 + self.dice.roll() * 2.8;
+                p.grow = 5.2 * scale;
+                self.add(p);
             }
         }
-        // Launch 4–6 actual 3D tumbling architectural wall/roof slabs & steel wreckage plates!
-        let chunks = if volatile { 6 } else { 5 };
-        for i in 0..chunks {
+        // Launch jagged broken roof slabs with exposed wooden rafters.
+        let roofs = 5;
+        for i in 0..roofs {
             let way = self.dice.ball();
-            let dir = vec3(way.x, 0.55 + self.dice.roll() * 0.85, way.z).normalize_or(Vec3::Y);
-            let vel = dir * (16. + self.dice.roll() * if volatile { 36. } else { 22. });
-            let slab = vec3(
-                (size.x * (0.22 + self.dice.roll() * 0.24)).clamp(1.2, 6.5),
-                (size.y * (0.14 + self.dice.roll() * 0.16)).clamp(0.6, 3.5),
-                (size.z * (0.22 + self.dice.roll() * 0.24)).clamp(1.2, 6.5),
+            let dir = (vec3(way.x, 0.65 + self.dice.roll() * 0.75, way.z) + bias * 0.03).normalize_or(Vec3::Y);
+            let vel = dir * (14. + self.dice.roll() * if volatile { 30. } else { 20. });
+            let slab_size = vec3(
+                (size.x * (0.34 + self.dice.roll() * 0.22)).clamp(2.4, 9.5),
+                (size.y * 0.16).clamp(0.7, 2.2),
+                (size.z * (0.34 + self.dice.roll() * 0.22)).clamp(2.4, 9.5),
             );
             let chunk_at =
-                at + vec3(way.x * size.x * 0.3, (0.3 + self.dice.roll() * 0.5) * size.y, way.z * size.z * 0.3);
-            let tint = color * (0.65 + 0.35 * self.dice.roll());
-            let spin = self.dice.ball() * 7.5;
-            self.toss_prop(
-                BOX,
+                at + vec3(way.x * size.x * 0.25, (0.55 + self.dice.roll() * 0.35) * size.y, way.z * size.z * 0.25);
+            let tint = color * (0.7 + 0.3 * self.dice.roll());
+            let spin = self.dice.ball() * 5.5;
+            self.toss_rubble(
+                ROOF_SLAB,
                 chunk_at,
-                Quat::from_scaled_axis(way * 2.),
-                slab,
+                Quat::from_scaled_axis(way * 2.5),
+                slab_size,
                 tint,
                 vel,
                 spin,
-                volatile || i < 2,
-                false,
+                volatile || i == 0,
+                true,
             );
         }
-        for _ in 0..6 {
+        // Launch irregular fractured masonry/concrete chunks (most settle around the ruin!).
+        let chunks = 18;
+        for i in 0..chunks {
+            let way = self.dice.ball();
+            let dir = (vec3(way.x, 0.50 + self.dice.roll() * 0.90, way.z) + bias * 0.04).normalize_or(Vec3::Y);
+            let vel = dir * (12. + self.dice.roll() * if volatile { 34. } else { 22. });
+            let chunk_size = vec3(
+                (size.x * (0.14 + self.dice.roll() * 0.16)).clamp(1.0, 4.4),
+                (size.y * (0.12 + self.dice.roll() * 0.14)).clamp(0.7, 3.0),
+                (size.z * (0.14 + self.dice.roll() * 0.16)).clamp(1.0, 4.4),
+            );
+            let chunk_at =
+                at + vec3(way.x * size.x * 0.36, (0.22 + self.dice.roll() * 0.55) * size.y, way.z * size.z * 0.36);
+            let tint = color * (0.62 + 0.38 * self.dice.roll());
+            let spin = self.dice.ball() * 9.0;
+            self.toss_rubble(
+                RUBBLE_CHUNK,
+                chunk_at,
+                Quat::from_scaled_axis(way * 3.),
+                chunk_size,
+                tint,
+                vel,
+                spin,
+                volatile && i < 4,
+                i < 10,
+            );
+        }
+        for _ in 0..22 {
             let way = self.dice.ball();
             self.shards.push(Shard {
                 at: at + Vec3::Y * (size.y * 0.4) + way * 3.,
-                velocity: vec3(way.x * 28., 14. + self.dice.roll() * 24., way.z * 28.),
+                velocity: vec3(way.x * 26., 12. + self.dice.roll() * 22., way.z * 26.) + bias * 0.5,
                 turn: Quat::from_scaled_axis(way * 3.),
                 spin: self.dice.ball() * 14.,
                 size: 0.7 + self.dice.roll() * 1.4,
@@ -651,6 +1143,123 @@ impl Effects {
                 heavy: false,
             });
         }
+    }
+
+    /// Burst of cyan/amber portal energy when a plane opens or warps through a portal.
+    pub fn portal_warp(&mut self, from: Vec3, to: Vec3) {
+        for (at, col) in [(from, vec3(9.5, 4.2, 0.5)), (to, vec3(0.4, 5.2, 9.8))] {
+            self.light(at, Vec3::ZERO, 320., 0.55, col);
+            self.glow(at, Vec3::ZERO, 38., 0.32, col);
+            let mut ring = self.particle(RING, at, Vec3::ZERO, 6., 0.42, col.extend(0.) * 0.14);
+            ring.grow = 95.;
+            self.add(ring);
+            for _ in 0..22 {
+                let way = self.dice.ball();
+                let life = 0.35 + self.dice.roll() * 0.55;
+                let mut p = self.particle(GLOW, at + way * 4., way * 42., 1.4, life, col.extend(0.));
+                p.grow = -0.8;
+                p.drag = 0.35;
+                self.add(p);
+            }
+        }
+    }
+
+    /// Crisp 3D swirling energy rings for all active portal pairs in the world.
+    pub fn paint_portals(
+        portals: &[PortalPair],
+        clock: f32,
+        eye: Vec3,
+        dots: &mut Vec<Dot>,
+        beams: &mut Vec<Beam>,
+        lamps: &mut Vec<Lamp>,
+    ) {
+        const SEGS: usize = 16;
+        const RADIUS: f32 = 24.;
+        let draw_ring = |at: Vec3,
+                         normal: Vec3,
+                         rim_col: Vec3,
+                         core_col: Vec3,
+                         dots: &mut Vec<Dot>,
+                         beams: &mut Vec<Beam>,
+                         lamps: &mut Vec<Lamp>| {
+            if at.distance_squared(eye) > 12_000. * 12_000. {
+                return;
+            }
+            let n = normal.normalize_or(Vec3::Y);
+            let u = n.any_orthonormal_vector();
+            let v = n.cross(u);
+            let spin = clock * 2.6;
+            for k in 0..SEGS {
+                let a0 = k as f32 * std::f32::consts::TAU / SEGS as f32 + spin;
+                let a1 = (k + 1) as f32 * std::f32::consts::TAU / SEGS as f32 + spin;
+                let p0 = at + (u * a0.cos() + v * a0.sin()) * RADIUS;
+                let p1 = at + (u * a1.cos() + v * a1.sin()) * RADIUS;
+                let pulse = 0.78 + 0.22 * (clock * 8. + k as f32 * 0.9).sin();
+                let c = (rim_col * pulse).extend(0.).to_array();
+                beams.push(Beam {
+                    a: p0.extend(1.35),
+                    b: p1.extend(1.35),
+                    color_a: c,
+                    color_b: c,
+                    more: [LINE, 0., 0., 0.],
+                });
+                if k % 2 == 0 {
+                    dots.push(Dot {
+                        at: p0,
+                        size: 5.5 + 1.5 * pulse,
+                        color: (rim_col * 0.75 * pulse).extend(0.).to_array(),
+                        more: [0., k as f32, GLOW, 0.],
+                    });
+                }
+            }
+            // Inner swirling vortex glow + directional exit shimmer.
+            dots.push(Dot {
+                at,
+                size: RADIUS * 1.35,
+                color: (core_col * (0.82 + 0.18 * (clock * 5.5).sin())).extend(0.).to_array(),
+                more: [clock, 1.3, GLOW, 0.],
+            });
+            beams.push(Beam {
+                a: at.extend(1.1),
+                b: (at + n * 28.).extend(0.2),
+                color_a: (rim_col * 0.7).extend(0.).to_array(),
+                color_b: [0.; 4],
+                more: [LINE, 0., 0., 0.],
+            });
+            lamps.push(Lamp { at, reach: 160., color: rim_col * 0.55 });
+        };
+
+        for pair in portals {
+            // Ground exit portal: luminous cyan/blue.
+            draw_ring(pair.ground_at, pair.ground_dir, vec3(0.4, 5.2, 10.5), vec3(0.15, 1.6, 3.6), dots, beams, lamps);
+            // Air entry portal left behind: vibrant amber/orange.
+            if let Some(air_at) = pair.air_at {
+                draw_ring(air_at, pair.air_dir, vec3(10.5, 4.4, 0.45), vec3(3.4, 1.1, 0.12), dots, beams, lamps);
+            }
+        }
+    }
+
+    /// Render the in-flight portal shot streaking from the jet toward the ground.
+    pub fn paint_portal_shot(
+        at: Vec3,
+        velocity: Vec3,
+        dots: &mut Vec<Dot>,
+        beams: &mut Vec<Beam>,
+        lamps: &mut Vec<Lamp>,
+    ) {
+        let dir = velocity.normalize_or(Vec3::NEG_Y);
+        let tail = at - dir * 32.;
+        let head_col = [0.6, 6.5, 12., 0.];
+        let tail_col = [0.1, 1.8, 4.2, 0.];
+        beams.push(Beam {
+            a: tail.extend(0.45),
+            b: at.extend(1.4),
+            color_a: tail_col,
+            color_b: head_col,
+            more: [LINE, 0., 0., 0.],
+        });
+        dots.push(Dot { at, size: 11., color: head_col, more: [0., 0., GLOW, 0.] });
+        lamps.push(Lamp { at, reach: 140., color: vec3(0.5, 4.8, 9.5) });
     }
 
     /// Up and out on a rocket, before the rest blows up.
@@ -714,22 +1323,33 @@ impl Effects {
 
     /// A piece of somebody else hits the plane.
     pub fn clang(&mut self, at: Vec3, velocity: Vec3) {
-        self.sparks(at, velocity * 0.93, 26, 34.);
-        self.glow(at, velocity, 2.6, 0.08, vec3(8., 5., 2.4));
-        for _ in 0..3 {
+        self.spark_burst(at, velocity * 0.9, 32, 55.);
+        for _ in 0..2 {
             let way = self.dice.ball();
-            self.smoke(at + way, velocity * 0.7 + way * 9., 0.7, 0.8, 0.12, 0.6);
+            let big = 2.0 + self.dice.roll() * 1.2;
+            let life = 0.2 + self.dice.roll() * 0.12;
+            self.fireball(at + way * 0.6, velocity * 0.8 + way * 8., big, life);
         }
-        self.shards.push(Shard {
-            at: at + Vec3::Y,
-            velocity: velocity * 0.72 + self.dice.ball() * 14. + Vec3::Y * 9.,
-            turn: Quat::IDENTITY,
-            spin: self.dice.ball() * 15.,
-            size: 0.5,
-            left: 4.,
-            burns: false,
-            heavy: false,
-        });
+        self.glow(at, velocity, 4.5, 0.10, vec3(12., 7.5, 3.2));
+        for _ in 0..4 {
+            let way = self.dice.ball();
+            let shade = 0.08 + self.dice.roll() * 0.06;
+            let big = 1.2 + self.dice.roll() * 0.8;
+            let life = 1.4 + self.dice.roll() * 0.8;
+            self.smoke(at + way, velocity * 0.7 + way * 9., big, life, shade, 0.65);
+        }
+        for _ in 0..2 {
+            self.shards.push(Shard {
+                at: at + Vec3::Y,
+                velocity: velocity * 0.72 + self.dice.ball() * 14. + Vec3::Y * 9.,
+                turn: Quat::IDENTITY,
+                spin: self.dice.ball() * 15.,
+                size: 0.5,
+                left: 4.,
+                burns: false,
+                heavy: false,
+            });
+        }
     }
 
     /// Dust or snow behind a plane that flies low over the ground.
@@ -751,15 +1371,37 @@ impl Effects {
     }
 
     pub fn splash(&mut self, at: Vec3, size: f32) {
-        for _ in 0..(14. * size) as u32 {
+        // Vertical white-water geyser column.
+        let geyser = (34. * size).clamp(12., 105.) as u32;
+        for _ in 0..geyser {
             let way = self.dice.ball();
-            let up = vec3(way.x * 9., 16. + self.dice.roll() * 26., way.z * 9.) * size;
-            let life = 0.9 + self.dice.roll() * 0.9;
-            let mut p = self.particle(SMOKE, at, up, 2.2 * size, life, Vec4::new(0.95, 0.97, 1., 0.55));
-            p.rise = -26.;
-            p.drag = 0.6;
+            let up = vec3(way.x * 7., 45. + self.dice.roll() * 70., way.z * 7.) * size;
+            let life = 1.6 + self.dice.roll() * 1.4;
+            let mut p = self.particle(SMOKE, at, up, 4.8 * size, life, Vec4::new(0.84, 0.90, 0.96, 0.50));
+            p.rise = -24.;
+            p.drag = 0.65;
+            p.grow = 4.5 * size;
             self.add(p);
         }
+        // Radial spray crown / mist veil.
+        let crown = (34. * size).clamp(14., 105.) as u32;
+        for _ in 0..crown {
+            let ang = self.dice.roll() * std::f32::consts::TAU;
+            let dir = vec3(ang.cos(), 0., ang.sin());
+            let vel = dir * (18. + self.dice.roll() * 24.) * size + Vec3::Y * (10. + self.dice.roll() * 14.) * size;
+            let life = 2.0 + self.dice.roll() * 1.6;
+            let mut p =
+                self.particle(SMOKE, at + dir * (2. * size), vel, 5.8 * size, life, Vec4::new(0.86, 0.92, 0.97, 0.38));
+            p.rise = -14.;
+            p.drag = 0.55;
+            p.grow = 10. * size;
+            self.add(p);
+        }
+        // Expanding white-foam surface ring.
+        let mut ring =
+            self.particle(RING, at + Vec3::Y * 0.6, Vec3::ZERO, 6. * size, 0.9, Vec4::new(1.1, 1.18, 1.25, 0.));
+        ring.grow = 95. * size;
+        self.add(ring);
     }
 
     pub fn dust(&mut self, at: Vec3, size: f32) {
@@ -770,14 +1412,26 @@ impl Effects {
     }
 
     pub fn hit(&mut self, at: Vec3, velocity: Vec3) {
-        self.sparks(at, velocity * 0.9, 7, 45.);
-        self.glow(at, velocity, 4.5, 0.09, vec3(7., 5., 3.));
-        self.smoke(at, velocity * 0.6, 1.3, 0.7, 0.2, 0.5);
+        self.spark_burst(at, velocity * 0.85, 22, 90.);
+        for _ in 0..3 {
+            let way = self.dice.ball();
+            let big = 2.8 + self.dice.roll() * 2.2;
+            let life = 0.22 + self.dice.roll() * 0.16;
+            self.fireball(at + way * 0.5, velocity * 0.78 + way * 10., big, life);
+        }
+        self.glow(at, velocity, 7.5, 0.11, vec3(14., 9., 4.5));
+        for _ in 0..5 {
+            let way = self.dice.ball();
+            let big = 2.2 + self.dice.roll() * 1.4;
+            let life = 1.5 + self.dice.roll() * 1.0;
+            let shade = 0.04 + self.dice.roll() * 0.04;
+            self.smoke(at + way * 0.7, velocity * 0.55 + way * 7., big, life, shade, 0.76);
+        }
     }
 
     pub fn flares(&mut self, at: Vec3, turn: Quat, velocity: Vec3, disco: bool) {
-        let lamp = if disco { vec3(5., 2., 8.) } else { vec3(8., 5.6, 3.8) };
-        self.light(at - Vec3::Y * 12., velocity * 0.72, 420., 2.8, lamp);
+        let lamp = if disco { vec3(11., 4.5, 18.) } else { vec3(18., 12.5, 7.8) };
+        self.light(at - Vec3::Y * 12., velocity * 0.72, 640., 3.0, lamp);
         for i in 0..8 {
             let side = if i % 2 == 0 { 1. } else { -1. };
             let push = turn * vec3(side * (16. + i as f32 * 5.), -12. - i as f32 * 2., 14.) + self.dice.ball() * 5.;
@@ -844,6 +1498,23 @@ impl Effects {
                 self.add(smoke);
             }
         }
+        let mut spark_smoke = Vec::new();
+        self.streaks.retain_mut(|s| {
+            s.age += seconds;
+            s.velocity *= s.drag.powf(seconds);
+            s.velocity.y += s.gravity * seconds;
+            s.at += s.velocity * seconds;
+            if s.smokes && self.dice.roll() < seconds * 14. {
+                spark_smoke.push((s.at, s.velocity * 0.12));
+            }
+            if s.at.y < land.surface(s.at) {
+                return false;
+            }
+            s.age < s.life
+        });
+        for (at, vel) in spark_smoke {
+            self.smoke(at, vel, 0.9, 1.8, 0.06, 0.55);
+        }
         self.lights.retain_mut(|light| {
             light.age += seconds;
             light.velocity *= 0.35_f32.powf(seconds);
@@ -853,7 +1524,7 @@ impl Effects {
         self.waves.retain_mut(|wave| {
             wave.age += seconds;
             wave.at += wave.velocity * seconds;
-            wave.age < 1.1
+            wave.age < 1.6
         });
         self.casings.retain_mut(|case| {
             case.left -= seconds;
@@ -864,6 +1535,10 @@ impl Effects {
             case.left > 0.
         });
         self.scorches.iter_mut().for_each(|mark| mark.age += seconds);
+        for dec in &mut self.decals {
+            dec.meta[0] += seconds;
+            dec.meta[1] = smooth(75., 4., dec.meta[0]);
+        }
         self.step_chutes(land, wind, seconds);
         self.step_fires(land, seconds);
         self.step_bursts(seconds);
@@ -887,7 +1562,9 @@ impl Effects {
                         self.splash(at, 2.4);
                     } else {
                         self.blaze(at, 1., 80.);
-                        self.scorch(at, 26.);
+                        self.scorch(at, 24.);
+                        self.earth_plume(at, 20.);
+                        self.craters.push((at, 20., 3.2));
                     }
                 } else if water {
                     self.splash(shard.at.with_y(0.), 0.5);
@@ -920,24 +1597,92 @@ impl Effects {
             } else if !piece.burns && self.dice.roll() < seconds * 16. {
                 self.smoke(piece.at, piece.velocity * 0.18, 1.0, 2.2, 0.16, 0.36);
             }
+            if piece.burns
+                && let Some(tid) = piece.trail_id
+            {
+                self.trail(
+                    (tid, 6),
+                    Bead::new(
+                        piece.at,
+                        if piece.heavy { 1.0 } else { 0.82 },
+                        Vec3::Y * 4.,
+                        if piece.heavy { 13.5 } else { 10.0 },
+                    ),
+                    if piece.heavy { 9. } else { 7. },
+                );
+            }
+            if let Some((wait, left)) = &mut piece.cook_off {
+                *wait -= seconds;
+                if *wait <= 0. {
+                    let sz = 0.62 + self.dice.roll() * 0.43;
+                    self.explosion(piece.at, piece.velocity * 0.45, sz);
+                    self.bangs.push((piece.at, 0.65));
+                    *left -= 1;
+                    if *left == 0 {
+                        piece.cook_off = None;
+                    } else {
+                        *wait = 0.35 + self.dice.roll() * 0.55;
+                    }
+                }
+            }
             if piece.at.y < land.surface(piece.at) {
+                let ground = land.surface(piece.at);
                 let water = land.ground(piece.at.x, piece.at.z) < 0.;
                 if piece.heavy {
-                    let at = piece.at.with_y(land.surface(piece.at) + 2.);
-                    self.fuses.push(Fuse { wait: 0., at, velocity: Vec3::Y * 14., size: 0.85 });
+                    let at = piece.at.with_y(ground + 2.);
+                    self.fuses.push(Fuse { wait: 0., at, velocity: Vec3::Y * 14., size: 1.65 });
                     if water {
-                        self.splash(at, 2.8);
+                        self.splash(at, 5.2);
                     } else {
-                        self.blaze(at, 1.15, 85.);
-                        self.scorch(at, 28.);
+                        self.blaze(at, 2.4, 120.);
+                        self.scorch(at, 46.);
+                        self.earth_plume(at, 44.);
+                        self.craters.push((at, 36., 6.0));
                     }
+                    return false;
                 } else if water {
                     self.splash(piece.at.with_y(0.), 1.1);
+                    return false;
+                } else if piece.settles && piece.bounces == 0 && piece.velocity.y < -7. {
+                    // Realistic single bounce + skid with dust kick-up before settling!
+                    piece.at.y = ground + 0.35;
+                    piece.velocity = vec3(piece.velocity.x * 0.48, -piece.velocity.y * 0.28, piece.velocity.z * 0.48);
+                    piece.spin *= 0.45;
+                    piece.bounces = 1;
+                    self.dust(piece.at, 1.8);
+                    if piece.is_aircraft {
+                        self.spark_burst(piece.at, Vec3::Y * 14., 14, 34.);
+                    }
+                    return true;
                 } else {
-                    self.dust(piece.at, 2.4);
-                    self.sparks(piece.at, Vec3::Y * 8., 6, 18.);
+                    self.dust(piece.at, 2.2);
+                    if !piece.settles {
+                        self.spark_burst(piece.at, Vec3::Y * 8., 10, 26.);
+                    } else {
+                        // Come to rest as persistent fractured rubble on the ground.
+                        if self.settled.len() >= 480 {
+                            self.settled.remove(0);
+                        }
+                        if piece.is_aircraft {
+                            self.scorch(piece.at, 7.5);
+                        }
+                        let rest_at = piece.at.with_y(ground + piece.stretch.y * 0.16);
+                        let mut state = piece.state;
+                        state[1] = if piece.is_aircraft { 0.96 } else { 0.78 };
+                        self.settled.push((
+                            piece.model,
+                            Thing {
+                                at: rest_at,
+                                turn: piece.turn.to_array(),
+                                stretch: piece.stretch,
+                                paint: piece.paint,
+                                state,
+                                controls: [0.; 4],
+                            },
+                        ));
+                    }
+                    return false;
                 }
-                return false;
             }
             piece.left > 0.
         });
@@ -1000,21 +1745,35 @@ impl Effects {
         }
         self.puff_clock = 0.;
         for i in 0..self.blazes.len() {
-            let Blaze { at, size, left } = self.blazes[i];
-            let near = self.dice.ball().with_y(0.) * 5. * size;
-            let (big, life) = ((3. + self.dice.roll() * 2.5) * size, 0.9 + self.dice.roll() * 0.7);
+            let Blaze { at, size, left, .. } = self.blazes[i];
             // In the end it only smoulders.
             let burns = smooth(12., 34., left);
-            if self.dice.roll() < burns {
-                self.fire(at + near, Vec3::Y * 5., big * (0.5 + 0.5 * burns), life);
+            if burns > 0.05 {
+                let tongues = if self.dice.roll() < 0.5 { 2 } else { 3 };
+                for _ in 0..tongues {
+                    if self.dice.roll() < burns {
+                        let off = self.dice.ball().with_y(0.) * (3.6 * size);
+                        let big = (3.0 + self.dice.roll() * 3.2) * size * (0.55 + 0.45 * burns);
+                        let life = 0.45 + self.dice.roll() * 0.40;
+                        let rise = Vec3::Y * (6.5 + self.dice.roll() * 5.) + self.dice.ball().with_y(0.) * 1.4;
+                        self.fire(at + off + Vec3::Y * (0.6 * size), rise, big, life);
+                    }
+                }
+                if self.dice.roll() < 0.55 * burns {
+                    let off = self.dice.ball().with_y(0.) * (3.2 * size);
+                    self.embers(at + off + Vec3::Y * (2.5 * size), Vec3::Y * 3.5, 1, 2.2);
+                }
             }
-            if self.dice.roll() < 0.42 {
-                let up = vec3(0., 13. + self.dice.roll() * 5., 0.) * size.sqrt();
-                let life = (12. + self.dice.roll() * 6.) * smooth(0., 14., left).max(0.3);
-                let color = Vec4::new(0.05, 0.05, 0.052, 0.60);
-                let mut p = self.particle(SMOKE, at + near + Vec3::Y * 6. * size, up, 5. * size, life, color);
-                p.drag = 0.88;
-                p.grow = 3.6 * size;
+            if self.dice.roll() < 0.80 {
+                let off = self.dice.ball().with_y(0.) * (3.8 * size);
+                let up = vec3(0., 20. + self.dice.roll() * 12., 0.) * size.sqrt();
+                let life = (22. + self.dice.roll() * 10.) * smooth(0., 14., left).max(0.35);
+                let shade = 0.014 + self.dice.roll() * 0.012;
+                let color = Vec4::new(shade, shade, shade * 1.04, 0.88);
+                let mut p = self.particle(SMOKE, at + off + Vec3::Y * (4.8 * size), up, 8.5 * size, life, color);
+                p.drag = 0.86;
+                p.rise = 1.6;
+                p.grow = 7.5 * size;
                 self.add(p);
             }
         }
@@ -1029,17 +1788,51 @@ impl Effects {
         }
         for blaze in &self.blazes {
             let flicker = 0.8 + 0.2 * (self.clock * 23.).sin() * (self.clock * 7.3).sin();
-            let color = vec3(3.4, 1.35, 0.4) * flicker * smooth(8., 34., blaze.left);
-            lamps.push(Lamp { at: blaze.at + Vec3::Y * 6., reach: 130. * blaze.size, color });
+            let color = vec3(14., 4.8, 1.1) * flicker * smooth(8., 34., blaze.left);
+            lamps.push(Lamp { at: blaze.at + Vec3::Y * 6., reach: 420. * blaze.size, color });
         }
     }
 
     pub fn blasts(&self) -> Vec<Bend> {
         let bend = |wave: &Wave| {
-            let fade = 1. - wave.age / 1.1;
-            Bend { at: wave.at, radius: 6. + wave.pace * wave.age, strength: 0.034 * fade * fade * wave.size.sqrt() }
+            let fade = 1. - wave.age / 1.6;
+            Bend { at: wave.at, radius: 6. + wave.pace * wave.age, strength: 0.056 * fade * fade * wave.size.sqrt() }
         };
         self.waves.iter().map(bend).collect()
+    }
+
+    pub fn hottest_heat(&self, eye: Vec3) -> Option<Bend> {
+        let mut best: Option<(f32, Bend)> = None;
+        for l in &self.lights {
+            if l.age >= 0.9 || l.lamp.reach < 450. {
+                continue;
+            }
+            let dist = eye.distance(l.lamp.at);
+            if dist < 480. {
+                let t = 1. - l.age / 0.9;
+                let near = 1. - dist / 480.;
+                let score = t * near * (l.lamp.reach / 1500.).clamp(0.4, 1.5);
+                let radius = (12. + 14. * (l.lamp.reach / 2000.).min(1.)).clamp(10., 26.);
+                let strength = (0.048 * t * near).clamp(0., 0.048);
+                if strength > 0.004 && best.is_none_or(|(s, _)| score > s) {
+                    best = Some((score, Bend { at: l.lamp.at, radius, strength }));
+                }
+            }
+        }
+        for b in &self.blazes {
+            let dist = eye.distance(b.at);
+            if dist < 480. {
+                let heat = smooth(8., 34., b.left);
+                let near = 1. - dist / 480.;
+                let score = 0.65 * heat * near * b.size.clamp(0.5, 1.8);
+                let radius = (10. + 9. * b.size).clamp(10., 26.);
+                let strength = (0.032 * heat * near).clamp(0., 0.042);
+                if strength > 0.004 && best.is_none_or(|(s, _)| score > s) {
+                    best = Some((score, Bend { at: b.at, radius, strength }));
+                }
+            }
+        }
+        best.map(|(_, bend)| bend)
     }
 
     /// Hand everything to the painter.
@@ -1085,6 +1878,7 @@ impl Effects {
             };
             things.push((piece.model, thing));
         }
+        things.extend_from_slice(&self.settled);
         for c in &self.chutes {
             let open = smooth(OPENS, OPENS + 0.8, c.age);
             // It swings below the canopy, which falls over after landing.
@@ -1130,6 +1924,27 @@ impl Effects {
                 more: [LINE, 0., 0., 0.],
             });
         }
+        for s in &self.streaks {
+            let t = s.age / s.life;
+            let fade = (1. - t) * (1. - t * 0.4);
+            let raw_tail = s.velocity * 0.048_f32.min(s.age.max(0.014));
+            let tail_len = raw_tail.length();
+            let tail_vec = if tail_len > 24. {
+                raw_tail * (24. / tail_len)
+            } else if tail_len < 2.5 && tail_len > 1e-3 {
+                raw_tail * (2.5 / tail_len)
+            } else {
+                raw_tail
+            };
+            let seed = (s.width * 37. + s.color.x) % 10.;
+            beams.push(Beam {
+                a: (s.at - tail_vec).extend(s.width * 0.35),
+                b: s.at.extend(s.width),
+                color_a: (s.color * 0.18 * fade).extend(0.).to_array(),
+                color_b: (s.color * fade).extend(0.).to_array(),
+                more: [SPARK, seed, 0., 0.],
+            });
+        }
         for (key, trail) in &self.trails {
             for (a, b) in trail.iter().zip(trail.iter().skip(1)) {
                 if a.strength + b.strength <= 0.02 {
@@ -1145,12 +1960,17 @@ impl Effects {
                             let solid = p.strength * smooth(0., 0.05, old) * (1. - old);
                             (0.7 + old * 6., [1.5, 1.5, 1.52, solid * 0.6])
                         }
+                        6 => (2.4 + old * 11.5, [0.045, 0.042, 0.040, p.strength * (1. - old) * 0.94]),
                         _ => (0.55 + old * 3.6, [1.45, 1.38, 1.32, p.strength * (1. - old) * 0.72]),
                     };
                     (p.at.extend(width), color)
                 };
                 let ((from, color_a), (to, color_b)) = (end(a), end(b));
-                let kind = if key.1 < 2 { VORTEX } else { VAPOUR };
+                let kind = match key.1 {
+                    0 | 1 => VORTEX,
+                    6 => DEBRIS_SMOKE,
+                    _ => VAPOUR,
+                };
                 beams.push(Beam { a: from, b: to, color_a, color_b, more: [kind, seed, a.long, b.long] });
             }
         }

@@ -111,7 +111,7 @@ impl Airframe<'_> {
             let corner = &mut self.corners[k];
             corner.normal[3] = tiny(badge / scale);
             corner.axis[3] = tiny(number / scale);
-            if corner.moves != [0; 4] {
+            if corner.moves != [0; 4] || corner.hinge[3] != 0 {
                 continue;
             }
             corner.axis[..3].fill(0);

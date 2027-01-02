@@ -3,7 +3,7 @@
 use dogfight_rules::damage::bits;
 use dogfight_rules::flight::{Env, Stick, steer};
 use dogfight_rules::maneuver::{Maneuver, Status};
-use dogfight_rules::message::{Mode, RADAR_SITE, Sky, Slot, doing};
+use dogfight_rules::message::{Mode, RADAR_SITE, SAM_A, SAM_B, STRIKE_LOCK_RANGE, Slot, WeatherKind, doing};
 use dogfight_rules::planes::plane;
 use dogfight_rules::{Random, gun, lead, missile, smooth};
 use glam::{Vec3, vec3};
@@ -153,23 +153,40 @@ impl Brain {
         let retreat =
             !raid && skill >= 1. && (me.health < 34. || (damaged_badly && me.health < 55.)) && self.breaking <= 0.;
         if raid {
-            let radar = game.settings.map.layout().radar();
-            let delta = radar - at;
+            let strike = game.strike.unwrap();
+            let layout = game.settings.map.layout();
+            // Phase 1 (SEAD): knock out alive flanking SAM batteries first; Phase 2: Main Command Radar!
+            let (site_slot, site) = if strike.shield_up() {
+                let sams = layout.sam_sites();
+                let mut best: Option<(Slot, Vec3, f32)> = None;
+                for (idx, (slot, pos)) in [(SAM_A, sams[0]), (SAM_B, sams[1])].into_iter().enumerate() {
+                    if strike.sams[idx] > 0 {
+                        let d = pos.distance(at);
+                        if best.is_none_or(|b| d < b.2) {
+                            best = Some((slot, pos, d));
+                        }
+                    }
+                }
+                best.map_or((RADAR_SITE, layout.radar()), |(s, p, _)| (s, p))
+            } else {
+                (RADAR_SITE, layout.radar())
+            };
+            let delta = site - at;
             let far = delta.length();
-            aim = (delta + Vec3::Y * 180.).normalize_or(forward);
-            stick.boost = far > 4700.;
-            if far < 1450. {
+            aim = (delta + Vec3::Y * 140.).normalize_or(forward);
+            stick.boost = far > 4200.;
+            if far < 1250. {
                 // Extend past the runway to leave room for another pass.
                 aim = forward.with_y(0.25).normalize_or(Vec3::Y);
             }
-            if (1000. ..missile::RANGE).contains(&far)
+            if (850. ..STRIKE_LOCK_RANGE).contains(&far)
                 && forward.angle_between(delta) < missile::CONE
-                && game.land.visible(at, radar)
+                && game.land.visible(at, site)
             {
                 self.site_lock += seconds;
                 if self.site_lock > missile::LOCK_SECONDS && self.reload <= 0. && me.missiles >= 1. {
-                    acts.missile = Some(RADAR_SITE);
-                    self.reload = 2.8 - skill * 0.45;
+                    acts.missile = Some(site_slot);
+                    self.reload = 2.6 - skill * 0.45;
                 }
             } else {
                 self.site_lock = 0.;
@@ -357,8 +374,8 @@ impl Brain {
         let limit = (0.72 + 0.12 * skill) * smooth(0.42, 0.82, energy) + danger;
         stick.pitch = stick.pitch.clamp(-limit, limit);
         let height = (at.y - game.land.surface(at)).max(0.);
-        let sky = game.settings.sky.in_round(game.round);
-        let turbulence = if sky == Sky::Storm { 0.45 } else { 0.05 };
+        let sky = game.settings.sky(game.round);
+        let turbulence = if sky.weather == WeatherKind::Storm { 0.45 } else { 0.05 };
         let env = Env { agl: height, turbulence };
         let seat = &mut game.seats[i];
         seat.flight.damage = seat.damage;

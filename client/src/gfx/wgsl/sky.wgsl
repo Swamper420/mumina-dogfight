@@ -55,7 +55,7 @@ fn aurora(d: vec3f) -> vec3f {
     if s.sun.w < 0.5 {
         c += s.sunlight.rgb * 13.8 * smoothstep(0.99990, 0.99996, dot(d, s.sun.xyz)) * (1. - s.rim.w);
     } else {
-        c += moon(d);
+        c += moon(d) * smoothstep(0.05, 0.5, s.zenith.w);
     }
     let star_vis = max(s.zenith.w, smoothstep(3600., 6000., s.eye.y) * 0.42 * smoothstep(0.15, 0.65, d.y));
     if star_vis > 0. { c += stars(d) * star_vis; }

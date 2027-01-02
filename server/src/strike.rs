@@ -1,16 +1,26 @@
-//! One launch per round. The sides swap jobs without moving pilots between teams.
-use dogfight_rules::message::{RADAR_HITS, Stage, Strike, Winner};
-use glam::{Vec3, vec3};
+//! One launch per round. Two-phase SEAD -> Core Strike with active SAM batteries.
+use dogfight_rules::message::{RADAR_HITS, SAM_A, SAM_B, SAM_HITS, Stage, Strike, Winner};
+use dogfight_rules::missile::Missile;
+use glam::{Quat, Vec3, vec3};
 
-use crate::{Dogfight, OVER_MS, bot::Brain};
+use crate::{Dogfight, OVER_MS, bot::Brain, missiles::Shot};
+
+/// Radar floor (AGL in metres): attackers flying below this hug the terrain under SAM radar!
+pub const SAM_FLOOR_AGL: f32 = 110.;
+/// Maximum engagement range of each defending SAM battery.
+const SAM_RANGE: f32 = 3_800.;
+/// Milliseconds between SAM launches per battery.
+const SAM_COOLDOWN_MS: u32 = 5_200;
 
 impl Dogfight {
     pub(super) fn ready_strike(&mut self, previous: Option<Strike>) {
         self.stage = Stage::Ready { launch_ms: None };
+        self.sam_ready = [0; 2];
         self.strike = Some(Strike {
             wins: previous.filter(|s| !s.finished()).map_or([0; 2], |s| s.wins),
             attackers: previous.map_or(0, |s| 1 - s.attackers),
             remaining: RADAR_HITS,
+            sams: [SAM_HITS; 2],
         });
         self.fill_up();
         for seat in &mut self.seats {
@@ -19,6 +29,54 @@ impl Dogfight {
             }
         }
         self.countdown(previous.is_some());
+    }
+
+    /// Active air-defense SAM batteries engage high-flying attackers within range & line of sight.
+    /// Attackers who stay below `SAM_FLOOR_AGL` (110 m AGL) or behind terrain mask safely under radar!
+    pub(super) fn step_sams(&mut self) {
+        let Some(strike) = self.strike else { return };
+        if self.stage != Stage::Strike {
+            return;
+        }
+        let now = self.now;
+        let sites = self.settings.map.layout().sam_sites();
+        for (idx, &site) in sites.iter().enumerate() {
+            if strike.sams[idx] == 0 || now < self.sam_ready[idx] {
+                continue;
+            }
+            // Pick the closest high-flying attacker with clear line of sight.
+            let target = self
+                .seats
+                .iter()
+                .filter(|s| s.alive && s.team == strike.attackers)
+                .filter_map(|s| {
+                    let at = s.place(now);
+                    let dist = at.distance(site);
+                    let agl = at.y - self.land.surface(at);
+                    (dist < SAM_RANGE && agl >= SAM_FLOOR_AGL && self.land.visible(site + Vec3::Y * 14., at))
+                        .then_some((s.slot, at, dist))
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            let Some((slot, target_at, _)) = target else { continue };
+            let launch_at = site + Vec3::Y * 12.;
+            let dir = ((target_at - launch_at).normalize_or(Vec3::Y) + Vec3::Y * 0.45).normalize();
+            let turn = dogfight_rules::flight::look(dir, Vec3::Y);
+            let mut missile = Missile::leaving(launch_at, turn, dir * 160., Vec3::ZERO);
+            missile.age = dogfight_rules::missile::DROP + 0.02;
+            let from = if idx == 0 { SAM_A } else { SAM_B };
+            self.shots.push(Shot {
+                id: self.next_shot,
+                from,
+                to: Some(slot),
+                lure: None,
+                missile,
+                portal_cooldown_until: 0,
+            });
+            self.next_shot = self.next_shot.wrapping_add(1);
+            // Slight stagger so both SAMs don't fire on the exact same tick.
+            self.sam_ready[idx] = now + SAM_COOLDOWN_MS + (idx as u32) * 900;
+            let _ = Quat::IDENTITY;
+        }
     }
 
     fn countdown(&mut self, intermission: bool) {

@@ -17,6 +17,7 @@ WAYS = f"""[out:json][timeout:75];
   way[highway~"^({ROADS})$"]({BOUNDS});
   way[railway=rail]({BOUNDS});
   way[building]({BOUNDS});
+  relation[building]({BOUNDS});
   way[waterway=river]({BOUNDS});
   node[place~"^(village|town|hamlet)$"]({BOUNDS});
 );

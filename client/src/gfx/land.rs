@@ -1,6 +1,6 @@
 //! Which pieces of the terrain to draw, and how finely.
 
-use dogfight_rules::land::Land;
+use dogfight_rules::land::{Land, Map};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 
 use super::View;
@@ -8,12 +8,12 @@ use super::View;
 const LEVELS: usize = 7;
 /// Trees along each side of a block, and its metres.
 const CELLS: f32 = 16.;
-const BLOCK: f32 = 13. * CELLS;
 
 /// Lowest and highest point of every piece, smallest pieces first.
 pub struct Pieces {
     size: f32,
     piece: f32,
+    tree_spacing: f32,
     levels: Vec<Vec<(f32, f32)>>,
     /// How far the smallest pieces reach.
     pub reach: f32,
@@ -43,35 +43,82 @@ impl Pieces {
             levels.push(next);
             n = half;
         }
-        Self { levels, reach: 1000., size: land.map.layout().size, piece }
+        let tree_spacing = if land.map == Map::Island { 13. } else { 8.5 };
+        Self { levels, reach: 1000., size: land.map.layout().size, piece, tree_spacing }
     }
 
-    /// Blocks of trees in sight: corner in cells, nothing, and how far away they are, from 0 to 2.
+    /// Recompute cached `(low, high)` bounds after a heightfield region is deformed.
+    pub fn update_region(&mut self, land: &Land, x0: usize, z0: usize, x1: usize, z1: usize) {
+        let n0 = land.points / 32;
+        let (tx0, tx1) = (x0 / 32, (x1 / 32).min(n0 - 1));
+        let (tz0, tz1) = (z0 / 32, (z1 / 32).min(n0 - 1));
+        for tj in tz0..=tz1 {
+            for ti in tx0..=tx1 {
+                let (mut low, mut high) = (f32::MAX, f32::MIN);
+                for j in tj * 32..(tj + 1) * 32 {
+                    let row = j * land.points;
+                    for i in ti * 32..(ti + 1) * 32 {
+                        let h = land.heights[row + i];
+                        low = low.min(h);
+                        high = high.max(h);
+                    }
+                }
+                self.levels[0][tj * n0 + ti] = (low, high);
+            }
+        }
+        let mut n = n0;
+        let (mut cx0, mut cx1, mut cz0, mut cz1) = (tx0, tx1, tz0, tz1);
+        for level in 1..self.levels.len() {
+            let half = n / 2;
+            (cx0, cx1, cz0, cz1) = (cx0 / 2, cx1 / 2, cz0 / 2, cz1 / 2);
+            for j in cz0..=cz1 {
+                for i in cx0..=cx1 {
+                    let four = [
+                        (j * 2) * n + i * 2,
+                        (j * 2) * n + i * 2 + 1,
+                        (j * 2 + 1) * n + i * 2,
+                        (j * 2 + 1) * n + i * 2 + 1,
+                    ];
+                    let (mut low, mut high) = (f32::MAX, f32::MIN);
+                    for at in four {
+                        let (l, h) = self.levels[level - 1][at];
+                        low = low.min(l);
+                        high = high.max(h);
+                    }
+                    self.levels[level][j * half + i] = (low, high);
+                }
+            }
+            n = half;
+        }
+    }
+
+    /// Blocks of trees in sight: corner in cells, spacing in metres, and how far away they are, from 0 to 2.
     /// Those up to `close` metres away come first. Also returns where the other two kinds start.
     pub fn woods(&self, view: &View, close: f32, reach: f32) -> (Vec<[f32; 4]>, [usize; 2]) {
         let n = (self.size / self.piece) as usize;
-        let around = (reach / BLOCK).ceil() as i32;
-        let middle = (vec2(view.eye.x, view.eye.z) / BLOCK).floor();
+        let span = self.tree_spacing * CELLS;
+        let around = (reach / span).ceil() as i32;
+        let middle = (vec2(view.eye.x, view.eye.z) / span).floor();
         let mut lists = [Vec::new(), Vec::new(), Vec::new()];
         for k in 0..(2 * around + 1).pow(2) {
             let (i, j) = (k % (2 * around + 1) - around, k / (2 * around + 1) - around);
             let block = middle + vec2(i as f32, j as f32);
-            let center = (block + 0.5) * BLOCK;
-            let away = center.distance(vec2(view.eye.x, view.eye.z)) - BLOCK * 0.71;
+            let center = (block + 0.5) * span;
+            let away = center.distance(vec2(view.eye.x, view.eye.z)) - span * 0.71;
             let cell = (center + self.size / 2.) / self.piece;
             if away > reach || cell.min_element() < 0. || cell.max_element() >= n as f32 {
                 continue;
             }
             let (low, high) = self.levels[0][cell.y as usize * n + cell.x as usize];
             let at = vec3(center.x, f32::midpoint(low, high), center.y);
-            if high < 1. || !view.sees(at, BLOCK + (high - low) / 2.) {
+            if high < 1. || !view.sees(at, span + (high - low) / 2.) {
                 continue;
             }
             // From high above nobody sees the branches.
             let over = away.max(0.).hypot(view.eye.y - high);
             let level = if view.eye.y > high && over > close || away > close { 1 } else { 0 };
-            let level = if away > reach * 0.33 { 2 } else { level };
-            lists[level].push([block.x * CELLS, block.y * CELLS, 0., level as f32]);
+            let level = if away > (reach * 0.28).min(1150.) { 2 } else { level };
+            lists[level].push([block.x * CELLS, block.y * CELLS, self.tree_spacing, level as f32]);
         }
         let starts = [lists[0].len(), lists[0].len() + lists[1].len()];
         (lists.concat(), starts)
@@ -80,21 +127,22 @@ impl Pieces {
     /// Blocks whose trees may throw a shadow into the picture, around the middle of the wide shadow
     /// map.
     pub fn shades(&self, view: &View, middle: Vec3) -> Vec<[f32; 4]> {
-        const AROUND: i32 = (super::WIDE_REACH / BLOCK) as i32 + 1;
+        let span = self.tree_spacing * CELLS;
+        let around = (super::WIDE_REACH / span) as i32 + 1;
         let n = (self.size / self.piece) as usize;
-        let from = (vec2(middle.x, middle.z) / BLOCK).floor();
+        let from = (vec2(middle.x, middle.z) / span).floor();
         let mut out = Vec::new();
-        for (j, i) in (-AROUND..=AROUND).flat_map(|j| (-AROUND..=AROUND).map(move |i| (j, i))) {
+        for (j, i) in (-around..=around).flat_map(|j| (-around..=around).map(move |i| (j, i))) {
             let block = from + vec2(i as f32, j as f32);
-            let center = (block + 0.5) * BLOCK;
+            let center = (block + 0.5) * span;
             let cell = (center + self.size / 2.) / self.piece;
             if cell.min_element() < 0. || cell.max_element() >= n as f32 {
                 continue;
             }
             let (low, high) = self.levels[0][cell.y as usize * n + cell.x as usize];
             let at = vec3(center.x, f32::midpoint(low, high), center.y);
-            if high >= 1. && view.sees(at, BLOCK + (high - low) / 2.) {
-                out.push([block.x * CELLS, block.y * CELLS, 0., 0.]);
+            if high >= 1. && view.sees(at, span + (high - low) / 2.) {
+                out.push([block.x * CELLS, block.y * CELLS, self.tree_spacing, 0.]);
             }
         }
         out

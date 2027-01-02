@@ -4,14 +4,18 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use dogfight_rules::damage::{Damage, bits};
-use dogfight_rules::flight::{Env, Flight, Stick, steer};
+use dogfight_rules::flight::{Env, Flight, Stick, look, steer};
+use dogfight_rules::grape::{self, GrapeCluster, GrapeEvent, GrapeStage};
 use dogfight_rules::land::Map;
 use dogfight_rules::maneuver::Status;
+#[cfg(feature = "demo")]
+use dogfight_rules::message::Sky;
 use dogfight_rules::message::{
-    Ace, Mode, Pilot, Pose, RADAR_SITE, Settings, Sky, Slot, Stage, Strike, ToClient, ToServer, Weapon, doing, pack,
-    unpack,
+    Ace, Mode, Pilot, Pose, RADAR_SITE, SAM_A, SAM_B, STRIKE_LOCK_RANGE, Settings, Slot, Stage, Strike, ToClient,
+    ToServer, Weapon, WeatherKind, doing, pack, unpack,
 };
 use dogfight_rules::planes::{PLANES, Plane, plane};
+use dogfight_rules::tanker;
 use dogfight_rules::{EDGE, gun, lead, missile, smooth};
 use glam::{Quat, Vec3, vec3};
 use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, client};
@@ -19,10 +23,10 @@ use mumina_arcade_sdk::{ClientEvent, ClientGame, ClientStart, Screen, Wake, clie
 use crate::battlefield::Battle;
 use crate::camera::Camera;
 use crate::controls::{Controls, Pad};
-use crate::effects::{AirframeState, Bead, Effects, flame, vapour};
-use crate::gfx::assets::{BREAKABLE, part_model};
+use crate::effects::{AirframeState, Bead, Effects, GLOW, LINE, flame, vapour};
+use crate::gfx::assets::{AIR_TANKER, BREAKABLE, PORTAL_DISC, part_model};
 use crate::gfx::ui::Page;
-use crate::gfx::{self, Bend, Gfx, Lamp, Mood, Quality, Shot, Stir, Thing};
+use crate::gfx::{self, Beam, Bend, Dot, Gfx, Lamp, Mood, Quality, Shot, Stir, Thing, View};
 use crate::launches::{self, Launches, Load};
 use crate::news::News;
 use crate::prefs::Prefs;
@@ -36,9 +40,8 @@ use crate::sync::{Seen, Sync};
 use crate::weather::{self, Weather};
 
 const WIND: Vec3 = vec3(4., 0., 2.);
-/// Seconds of afterburner, and until it is full again.
-pub const FUEL: f32 = 22.;
-const REFUEL: f32 = 32.;
+/// Full fuel tank capacity: 180 seconds (3 minutes) of full afterburner usage.
+pub const FUEL: f32 = tanker::FUEL_CAPACITY;
 /// Gas without any key: about the speed at which planes turn best.
 const GLIDE: f32 = 0.62;
 const HERE_MS: f64 = 33.;
@@ -51,6 +54,19 @@ pub enum Doing {
     Menu,
     Fly,
     Dead { by: Option<Slot>, at: Vec3, since: f64 },
+}
+
+/// Lifecycle of our 1-per-round portal weapon (`1` key).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PortalState {
+    /// Ready to shoot the ground portal (1st press of `1`).
+    Ready,
+    /// Portal bolt streaking toward the ground.
+    InFlight { at: Vec3, velocity: Vec3, age: f32 },
+    /// Ground portal open; press `1` again to warp out of it and leave an air portal behind.
+    Primed,
+    /// 1 use spent for this round.
+    Used,
 }
 
 pub struct Game {
@@ -75,12 +91,19 @@ pub struct Game {
     pub aces: Vec<Ace>,
 
     pub doing: Doing,
+    /// Plane slot currently being spectated while `Doing::Dead`.
+    pub watching: Option<Slot>,
     pub flight: Flight,
     pub stick: Stick,
     pub health: f32,
     pub missiles: f32,
     pub flares: f32,
+    pub portal: PortalState,
+    pub grape_cooldown: f32,
+    grapes: Vec<GrapeCluster>,
     pub fuel: f32,
+    /// Callsign of the aerial tanker (or `"BASE"`) currently refueling us, if any.
+    pub refueling: Option<&'static str>,
     /// Of the gun, from 0 to 1. Once too hot it has to cool down.
     pub heat: f32,
     pub jammed: bool,
@@ -133,8 +156,9 @@ pub struct Game {
     prev_health: HashMap<Slot, u8>,
     /// Per-life seed so every plane sheds parts in a unique, dynamic order.
     break_seed: HashMap<Slot, u32>,
-    /// Previous Strike radar remaining hits, to trigger dynamic radar panel breakup on impact.
+    /// Previous Strike radar & SAM remaining hits, to trigger dynamic breakup on impact.
     prev_radar: Option<u8>,
+    prev_sams: [u8; 2],
     still: scenery::MapAssets,
     puff_clock: f32,
     #[cfg(feature = "demo")]
@@ -189,12 +213,17 @@ impl ClientGame for Game {
             stage: Stage::Fight { until_ms: 0 },
             aces: Vec::new(),
             doing: Doing::Menu,
+            watching: None,
             flight: Flight::new(vec3(0., 2500., 0.), Vec3::X, 200.),
             stick: Stick::default(),
             health: 100.,
             missiles: 0.,
             flares: 0.,
+            portal: PortalState::Ready,
+            grape_cooldown: 0.,
+            grapes: Vec::new(),
             fuel: FUEL,
+            refueling: None,
             heat: 0.,
             jammed: false,
             firing: false,
@@ -231,6 +260,7 @@ impl ClientGame for Game {
             prev_health: HashMap::new(),
             break_seed: HashMap::new(),
             prev_radar: None,
+            prev_sams: [0; 2],
             still,
             puff_clock: 0.,
             #[cfg(feature = "demo")]
@@ -337,6 +367,7 @@ impl Game {
                     self.gfx.set_map(settings.map, sky);
                     self.still = scenery::MapAssets::new(&self.gfx.land, &self.gfx.models);
                     self.prev_radar = None;
+                    self.prev_sams = [0; 2];
                     self.battle = Battle::new(&self.gfx.land);
                     self.sync = Sync::default();
                     self.planes.clear();
@@ -344,6 +375,9 @@ impl Game {
                     self.ride = None;
                     self.weather = Weather::new();
                     self.effects = Effects::new();
+                    self.portal = PortalState::Ready;
+                    self.grape_cooldown = 0.;
+                    self.grapes.clear();
                     self.launches = Launches::default();
                     self.broken.clear();
                     self.prev_health.clear();
@@ -364,15 +398,36 @@ impl Game {
                 self.settings = settings;
                 self.host = host;
                 if let Some(strike) = strike {
+                    let layout = settings.map.layout();
                     if let Some(prev) = self.prev_radar
                         && strike.remaining < prev
                     {
-                        let at = settings.map.layout().radar();
+                        let at = layout.radar();
                         scenery::break_radar(&mut self.effects, at, (self.now / 1000.) as f32, prev, strike.remaining);
+                        if strike.remaining == 0 {
+                            let base = at - Vec3::Y * 54.;
+                            self.gfx.crater(base, 34., 4.8);
+                            self.effects.earth_plume(base, 30.);
+                        }
+                    }
+                    let had_shield = self.prev_sams[0] > 0 || self.prev_sams[1] > 0;
+                    let sams = layout.sam_sites();
+                    for idx in 0..2 {
+                        if self.prev_sams[idx] > strike.sams[idx] {
+                            scenery::break_sam(&mut self.effects, sams[idx], self.prev_sams[idx], strike.sams[idx]);
+                            if strike.sams[idx] == 0 {
+                                self.gfx.crater(sams[idx] - Vec3::Y * 16., 22., 3.2);
+                            }
+                        }
+                    }
+                    if had_shield && !strike.shield_up() && self.stage.fighting() {
+                        self.tower("SAM network down. Command radar is vulnerable!");
                     }
                     self.prev_radar = Some(strike.remaining);
+                    self.prev_sams = strike.sams;
                 } else {
                     self.prev_radar = None;
+                    self.prev_sams = [0; 2];
                 }
                 self.strike = strike;
                 if matches!(stage, Stage::Ready { .. }) {
@@ -380,6 +435,10 @@ impl Game {
                     self.replay.forget();
                     self.ride = None;
                     self.effects.clean();
+                    self.portal = PortalState::Ready;
+                    self.grape_cooldown = 0.;
+                    self.grapes.clear();
+                    self.gfx.reset_land();
                     self.still = scenery::MapAssets::new(&self.gfx.land, &self.gfx.models);
                     self.broken.clear();
                     self.prev_health.clear();
@@ -396,6 +455,10 @@ impl Game {
                 } else if matches!(self.stage, Stage::Over { .. }) && stage.fighting() {
                     self.replay.forget();
                     self.effects.clean();
+                    self.portal = PortalState::Ready;
+                    self.grape_cooldown = 0.;
+                    self.grapes.clear();
+                    self.gfx.reset_land();
                     self.still = scenery::MapAssets::new(&self.gfx.land, &self.gfx.models);
                 }
                 self.stage = stage;
@@ -472,19 +535,27 @@ impl Game {
                     self.effects.eject(at, vel, color);
                 }
                 if at.y < 25. && self.gfx.land.ground(at.x, at.z) < 0. {
-                    self.effects.splash(at.with_y(0.), 2.6);
-                } else if at.y < self.gfx.land.surface(at) + 14. {
-                    self.effects.scorch(at, 28.);
+                    self.effects.splash(at.with_y(0.), 4.8);
+                    self.sounds.play_at(Cue::Splash, 1.4, at.with_y(0.), &view);
+                } else if at.y < self.gfx.land.surface(at) + 22. {
+                    let ground_at = at.with_y(self.gfx.land.surface(at));
+                    self.effects.scorch(ground_at, 46.);
+                    self.effects.earth_plume(ground_at, 44.);
+                    self.gfx.crater(ground_at, 42., 6.8);
                 }
                 if at.y < self.gfx.land.surface(at) + 120. {
-                    self.still.blast(at, 58., 120., &mut self.effects, &self.gfx.parts);
+                    self.still.blast(at, 105., 220., &mut self.effects, &self.gfx.parts);
                 }
                 if let Some(by) = by.filter(|by| *by != slot) {
                     self.replay.caught(self.now, (by, slot), weapon, at, turn, vel, number, broken, controls);
                 }
                 self.sounds.play_at(Cue::Boom, 1.5, at, &view);
                 self.sounds.play_at(Cue::Far, 1.8, at, &view);
-                self.felt(at, 1.);
+                let far = at.distance(view.eye);
+                let near = smooth(900., 25., far);
+                let away = self.flight.turn.inverse() * (self.flight.at - at).normalize_or(Vec3::Y);
+                self.camera.shake.kick(away * near * 9.5);
+                self.felt(at, 1.75);
                 self.down_news(slot, by, weapon);
             }
             ToClient::Hurt { by, health, damage, newly_broken, weapon, from } => {
@@ -507,6 +578,7 @@ impl Game {
                 self.flight.impulse(vel_kick, rate_kick);
                 if let Some(msg) = Damage::callout(newly_broken) {
                     self.news.caution = Some((msg, 3.2));
+                    self.sounds.play(Cue::Shear, 0.95);
                 }
                 let away = self.flight.turn.inverse() * -to_hit;
                 self.camera.shake.kick(away * (1.2 + hard * 0.09).min(6.));
@@ -526,18 +598,22 @@ impl Game {
             }
             ToClient::Hurting { weapon, .. } => self.hit_news(weapon),
             ToClient::Boom { at } => {
-                self.effects.explosion(at, Vec3::ZERO, 0.62);
-                self.still.blast(at, 46., 95., &mut self.effects, &self.gfx.parts);
+                self.effects.explosion(at, Vec3::ZERO, 1.25);
+                self.still.blast(at, 84., 170., &mut self.effects, &self.gfx.parts);
                 if self.gfx.land.surface(at) + 12. > at.y && self.gfx.land.ground(at.x, at.z) < 0. {
-                    self.effects.splash(at.with_y(0.), 1.6);
-                } else if self.gfx.land.surface(at) + 7. > at.y {
-                    self.effects.scorch(at, 11.);
+                    self.effects.splash(at.with_y(0.), 3.4);
+                    self.sounds.play_at(Cue::Splash, 1.1, at.with_y(0.), &view);
+                } else if self.gfx.land.surface(at) + 18. > at.y {
+                    let ground_at = at.with_y(self.gfx.land.surface(at));
+                    self.effects.scorch(ground_at, 26.);
+                    self.effects.earth_plume(ground_at, 30.);
+                    self.gfx.crater(ground_at, 26., 4.5);
                 }
                 self.sounds.play_at(Cue::Crack, 1.6, at, &view);
-                self.sounds.play_at(Cue::Boom, 0.7, at, &view);
+                self.sounds.play_at(Cue::Boom, 1.4, at, &view);
                 let far = at.distance(view.eye);
                 let near = smooth(420., 20., far);
-                self.felt(at, 0.62);
+                self.felt(at, 1.25);
                 let away = self.flight.turn.inverse() * (self.flight.at - at).normalize_or(Vec3::Y);
                 self.camera.shake.kick(away * near * 6.);
             }
@@ -551,6 +627,24 @@ impl Game {
             }
             ToClient::Aces(aces) => self.aces = aces,
             ToClient::Bonus { kind, points } => self.bonus_news(kind, points),
+            ToClient::Warp { slot, pose, from, to } => {
+                self.effects.portal_warp(from, to);
+                self.sounds.play_at(Cue::Portal, 1.1, from, &view);
+                self.sounds.play_at(Cue::Sonic, 0.9, to, &view);
+                if slot == self.me && self.doing == Doing::Fly {
+                    self.flight.at = pose.at;
+                    self.flight.turn = pose.turn();
+                    self.flight.velocity = pose.velocity;
+                    self.camera.jump(&self.flight);
+                    self.camera.shake.shock(0.55);
+                }
+            }
+            ToClient::GrapeBomb { owner, at, velocity, seed } => {
+                self.grapes.push(GrapeCluster::drop(owner, at, velocity, seed));
+                if owner != self.me {
+                    self.sounds.play_at(Cue::Thud, 0.85, at, &view);
+                }
+            }
         }
     }
 
@@ -562,6 +656,7 @@ impl Game {
         self.health = 100.;
         self.ride = None;
         self.grey = 0.;
+        self.grape_cooldown = 0.;
         self.missiles = f32::from(plane.missiles);
         self.flares = f32::from(plane.flares);
         self.fuel = FUEL;
@@ -576,6 +671,7 @@ impl Game {
         self.news.caution = None;
         self.camera.jump(&self.flight);
         self.battle.calm();
+        self.sounds.aircraft(self.prefs.plane);
         self.sounds.say(Say::Go, self.now);
         if self.news.tower.is_none() {
             self.tower("We have you on radar. Unfortunately.");
@@ -613,14 +709,26 @@ impl Game {
         }
         self.others_shoot(seconds);
         self.move_bullets();
+        self.step_portal_shot(seconds);
+        self.grape_cooldown = (self.grape_cooldown - seconds).max(0.);
+        self.step_grapes(seconds);
         self.effects.step(&self.gfx.land, WIND, seconds);
+        self.still.step(seconds, &mut self.effects);
+        self.still.step_chains(seconds, &mut self.effects, &self.gfx.parts);
+        if !self.effects.craters.is_empty() {
+            let craters = std::mem::take(&mut self.effects.craters);
+            for (at, radius, depth) in craters {
+                self.gfx.crater(at, radius, depth);
+                self.still.blast(at, radius * 1.8, 70., &mut self.effects, &self.gfx.parts);
+            }
+        }
         self.effects.catapults(self.gfx.land.map.layout(), self.camera.view.eye, seconds);
         self.move_camera(seconds);
         self.news.step(seconds);
         self.happen(seconds);
         self.weather(seconds);
-        self.grey -= self.grey * (seconds * 1.2).min(1.);
-        self.red -= self.red * (seconds * 1.6).min(1.);
+        self.grey -= self.grey * (seconds * 2.2).min(1.);
+        self.red -= self.red * (seconds * 2.6).min(1.);
         self.draw(seconds);
         self.controls.done();
         let music = if !self.prefs.music || !self.prefs.sound {
@@ -704,10 +812,24 @@ impl Game {
             self.camera.jump(&self.flight);
         }
         #[cfg(feature = "demo")]
-        for (key, sky) in ["1", "2", "3", "4", "6", "F12"].into_iter().zip(&dogfight_rules::message::Sky::ALL[1..]) {
+        for (key, sky) in ["1", "2", "3", "4", "6", "F12"].into_iter().zip(&[
+            Sky::DAY,
+            Sky::SUNSET,
+            Sky::NIGHT,
+            Sky::STORM,
+            Sky::WINTER,
+            Sky::MIST,
+        ]) {
             if hit(&[key], None) {
                 self.gfx.set_sky(*sky);
-                tell(&ToServer::Set(Settings { sky: *sky, ..self.settings }));
+                tell(&ToServer::Set(Settings {
+                    hour: Some(sky.hour),
+                    day_of_year: Some(sky.day_of_year),
+                    temp_c: Some(sky.temp_c),
+                    humidity: Some(sky.humidity),
+                    weather: sky.weather,
+                    ..self.settings
+                }));
             }
         }
         #[cfg(feature = "demo")]
@@ -731,7 +853,7 @@ impl Game {
             for k in 4..40 {
                 let at = self.flight.at + ahead * k as f32 * 8. - right * 25.;
                 let at = at.with_y(self.gfx.land.surface(at) + 0.5);
-                self.effects.kick_up(at, ahead * 230., 1., self.gfx.sky() == dogfight_rules::message::Sky::Winter);
+                self.effects.kick_up(at, ahead * 230., 1., self.gfx.sky().snow());
             }
         }
         #[cfg(feature = "demo")]
@@ -761,7 +883,7 @@ impl Game {
             self.effects.shatter_plane(frame, &self.gfx.parts[index], 0, Weapon::Missile);
             self.battle.wreck(at, self.flight.velocity * 0.8);
             self.effects.eject(at, self.flight.velocity * 0.8, RED);
-            self.felt(at, 1.);
+            self.felt(at, 1.75);
         }
         #[cfg(feature = "demo")]
         if flares {
@@ -776,6 +898,7 @@ impl Game {
         if look {
             self.camera.inside = !self.camera.inside;
             self.prefs.inside = self.camera.inside;
+            self.sounds.play(Cue::Click, 0.45);
         }
         if louder != 0 {
             self.prefs.volume = (i32::from(self.prefs.volume) + louder).clamp(0, 10) as u8;
@@ -786,6 +909,7 @@ impl Game {
         }
         if target {
             self.next_target();
+            self.sounds.play(Cue::Click, 0.4);
         }
         match self.doing {
             Doing::Menu => {}
@@ -865,7 +989,21 @@ impl Game {
         let mut trigger = controls.gun();
         let mut rocket = controls.hit(&["f", "r", "Enter"], Some(Pad::Missile));
         let flare = controls.hit(&["x", "c", "g"], Some(Pad::Flare));
-        stick.boost = wants && !stick.brake && self.fuel > if self.stick.boost { 0. } else { 1. };
+        let portal_hit = self.stage.fighting() && controls.hit(&["1"], None);
+        let grape_hit = self.stage.fighting() && controls.hit(&["2"], None);
+        if portal_hit {
+            self.trigger_portal();
+        }
+        if grape_hit && self.grape_cooldown <= 0. {
+            self.trigger_grape_bomb();
+        }
+        if self.fuel <= 0. {
+            // Flameout: no engine thrust or afterburner until refueled at an aerial tanker or base.
+            stick.throttle = 0.;
+            stick.boost = false;
+        } else {
+            stick.boost = wants && !stick.brake && self.fuel > if self.stick.boost { 0. } else { 1. };
+        }
         #[cfg(feature = "demo")]
         if self.demo {
             self.fly_alone(&mut stick, &mut trigger, &mut rocket);
@@ -885,24 +1023,28 @@ impl Game {
             }
         }
         let agl = (self.flight.at.y - self.gfx.land.surface(self.flight.at)).max(0.);
-        let storm = if self.gfx.sky() == Sky::Storm { 0.45 } else { 0. };
+        let storm = if self.gfx.sky().weather == WeatherKind::Storm { 0.45 } else { 0. };
         let cloud = smooth(1600., 1850., self.flight.at.y) * smooth(3050., 2750., self.flight.at.y) * 0.22;
         let ridge = smooth(160., 20., agl) * 0.10;
         let env = Env { agl, turbulence: (storm + cloud + ridge).min(1.) };
+        let ignited_boost = stick.boost && !self.stick.boost;
         let dt = seconds / 2.;
         for _ in 0..2 {
             self.stick = self.flight.step_env(plane, &stick, env, dt);
-            self.fuel =
-                if self.stick.boost { (self.fuel - dt).max(0.) } else { (self.fuel + dt * FUEL / REFUEL).min(FUEL) };
+            let burn = tanker::burn_rate(self.stick.throttle, self.stick.boost);
+            self.fuel = (self.fuel - burn * dt).max(0.);
             if self.flight.take_over_g_event() {
                 self.camera.shake.shock(0.55);
-                self.sounds.play(Cue::Crack, 0.75);
-                self.sounds.play(Cue::Thud, 0.9);
+                self.sounds.play(Cue::Stress, 0.42);
                 self.news.caution = Some(("OVER-G  -  AIRFRAME STRESS", 2.8));
                 if fighting {
                     tell(&ToServer::OverG);
                 }
             }
+        }
+        if ignited_boost && self.stick.boost {
+            self.sounds.play(Cue::Afterburner, 0.85);
+            self.camera.shake.shock(0.18);
         }
         let stick = self.stick;
         let load = self.flight.load();
@@ -924,8 +1066,32 @@ impl Game {
             self.sounds.play(Cue::Flare, 0.9);
         }
         let team = (self.settings.mode != Mode::Alone).then(|| self.pilot(self.me).map_or(0, |p| p.team));
-        let faster = if self.gfx.land.map.layout().repairs(self.flight.at, team) { 4. } else { 1. };
+        let at_base = self.gfx.land.map.layout().repairs(self.flight.at, team);
+        let tanker_now = self.sync.server_now(self.now);
+        let active_tanker = tanker::active_refueler(tanker_now, self.flight.at);
+        let prev_fuel = self.fuel;
+        if let Some(t) = active_tanker {
+            if self.refueling != Some(t.callsign) && prev_fuel < FUEL - 0.5 {
+                self.sounds.play(Cue::Click, 0.75);
+            }
+            self.fuel = (self.fuel + tanker::TANKER_REFUEL_RATE * seconds).min(FUEL);
+            if prev_fuel < FUEL && self.fuel >= FUEL {
+                self.sounds.play(Cue::Rearm, 0.8);
+                self.news.caution = Some(("FUEL FULL  -  BOOM DISCONNECTED", 2.4));
+            }
+            self.refueling = Some(t.callsign);
+        } else if at_base {
+            self.fuel = (self.fuel + tanker::BASE_REFUEL_RATE * seconds).min(FUEL);
+            self.refueling = (self.fuel < FUEL).then_some("BASE");
+        } else {
+            self.refueling = None;
+        }
+        let faster = if at_base { 4. } else { 1. };
+        let prev_missiles = self.missiles.floor() as u8;
         self.missiles = (self.missiles + seconds * faster / missile::RELOAD).min(f32::from(plane.missiles));
+        if self.missiles.floor() as u8 > prev_missiles {
+            self.sounds.play(Cue::Rearm, 0.65);
+        }
         self.flares = (self.flares + seconds * faster / missile::FLARE_RELOAD).min(f32::from(plane.flares));
 
         let nose = self.flight.at + self.flight.forward() * -plane.nose * 0.8;
@@ -952,13 +1118,24 @@ impl Game {
             });
         }
         let speed = self.flight.speed();
-        let loud = if self.camera.inside { 0.5 } else { 0.75 };
-        let engine_power = self.flight.power * (1. - 0.35 * self.flight.sputter());
-        self.sounds.engine(engine_power, loud, smooth(120., 420., speed) * 0.5 + smooth(4., 9., load) * 0.25);
+        let loud = if self.camera.inside { 0.56 } else { 0.78 };
+        let sputter = self.flight.sputter();
+        let engine_power = self.flight.power * (1. - 0.25 * sputter);
+        self.sounds.aircraft(self.prefs.plane);
+        self.sounds.engine(engine_power, loud, smooth(115., 420., speed) * 0.52 + smooth(4., 9., load) * 0.25);
+        let brake_aero = if stick.brake { smooth(70., 280., speed) } else { 0. };
+        let g_ratio = smooth(5.0, plane.max_g + 2.5, load.abs());
+        let high_g_aero = (g_ratio * 0.72 + self.flight.high_g() * 0.28).min(1.);
+        let stall_aero =
+            smooth(plane.stall_speed(self.flight.at.y) * 1.18, plane.stall_speed(self.flight.at.y) * 0.85, speed);
+        let mach = speed / dogfight_rules::flight::sound_speed(self.flight.at.y);
+        let mach_near = (1. - (mach - 0.98).abs() / 0.08).clamp(0., 1.);
+        self.sounds.aero(brake_aero, high_g_aero, stall_aero, mach_near, sputter);
         let alarm = self.threat().map_or(0., |far| 1. - (far / 2600.).min(0.99));
         let rwr = if self.rwr_locked && alarm <= 0. { 1. } else { 0. };
         let lock = (self.lock / missile::LOCK_SECONDS).min(1.);
         self.sounds.warn(alarm, rwr, if self.missiles >= 1. { lock } else { 0. });
+        self.sounds.lock_envelope(self.lock_in_envelope);
     }
 
     /// Position and distance of the nearest missile that follows us.
@@ -987,13 +1164,34 @@ impl Game {
             (Some(now), Some(best)) if cost(best) * 1.9 > cost(now) => Some(now),
             (_, best) => best,
         };
-        let site = self.settings.map.layout().radar() - self.flight.at;
-        let (slot, seen, target_plane) =
-            if self.attacking() && site.length() < missile::RANGE && forward.angle_between(site) < 0.18 {
-                (Some(RADAR_SITE), Some(site), None)
-            } else {
-                (next.map(|p| p.slot), next.map(|p| p.at - self.flight.at), next.copied())
-            };
+        let mut strike_pick: Option<(Slot, Vec3, f32)> = None;
+        if self.attacking()
+            && let Some(strike) = self.strike
+        {
+            let layout = self.settings.map.layout();
+            let candidates: [(Slot, bool); 3] = [
+                (SAM_A, strike.sams[0] > 0),
+                (SAM_B, strike.sams[1] > 0),
+                (RADAR_SITE, !strike.shield_up() && strike.remaining > 0),
+            ];
+            for (slot, alive) in candidates {
+                if !alive {
+                    continue;
+                }
+                if let Some(pos) = layout.strike_target(slot) {
+                    let apart = pos - self.flight.at;
+                    let ang = forward.angle_between(apart);
+                    if apart.length() < STRIKE_LOCK_RANGE && ang < 0.20 && strike_pick.is_none_or(|p| ang < p.2) {
+                        strike_pick = Some((slot, apart, ang));
+                    }
+                }
+            }
+        }
+        let (slot, seen, target_plane) = if let Some((slot, apart, _)) = strike_pick {
+            (Some(slot), Some(apart), None)
+        } else {
+            (next.map(|p| p.slot), next.map(|p| p.at - self.flight.at), next.copied())
+        };
         if slot != self.target {
             self.target = slot;
             self.lock = 0.;
@@ -1020,9 +1218,9 @@ impl Game {
                     );
                     let closing = (self.flight.velocity - foe.velocity).dot(apart.normalize_or_zero());
                     in_env = rate > 0. && missile::in_envelope(far, apart, foe.forward(), closing);
-                } else if far < missile::RANGE {
+                } else if far < STRIKE_LOCK_RANGE {
                     rate = 1.;
-                    in_env = far < missile::RANGE * 0.85;
+                    in_env = far < STRIKE_LOCK_RANGE * 0.88;
                 }
             }
         }
@@ -1036,7 +1234,7 @@ impl Game {
         let locking = (self.lock > 0.25 && self.missiles >= 1.)
             .then_some(self.target)
             .flatten()
-            .filter(|slot| *slot != RADAR_SITE);
+            .filter(|slot| !Strike::is_site(*slot));
         if locking != self.locked_sent {
             self.locked_sent = locking;
             tell(&ToServer::Lock { at: locking });
@@ -1067,6 +1265,116 @@ impl Game {
         self.sounds.say(Say::Fox, self.now);
         // The plane is lighter on that side.
         self.camera.shake.kick(vec3(side * 1.1, 0.9, 0.4));
+    }
+
+    /// Key `1`: 1st press shoots a portal bolt to the ground; 2nd press warps out of it and leaves
+    /// a live air portal behind (1 use per plane per match/round).
+    fn trigger_portal(&mut self) {
+        match self.portal {
+            PortalState::Ready => {
+                let forward = self.flight.forward();
+                // Bias gently downward so even level flight reliably arcs the portal bolt to the ground.
+                let aim = (forward + Vec3::NEG_Y * 0.25).normalize_or(Vec3::NEG_Y);
+                let at = self.flight.at + forward * (-self.plane().nose + 2.5);
+                let velocity = aim * 920. + self.flight.velocity * 0.65;
+                self.portal = PortalState::InFlight { at, velocity, age: 0. };
+                self.effects.glow(at, self.flight.velocity, 5.5, 0.14, vec3(0.5, 5.5, 11.));
+                self.sounds.play(Cue::Portal, 0.72);
+            }
+            PortalState::Primed => {
+                tell(&ToServer::PortalJump);
+                self.portal = PortalState::Used;
+                self.sounds.play(Cue::Portal, 0.95);
+            }
+            PortalState::InFlight { .. } | PortalState::Used => {}
+        }
+    }
+
+    fn step_portal_shot(&mut self, seconds: f32) {
+        let PortalState::InFlight { mut at, mut velocity, mut age } = self.portal else {
+            return;
+        };
+        age += seconds;
+        velocity.y -= 190. * seconds;
+        at += velocity * seconds;
+        self.effects.glow(at, Vec3::ZERO, 2.2, 0.22, vec3(0.3, 4.8, 9.5));
+        let surface = self.gfx.land.surface(at);
+        if at.y <= surface || age >= 4.5 {
+            let ground_at = at.with_y(surface);
+            let dir = velocity.with_y(0.).normalize_or(self.flight.forward().with_y(0.).normalize_or(Vec3::NEG_Z));
+            tell(&ToServer::PortalGround { at: ground_at, dir });
+            self.portal = PortalState::Primed;
+            self.effects.portal_warp(ground_at + Vec3::Y * 12., ground_at + Vec3::Y * 12.);
+            self.sounds.play_at(Cue::Portal, 0.95, ground_at, &self.camera.view);
+        } else {
+            self.portal = PortalState::InFlight { at, velocity, age };
+        }
+    }
+
+    /// Key `2`: release a giant Miku cluster bomb that bursts midair into a carpet of Miku bomblets.
+    fn trigger_grape_bomb(&mut self) {
+        tell(&ToServer::GrapeBomb);
+        self.grape_cooldown = grape::COOLDOWN_MS as f32 / 1000.;
+        self.sounds.play(Cue::Thud, 0.95);
+        self.camera.shake.kick(vec3(0., 0.9, 0.3));
+    }
+
+    fn step_grapes(&mut self, seconds: f32) {
+        if self.grapes.is_empty() {
+            return;
+        }
+        let view = self.camera.view;
+        let mut events = Vec::new();
+        let mut felt = Vec::new();
+        for cluster in &mut self.grapes {
+            events.clear();
+            cluster.step(&self.gfx.land, seconds, &mut events);
+            match &cluster.stage {
+                GrapeStage::Carrier { at, .. } => {
+                    self.effects.glow(*at, Vec3::ZERO, 3.2, 0.14, vec3(0.22, 6.2, 6.8));
+                }
+                GrapeStage::Cluster(bomblets) => {
+                    for b in bomblets.iter().filter(|b| b.alive) {
+                        self.effects.glow(b.at, Vec3::ZERO, 1.5, 0.12, vec3(0.25, 5.5, 6.2));
+                    }
+                }
+            }
+            for ev in &events {
+                match *ev {
+                    GrapeEvent::Split(at) => {
+                        self.effects.glow(at, Vec3::ZERO, 16., 0.28, vec3(0.25, 9.5, 9.0));
+                        self.effects.explosion(at, Vec3::ZERO, 0.65);
+                        self.sounds.play_at(Cue::Crack, 1.1, at, &view);
+                    }
+                    GrapeEvent::Impact(at) => {
+                        let water = self.gfx.land.ground(at.x, at.z) < 0.;
+                        if water {
+                            self.effects.splash(at.with_y(0.), 3.2);
+                            self.sounds.play_at(Cue::Splash, 0.95, at.with_y(0.), &view);
+                        } else {
+                            let ground_at = at.with_y(self.gfx.land.surface(at));
+                            self.effects.explosion(ground_at + Vec3::Y * 2., Vec3::ZERO, 1.05);
+                            self.still.blast(ground_at, 62., 145., &mut self.effects, &self.gfx.parts);
+                            self.effects.scorch(ground_at, 22.);
+                            self.effects.earth_plume(ground_at, 26.);
+                            self.gfx.crater(ground_at, 22., 3.8);
+                            self.sounds.play_at(Cue::Boom, 0.95, ground_at, &view);
+                            self.sounds.play_at(Cue::Crack, 1.2, ground_at, &view);
+                        }
+                        felt.push(at);
+                        let near = smooth(420., 25., at.distance(view.eye));
+                        if near > 0.01 {
+                            let away = self.flight.turn.inverse() * (self.flight.at - at).normalize_or(Vec3::Y);
+                            self.camera.shake.kick(away * near * 3.8);
+                        }
+                    }
+                }
+            }
+        }
+        for at in felt {
+            self.felt(at, 0.95);
+        }
+        self.grapes.retain(|c| !c.done());
     }
 
     /// Where to shoot so that the rounds and the target meet.
@@ -1115,7 +1423,7 @@ impl Game {
             let velocity = (way + spread).normalize() * gun::SPEED + self.flight.velocity;
             self.effects.shoot(from + velocity * (self.since_round + 1. / gun::RATE), velocity, true, true);
             self.effects.glow(from + forward * 1.5, self.flight.velocity, 1.7, 0.045, vec3(9., 5.5, 2.4));
-            self.effects.light(from + forward * 1.2, self.flight.velocity, 26., 0.05, vec3(16., 9., 3.8));
+            self.effects.light(from + forward * 1.2, self.flight.velocity, 150., 0.06, vec3(26., 14.5, 5.8));
             self.effects.casing(from - forward * 2.2, self.flight.turn, self.flight.velocity);
         }
     }
@@ -1137,8 +1445,8 @@ impl Game {
             if from.distance(self.camera.view.eye) < 260. {
                 self.effects.casing(from - p.forward() * 2., p.turn, p.velocity);
             }
-            if dice.roll() < 0.3 {
-                self.sounds.play_at(Cue::Hit, 0.35, p.at, &self.camera.view);
+            if dice.roll() < 0.35 {
+                self.sounds.play_at(Cue::GunDistant, 0.52, p.at, &self.camera.view);
             }
         }
     }
@@ -1209,7 +1517,8 @@ impl Game {
                 let (at, _) = self.show_place();
                 // Leave room for both sidebars and the keyboard hints below.
                 let angle = (self.now / 1000. * 0.16) as f32 + 3.04;
-                let far = (-plane(self.prefs.plane).nose * 3.55).max(31.);
+                let jet = plane(self.prefs.plane);
+                let far = (-jet.nose * 3.55).max(jet.tip.x * 4.25).max(31.);
                 let right = vec3(angle.sin(), 0., -angle.cos());
                 let focus = at - (right * 0.065 + Vec3::Y * if self.touch { 0. } else { 0.19 }) * far;
                 self.camera.circle(focus, far, angle, 0.52 + 0.13 * (angle * 0.7).sin(), &self.gfx.land, seconds);
@@ -1230,12 +1539,42 @@ impl Game {
                 self.camera.follow(&self.flight, long.max(15.), ground, rough, seconds);
             }
             Doing::Dead { by, at, since } => {
-                let killer = if self.strike.is_some() {
-                    self.planes.iter().find(|p| p.slot != self.me && !self.foe(p.slot))
-                } else {
-                    by.and_then(|by| self.planes.iter().find(|p| p.slot == by))
-                };
-                match killer {
+                // Allow switching which live plane we are spectating with A/D, Q/E, or Left/Right arrows.
+                let step = i32::from(self.controls.hit(&["ArrowRight", "d", "e"], None))
+                    - i32::from(self.controls.hit(&["ArrowLeft", "a", "q"], None));
+                let mut candidates: Vec<Slot> = self
+                    .planes
+                    .iter()
+                    .filter(|p| p.slot != self.me && (self.strike.is_none() || !self.foe(p.slot)))
+                    .map(|p| p.slot)
+                    .collect();
+                if candidates.is_empty() {
+                    candidates = self.planes.iter().filter(|p| p.slot != self.me).map(|p| p.slot).collect();
+                }
+                candidates.sort_unstable();
+                if step != 0 && !candidates.is_empty() {
+                    let cur = self.watching.and_then(|w| candidates.iter().position(|&s| s == w)).unwrap_or(0);
+                    let next = (cur as i32 + step).rem_euclid(candidates.len() as i32) as usize;
+                    self.watching = Some(candidates[next]);
+                } else if self.watching.is_some_and(|w| !candidates.contains(&w)) {
+                    self.watching = None;
+                }
+                let picked = self
+                    .watching
+                    .and_then(|w| self.planes.iter().find(|p| p.slot == w))
+                    .or_else(|| {
+                        if self.strike.is_some() {
+                            self.planes.iter().find(|p| p.slot != self.me && !self.foe(p.slot))
+                        } else {
+                            by.and_then(|by| self.planes.iter().find(|p| p.slot == by))
+                        }
+                    })
+                    .or_else(|| candidates.first().and_then(|&s| self.planes.iter().find(|p| p.slot == s)))
+                    .copied();
+                if let Some(p) = picked {
+                    self.watching = Some(p.slot);
+                }
+                match picked {
                     Some(p) if self.now - since > 1300. => {
                         let (at, forward) = (p.at, p.forward());
                         self.camera.chase(at, forward, seconds);
@@ -1391,8 +1730,10 @@ impl Game {
             self.puff_clock = 0.;
         }
         if let Some(strike) = self.strike {
-            let at = self.settings.map.layout().radar();
-            scenery::radar(&mut things, at, strike.remaining, (self.now / 1000.) as f32);
+            let layout = self.settings.map.layout();
+            let clock_s = (self.now / 1000.) as f32;
+            let at = layout.radar();
+            scenery::radar(&mut things, at, strike.remaining, clock_s);
             if puff && strike.remaining < dogfight_rules::message::RADAR_HITS {
                 let base = at - Vec3::Y * if strike.remaining == 0 { 44. } else { 6. };
                 self.effects.smoke(base, vec3(4., 16., 0.), 14., 5., 0.12, 0.8);
@@ -1400,9 +1741,52 @@ impl Game {
                     self.effects.fire(base, Vec3::Y * 15., 12., 1.);
                 }
             }
+            for (idx, &sam_at) in layout.sam_sites().iter().enumerate() {
+                scenery::sam_site(&mut things, sam_at, strike.sams[idx], clock_s);
+                if puff && strike.sams[idx] < dogfight_rules::message::SAM_HITS {
+                    let base = sam_at - Vec3::Y * if strike.sams[idx] == 0 { 12. } else { 4. };
+                    self.effects.smoke(base, vec3(2., 12., 0.), 9., 4., 0.12, 0.75);
+                    if strike.sams[idx] == 0 {
+                        self.effects.fire(base, Vec3::Y * 10., 7., 1.);
+                    }
+                }
+            }
         }
         if self.aboard() && self.stage.fighting() {
             self.battle.flock.paint(&self.gfx.land, &mut things);
+        }
+        // Orbiting aerial refueling tankers (built in Blender, assets/air_tanker.bin).
+        let tanker_now = self.sync.server_now(self.now);
+        let strobe = ((self.now / 450.) as u64).is_multiple_of(3);
+        let tanker_model = &self.gfx.models[AIR_TANKER];
+        for t in tanker::tankers(tanker_now) {
+            let mut thing = Thing::new(t.at, t.turn, Vec3::splat(tanker_model.scale), vec3(0.75, 0.78, 0.82));
+            thing.paint[3] = tanker_model.top;
+            things.push((AIR_TANKER, thing));
+            // Wingtip navigation lights & refueling boom alignment beacon.
+            let left_tip = t.at + t.turn * vec3(-19.8, 1.3, 7.6);
+            let right_tip = t.at + t.turn * vec3(19.8, 1.3, 7.6);
+            dots.push(Dot { at: left_tip, size: 7.5, color: [1.8, 0.15, 0.12, 1.], more: [0., 0., GLOW, 0.] });
+            dots.push(Dot { at: right_tip, size: 7.5, color: [0.15, 1.8, 0.35, 1.], more: [0., 0., GLOW, 0.] });
+            let boom_glow = if strobe { [1.8, 1.35, 0.2, 1.] } else { [0.9, 0.65, 0.12, 0.85] };
+            dots.push(Dot { at: t.boom_tip, size: 9.5, color: boom_glow, more: [0., 0., GLOW, 0.] });
+            if puff && t.at.distance_squared(eye) < 9_500_f32.powi(2) {
+                for &(ex, ey, ez) in &[(-6.8, -1.7, 0.3), (6.8, -1.7, 0.3), (-12.6, -1.1, 4.4), (12.6, -1.1, 4.4)] {
+                    let eng = t.at + t.turn * vec3(ex, ey, ez);
+                    self.effects.smoke(eng, t.velocity * 0.08, 3.8, 1.6, 0.09, 0.24);
+                }
+            }
+            if self.aboard() && t.in_refuel_zone(self.flight.at) {
+                let probe = self.flight.at + self.flight.turn * vec3(0., 0.55, self.plane().nose * 0.45);
+                let col = if self.fuel < FUEL { [0.25, 1.35, 0.95, 0.95] } else { [0.45, 0.95, 1.35, 0.65] };
+                beams.push(Beam {
+                    a: t.boom_tip.extend(0.75),
+                    b: probe.extend(0.55),
+                    color_a: [1.4, 1.15, 0.25, 0.95],
+                    color_b: col,
+                    more: [LINE, 0., 0., 0.],
+                });
+            }
         }
         let mut focus = eye + self.camera.view.forward * 20.;
         let mut planes = std::mem::take(&mut self.planes);
@@ -1448,7 +1832,18 @@ impl Game {
                 let mut thing = Thing::new(seat, own.turn, Vec3::splat(cockpit.scale), BLUE);
                 let camo = usize::from(number).min(PLANES.len() - 1) as f32;
                 let caution = f32::from(u8::from(self.threat().is_some() || self.rwr_locked || self.pull_up()));
-                thing.state = [caution, 1. - self.health / 100., camo, 99.];
+                let lock_frac = (self.lock / missile::LOCK_SECONDS).clamp(0., 1.);
+                let lock_strength = if self.locked() || self.lock_in_envelope { 1. } else { lock_frac };
+                thing.state = [caution, 1. - self.health / 100., camo, lock_strength];
+                let right = self.flight.right();
+                let up = self.flight.up();
+                let forward = self.flight.forward();
+                thing.controls = [
+                    right.y.atan2(up.y),
+                    forward.y.clamp(-1., 1.).asin(),
+                    self.flight.power.clamp(0., 1.5),
+                    (self.flight.load() / 9.).clamp(-0.5, 1.5),
+                ];
                 things.push((gfx::assets::COCKPIT, thing));
             }
             let others = beams.len();
@@ -1461,7 +1856,8 @@ impl Game {
         }
         if self.doing == Doing::Menu {
             let (at, turn) = self.show_place();
-            let mut thing = self.plane_thing(self.prefs.plane, self.me, (at, turn), BLUE, 1., 0.);
+            let nozzle_heat = 0.12 + 0.88 * (0.5 + 0.5 * ((self.now / 1000.) as f32 * 0.75).sin());
+            let mut thing = self.plane_thing(self.prefs.plane, self.me, (at, turn), BLUE, nozzle_heat, 0.);
             thing.1.controls = surfaces::check((self.now / 1000.) as f32).to_array();
             things.push(thing);
             let plane = plane(self.prefs.plane);
@@ -1470,7 +1866,7 @@ impl Game {
             let sides: &[f32] = if plane.nozzle.x > 0. { &[1., -1.] } else { &[1.] };
             for side in sides {
                 let nozzle = at + turn * (plane.nozzle * vec3(*side, 1., 1.));
-                let (beam, dot) = flame(nozzle, turn * Vec3::Z, plane.nozzle_radius, 0.8, *side);
+                let (beam, dot) = flame(nozzle, turn * Vec3::Z, plane.nozzle_radius, 0.28 + 0.62 * nozzle_heat, *side);
                 beams.push(beam);
                 dots.push(dot);
             }
@@ -1512,18 +1908,72 @@ impl Game {
         let fogs = self.effects.take_fogs();
         let mut lamps: Vec<Lamp> = Vec::new();
         self.effects.lamps(&mut lamps);
+        let mut portal_view: Option<View> = None;
+        let mut best_portal_d2 = f32::MAX;
+        if let Some(world) = self.sync.latest() {
+            Effects::paint_portals(&world.portals, clock, eye, &mut dots, &mut beams, &mut lamps);
+            for pair in &world.portals {
+                // Place planar render-to-texture portal discs at both portal mouths.
+                let g_turn = gfx::towards(-pair.ground_dir);
+                things.push((PORTAL_DISC, Thing::new(pair.ground_at, g_turn, Vec3::splat(24.), vec3(0.2, 0.85, 1.4))));
+                if let Some(air_at) = pair.air_at {
+                    let a_turn = gfx::towards(-pair.air_dir);
+                    things.push((PORTAL_DISC, Thing::new(air_at, a_turn, Vec3::splat(24.), vec3(1.5, 0.65, 0.12))));
+                    let dg = pair.ground_at.distance_squared(eye);
+                    let da = air_at.distance_squared(eye);
+                    if da < best_portal_d2 && self.camera.view.sees(air_at, 26.) {
+                        best_portal_d2 = da;
+                        portal_view = Some(View {
+                            eye: pair.ground_at + pair.ground_dir * 4.,
+                            forward: pair.ground_dir.normalize_or(Vec3::Y),
+                            up: Vec3::Y,
+                            fov: 1.18,
+                            wide: 1.0,
+                        });
+                    }
+                    if dg < best_portal_d2 && self.camera.view.sees(pair.ground_at, 26.) {
+                        best_portal_d2 = dg;
+                        portal_view = Some(View {
+                            eye: air_at + pair.air_dir * 4.,
+                            forward: pair.air_dir.normalize_or(Vec3::NEG_Z),
+                            up: Vec3::Y,
+                            fov: 1.18,
+                            wide: 1.0,
+                        });
+                    }
+                }
+            }
+        }
+        if let PortalState::InFlight { at, velocity, .. } = self.portal {
+            Effects::paint_portal_shot(at, velocity, &mut dots, &mut beams, &mut lamps);
+        }
+        for cluster in &self.grapes {
+            match &cluster.stage {
+                GrapeStage::Carrier { at, velocity, .. } => {
+                    let turn = look(velocity.normalize_or(Vec3::NEG_Y), Vec3::Y);
+                    things.push(launches::missile(*at, turn, 1.75, true, eye));
+                    lamps.push(Lamp { at: *at, reach: 260., color: vec3(3.5, 16., 17.) });
+                }
+                GrapeStage::Cluster(bomblets) => {
+                    for b in bomblets.iter().filter(|b| b.alive) {
+                        things.push(launches::missile(b.at, b.turn(), 0.95, true, eye));
+                    }
+                }
+            }
+        }
         for flown in missiles.iter().filter(|m| m.power() > 0.) {
             let m = &flown.now;
             // Miku has it behind her, or it would burn out her colours.
             let behind = if self.settings.miku { m.velocity.normalize_or(Vec3::X) * 14. } else { Vec3::ZERO };
-            lamps.push(Lamp { at: m.at - behind, reach: 110., color: vec3(6., 3.2, 1.4) * flown.power() });
+            let flicker = 0.90 + 0.10 * (clock * 47. + f32::from(m.id) * 3.7).sin();
+            lamps.push(Lamp { at: m.at - behind, reach: 540., color: vec3(22., 10.5, 3.8) * flown.power() * flicker });
         }
         let film = self.replay.plays();
         let burning = self.planes.iter().filter(|p| p.doing & doing::BOOST != 0 && (film || p.slot != self.me));
         let burning = burning.map(|p| (p.at, p.forward()));
         let own = (self.aboard() && self.stick.boost).then(|| (self.flight.at, self.flight.forward()));
         for (at, forward) in burning.chain(own) {
-            lamps.push(Lamp { at: at - forward * 11., reach: 75., color: vec3(3.0, 1.8, 2.0) });
+            lamps.push(Lamp { at: at - forward * 11., reach: 230., color: vec3(9.5, 4.8, 2.8) });
         }
 
         let stirs = self.stirs();
@@ -1540,7 +1990,7 @@ impl Game {
         let mood = Mood {
             grey: if flying { self.grey } else { 0. },
             red: if flying { self.red.max(smooth(28., 5., self.health) * 0.35) } else { 0. },
-            rush: if flying { smooth(330., 460., speed) + f32::from(u8::from(self.stick.boost)) * 0.35 } else { 0. },
+            rush: if flying { smooth(330., 620., speed) + f32::from(u8::from(self.stick.boost)) * 0.35 } else { 0. },
             jolt: self.camera.shake.jolt() * self.camera.strength,
             wet: self.battle.wet,
             flash: self.battle.flash,
@@ -1558,6 +2008,13 @@ impl Game {
             let at = self.flight.at + self.flight.turn * (plane.nozzle * vec3(0., 1., 1.) + Vec3::Z * 3.);
             Bend { at, radius: 4.2 + plane.nozzle.x, strength: (self.flight.power - 1.) * 0.030 }
         });
+        let blast_heat = self.effects.hottest_heat(self.camera.view.eye);
+        let heat_slots = match (heat, gun) {
+            (Some(a), Some(b)) => [Some(a), Some(b)],
+            (Some(a), None) => [Some(a), blast_heat],
+            (None, Some(b)) => [blast_heat, Some(b)],
+            (None, None) => [blast_heat, None],
+        };
         let sun_shows = self.sun_shows();
         self.gfx.draw(&mut Shot {
             view: self.camera.view,
@@ -1573,8 +2030,10 @@ impl Game {
             sun_shows,
             lamps: &mut lamps,
             blasts: &blasts,
-            heat: [heat, gun],
+            heat: heat_slots,
             scorches: &self.effects.scorches(),
+            decals: self.effects.decals(),
+            portal_view,
             ink: &page.ink,
         });
         self.page = Some(page);

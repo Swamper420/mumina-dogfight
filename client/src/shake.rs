@@ -80,7 +80,7 @@ impl Shake {
     pub fn watch(&mut self, seconds: f32) -> Vec3 {
         self.clock += seconds;
         self.shock *= (-2.6 * seconds).exp();
-        noises(self.clock, 8., 1.) * self.shock * self.shock * 0.028
+        noises(self.clock, 8., 1.) * self.shock * self.shock * 0.062
     }
 
     pub fn ride(&mut self, flight: &Flight, rough: Rough, seconds: f32) -> Sway {
@@ -142,10 +142,10 @@ impl Shake {
         let fine = noises(t, 13., 1.);
         let coarse = noises(t, 5.5, 7.);
         Sway {
-            shift: self.head + (fine * 0.09 + coarse * 0.10) * rough + coarse * shock * 0.75,
+            shift: self.head + (fine * 0.09 + coarse * 0.10) * rough + coarse * shock * 1.35,
             turn: self.tilt
                 + (fine * 0.0021 + coarse * 0.0027) * rough
-                + coarse * vec3(1., 1., 1.7) * shock * 0.036
+                + coarse * vec3(1., 1., 1.7) * shock * 0.068
                 + noises(t, 0.35, 2.) * 0.0022 * self.fast,
         }
     }

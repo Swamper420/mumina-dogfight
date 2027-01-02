@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use dogfight_rules::message::{MissileNow, RADAR_SITE, Slot};
+use dogfight_rules::message::{MissileNow, Slot};
 use dogfight_rules::missile::{BURN, DROP, Missile};
 use dogfight_rules::planes::plane;
 use dogfight_rules::smooth;
@@ -22,7 +22,7 @@ pub const TAIL: f32 = 1.76;
 const MIKU_SIZE: f32 = 1.9;
 pub const MIKU_TAIL: f32 = 1.95;
 /// Racks further away than this are too small to see.
-const REACH: f32 = 1800.;
+const REACH: f32 = 3200.;
 /// Seconds after which our own guess has become what the server says.
 const AGREED: f32 = 2.2;
 /// Seconds to wait for the server to confirm a launch.
@@ -196,10 +196,10 @@ impl Game {
         let now = self.sync.missiles(self.now);
         let own = self.aboard().then(|| self.own());
         let (planes, me) = (&self.planes, self.me);
-        let site = self.settings.map.layout().radar();
+        let layout = self.settings.map.layout();
         let place = |slot: Slot| {
-            if slot == RADAR_SITE {
-                return Some((site, Vec3::ZERO, Quat::IDENTITY));
+            if let Some(target) = layout.strike_target(slot) {
+                return Some((target, Vec3::ZERO, Quat::IDENTITY));
             }
             let own = own.as_ref().filter(|p| p.slot == slot);
             own.or_else(|| planes.iter().find(|p| p.slot == slot)).map(|p| (p.at, p.velocity, p.turn))
@@ -209,8 +209,8 @@ impl Game {
             let (at, velocity) = (m.now.at, m.now.velocity);
             let back = m.turn * Vec3::Z;
             let nozzle = at + back * TAIL;
-            self.effects.glow(nozzle + back * 0.5, velocity, 3.6, 0.11, vec3(9., 6., 3.));
-            self.effects.light(nozzle, velocity, 90., 0.2, vec3(12., 7., 3.2));
+            self.effects.glow(nozzle + back * 0.5, velocity, 5.2, 0.14, vec3(14., 9., 4.2));
+            self.effects.light(nozzle, velocity, 480., 0.32, vec3(34., 18., 7.5));
             for k in 0..6 {
                 let k = k as f32;
                 let speed = velocity * (0.82 - k * 0.09) + back * 12.;
@@ -282,7 +282,7 @@ mod tests {
             // It moves evenly, also when the server joins in.
             if let Some(before) = before {
                 let speed = (flown.now.at - before).length() * 60.;
-                assert!((200. ..740.).contains(&speed), "{frame}: {speed}");
+                assert!((200. ..840.).contains(&speed), "{frame}: {speed}");
             }
             before = Some(flown.now.at);
             if frame > 135 {

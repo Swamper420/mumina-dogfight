@@ -25,16 +25,19 @@ fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
     var sum = vec3f(0.);
     var weight = 0.;
     for (var i = 0; i < 5; i++) {
-        let s_col = min(tap(in.uv + t * offsets[i]), vec3f(20.));
+        let raw = tap(in.uv + t * offsets[i]);
+        let warm = smoothstep(1.2, 2.2, raw.r / max(raw.b, 0.05));
+        let s_col = min(raw, vec3f(mix(16., 28., warm)));
         let kw = base_w[i] / (1. + luma(s_col));
         sum += s_col * kw;
         weight += kw;
     }
     let c = sum / max(weight, 1e-4);
     let top = max(c.r, max(c.g, c.b));
+    let thresh = mix(1.25, 0.82, s.zenith.w);
     let knee = 0.45;
-    let soft = clamp(top - 1.25 + knee, 0., 2. * knee);
-    let contrib = max(top - 1.25, soft * soft / (4. * knee + 1e-4)) / max(top, 1e-4);
+    let soft = clamp(top - thresh + knee, 0., 2. * knee);
+    let contrib = max(top - thresh, soft * soft / (4. * knee + 1e-4)) / max(top, 1e-4);
     return vec4f(c * contrib, 1.);
 }
 
@@ -58,12 +61,12 @@ fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
         let c = min(tap(at), vec3f(6.));
         // The middle matters most.
         let w = 1.3 - length(at - 0.5);
-        sum += log(dot(c, vec3f(0.2126, 0.7152, 0.0722)) + 0.004) * w;
+        sum += log(dot(c, vec3f(0.2126, 0.7152, 0.0722)) + 0.0005) * w;
         weight += w;
     }
-    // Night has to stay night.
-    let usual = 0.20 * dot(s.dim.rgb, vec3f(0.2126, 0.7152, 0.0722));
-    let wide = clamp(pow(usual / exp(sum / weight), 0.34), 0.80, 1.42);
+    // Night has to stay night, while bright missile/explosion flashes briefly contract the pupil.
+    let usual = max(0.20 * dot(s.dim.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0.0006);
+    let wide = clamp(pow(usual / exp(sum / weight), 0.34), 0.65, 1.35);
     return vec4f(wide, 0., 0., s.sight.x);
 }
 
@@ -82,21 +85,41 @@ fn flare(uv: vec2f) -> vec3f {
     let sun = s.lens.xy;
     var c = vec3f(0.);
     let axis = vec2f(0.5) - sun;
-    let spots = array(vec4f(0.45, 0.030, 0.9, 0.5), vec4f(0.8, 0.055, 0.35, 0.8), vec4f(1.25, 0.022, 0.6, 0.3), vec4f(1.6, 0.095, 0.25, 0.55), vec4f(1.95, 0.04, 0.8, 0.9));
+    // Crisp hexagonal/polygonal chromatic optical-coating lens ghosts along the sun-center axis.
+    let spots = array(
+        vec4f(0.42, 0.032, 1.0, 0.0),
+        vec4f(0.76, 0.058, 0.48, 0.5),
+        vec4f(1.18, 0.024, 0.85, 1.0),
+        vec4f(1.52, 0.095, 0.34, 0.35),
+        vec4f(1.88, 0.044, 0.90, 0.85),
+    );
+    let tints = array(
+        vec3f(0.18, 0.72, 1.45),
+        vec3f(1.25, 0.78, 0.34),
+        vec3f(0.62, 0.44, 1.50),
+        vec3f(0.16, 0.56, 1.32),
+        vec3f(0.88, 0.48, 1.35),
+    );
     for (var i = 0; i < 5; i++) {
         let spot = spots[i];
-        let d = length((uv - sun - axis * spot.x) * vec2f(shape, 1.)) / spot.y;
-        let disc = (1. - smoothstep(0.86, 1., d)) * (0.35 + 0.65 * d * d);
-        c += mix(vec3f(0.16, 0.42, 1.25), vec3f(0.45, 0.55, 1.), spot.w) * disc * spot.z * 0.075;
+        let off = (uv - sun - axis * spot.x) * vec2f(shape, 1.);
+        let ang = atan2(off.y, off.x);
+        let hex = 0.90 + 0.10 * cos(ang * 6. + 0.3);
+        let d = length(off) / (spot.y * hex);
+        let disc = (1. - smoothstep(0.82, 1.0, d)) * (0.28 + 0.72 * d * d);
+        let rim = smoothstep(0.74, 0.92, d) * (1. - smoothstep(0.92, 1.0, d)) * 0.55;
+        c += tints[i] * (disc + rim) * spot.z * 0.115;
     }
     let to = (uv - sun) * vec2f(shape, 1.);
     let r = length(to);
-    c += vec3f(1., 0.78, 0.55) * exp(-r * 6.) * 0.20;
-    // Blue lines through the sun, a thin one and a soft one, and a ring around it.
-    c += vec3f(0.20, 0.48, 1.45) * exp(-abs(to.y) * 210.) * exp(-abs(to.x) * 1.0) * 0.85;
-    c += vec3f(0.10, 0.27, 1.0) * exp(-abs(to.y) * 26.) * exp(-abs(to.x) * 1.5) * 0.20;
-    c += vec3f(0.08, 0.24, 0.9) * exp(-pow((r - 0.42) * 15., 2.)) * 0.085;
-    c += vec3f(0.06, 0.17, 0.62) * exp(-r * 1.9) * 0.16;
+    // BF3 blinding solar core + wide atmospheric veiling glare.
+    c += vec3f(1.0, 0.86, 0.60) * exp(-r * 4.2) * 0.58;
+    c += vec3f(0.88, 0.74, 0.54) * exp(-r * 1.15) * 0.34;
+    // Razor-sharp electric cyan-blue horizontal anamorphic sun streak + soft wide secondary streak.
+    c += vec3f(0.12, 0.56, 1.85) * exp(-abs(to.y) * 230.) * exp(-abs(to.x) * 0.50) * 1.75;
+    c += vec3f(0.08, 0.36, 1.25) * exp(-abs(to.y) * 28.) * exp(-abs(to.x) * 0.85) * 0.42;
+    // Subtle diffraction halo ring around the sun.
+    c += vec3f(0.12, 0.42, 1.15) * exp(-pow((r - 0.38) * 16., 2.)) * 0.14;
     return c * s.lens.z;
 }
 
@@ -126,26 +149,30 @@ fn silver(p: vec2f) -> vec3f {
     return mix(vec3f(grains.y), grains, 0.28);
 }
 
-// Dust, smudges and drops on the glass, seen only against the light. Drawn once. Next to it the
-// grain of the film, one speck for each pixel.
+// BF3 dirty camera lens: out-of-focus circular dust bokeh rings, micro-specks, and soft diagonal smudges.
 @fragment fn dirt(in: Full) -> @location(0) vec4f {
     let uv = in.uv;
     let p = uv * vec2f(s.size.z / s.size.w, 1.);
     var sum = 0.;
-    for (var k = 0; k < 3; k++) {
-        let q = p * (4.5 + f32(k) * 5.5) + f32(k) * 17.;
+    for (var k = 0; k < 4; k++) {
+        let q = p * (3.8 + f32(k) * 5.2) + f32(k) * 19.3;
         let cell = floor(q);
         for (var i = 0; i < 4; i++) {
             let c = cell + vec2f(f32(i & 1), f32(i >> 1u)) - step(fract(q), vec2f(0.5));
-            let r = hash2(c + 3.7);
-            let z = hash2(c + 51.9);
-            let size = 0.10 + 0.34 * z.x * z.x;
+            let r = hash2(c + 3.7 + f32(k) * 11.);
+            let z = hash2(c + 51.9 + f32(k) * 7.);
+            let is_big = k < 2;
+            let size = select(0.08 + 0.22 * z.x * z.x, 0.16 + 0.32 * z.x * z.x, is_big);
             let d = length(q - c - r) / size;
-            sum += (1. - smoothstep(0.80, 1., d)) * (0.25 + 0.75 * smoothstep(0.2, 0.95, d)) * z.y * z.y * 0.55;
+            let fill = (1. - smoothstep(0.82, 1.0, d)) * (0.20 + 0.80 * smoothstep(0.28, 0.94, d));
+            let bokeh_ring = smoothstep(0.68, 0.88, d) * (1. - smoothstep(0.88, 1.0, d)) * select(0.35, 1.15, is_big);
+            sum += (fill * 0.62 + bokeh_ring) * z.y * z.y * select(0.45, 0.68, is_big);
         }
     }
-    let smear = puff(vec3f(p * vec2f(0.35, 0.8) + p.yx * 0.2, 0.7));
-    return vec4f((sum + smoothstep(0.45, 0.85, smear) * 0.38) * 0.4, silver(in.at.xy) * 0.4 + 0.5);
+    // Soft diagonal glass wipe smudges.
+    let diag = vec2f(p.x * 0.82 - p.y * 0.57, p.x * 0.57 + p.y * 0.82);
+    let smear = puff(vec3f(diag * vec2f(0.28, 0.95) + p.yx * 0.14, 0.7));
+    return vec4f((sum + smoothstep(0.44, 0.84, smear) * 0.48) * 0.48, silver(in.at.xy) * 0.4 + 0.5);
 }
 
 // Light from around the sun that gets past planes and mountains.
@@ -160,34 +187,49 @@ fn sunbeams(in: Full) -> vec3f {
         weight *= 0.96;
         at += way;
     }
-    return sum * vec3f(1., 0.80, 0.56) * s.extra.z * 0.62;
+    return sum * vec3f(1., 0.84, 0.62) * s.extra.z * 1.15;
 }
 
-// An anamorphic lens draws every bright light out to the sides, in blue.
+// BF3 razor-thin, buttery-smooth horizontal cyan-blue anamorphic lens streaks (warms slightly on heavy fire/explosions).
 @fragment fn streak(in: Full) -> @location(0) vec4f {
     let t = 1. / f32(textureDimensions(source).x);
     var c = vec3f(0.);
     for (var i = -32; i <= 32; i++) {
-        // Thinner and thinner, and nothing at all at the ends.
         let end = 1. - abs(f32(i)) / 33.;
-        c += max(tap(in.uv + vec2f(f32(i) * t * 2.6, 0.)) - 0.25, vec3f(0.)) * exp(-abs(f32(i)) * 0.085) * end * end;
+        let s_raw = tap(in.uv + vec2f((f32(i) * 2.1 + 0.5) * t, 0.));
+        let over = max(s_raw - 2.30, vec3f(0.));
+        c += over * exp(-abs(f32(i)) * 0.062) * end * end;
     }
-    return vec4f(dot(min(c, vec3f(60.)), vec3f(0.4)) * vec3f(0.08, 0.30, 1.15) * 0.030 + sunbeams(in), 1.);
+    let clamped = min(c, vec3f(65.));
+    let warm = smoothstep(1.15, 2.2, clamped.r / max(clamped.b, 0.05));
+    let tint = mix(vec3f(0.08, 0.48, 1.55), vec3f(0.82, 0.60, 1.18), warm * 0.38);
+    return vec4f(dot(clamped, vec3f(0.36)) * tint * 0.024 + sunbeams(in), 1.);
 }
 
-// The look of a war film: teal shadows, warm lights, hard contrast — tuned for winter snow & night clarity.
+// Battlefield 3 (Frostbite 2) signature grading: cold steel-blue/cyan-teal shadows, desaturated grit,
+// vivid scorched-orange fire preservation, warm bleached highlights, and punchy contrast across all maps.
 fn grade(color: vec3f) -> vec3f {
     let grey = dot(color, vec3f(0.2126, 0.7152, 0.0722));
-    var c = mix(vec3f(grey), color, select(0.92, 0.96, winter()));
-    let dark = 1. - smoothstep(0., 0.48, grey);
-    let light = smoothstep(0.32, 0.95, grey);
+    let warm_pop = smoothstep(0.08, 0.42, color.r - max(color.g * 0.55, color.b));
+    let sat = mix(select(0.68, 0.80, winter()), 1.22, warm_pop);
+    var c = mix(vec3f(grey), color, sat);
+    let dark = 1. - smoothstep(0.0, 0.54, grey);
+    let mid = smoothstep(0.08, 0.52, grey) * (1. - smoothstep(0.50, 0.92, grey));
+    let light = smoothstep(0.42, 0.98, grey);
     let night = s.zenith.w;
-    c *= mix(vec3f(1.), vec3f(0.78, 0.99, 1.14), dark * mix(0.72, 0.42, night));
-    let warm_tint = select(vec3f(1.08, 1.005, 0.89), vec3f(1.02, 1.01, 0.99), winter());
-    c *= mix(vec3f(1.), warm_tint, light * 0.78);
-    c += vec3f(0.0004, 0.0030, 0.0048) * dark;
-    let curve = c * c * (3. - 2. * c);
-    return mix(c, curve, mix(0.32, 0.18, night));
+    // Cold steel-blue / cyan-teal shadows.
+    c *= mix(vec3f(1.), vec3f(0.56, 0.94, 1.38), dark * mix(0.95, 0.62, night));
+    // Subtle cool steel-cyan midtone bias on non-fire pixels.
+    c *= mix(vec3f(1.), vec3f(0.86, 0.98, 1.12), mid * (1. - warm_pop * 0.90) * select(1.0, 0.72, winter()));
+    // Warm bleached amber-gold highlights (protected icy-white in winter).
+    let warm_tint = select(vec3f(1.18, 1.02, 0.80), vec3f(1.00, 1.03, 1.08), winter());
+    c *= mix(vec3f(1.), warm_tint, light * mix(0.90, 0.55, night));
+    // Subtle cool cyan-blue shadow toe lift.
+    c += vec3f(0.001, 0.011, 0.024) * dark * (1. - night * 0.76);
+    // Crisp Frostbite 2 black crush and punchy high-contrast S-curve.
+    let crushed = max((c - 0.018) / 0.982, vec3f(0.));
+    let curve = crushed * crushed * (3. - 2. * crushed);
+    return mix(crushed, curve, mix(0.56, 0.34, night));
 }
 
 // Which way drops of water on the lens bend the picture, how much light they take, and rim glint.
@@ -250,6 +292,7 @@ fn grain(at: vec2f) -> vec3f {
             uv += (vec2f(a, b) - 0.5) * near * hot.w;
         }
     }
+    var blast_split = vec2f(0.);
     for (var i = 0; i < 4; i++) {
         // Air pressed together bends light.
         let blast = s.blasts[i];
@@ -258,15 +301,25 @@ fn grain(at: vec2f) -> vec3f {
         let r = length(to);
         let x = (r - blast.z) / (0.012 + blast.z * 0.14);
         let ring = exp(-x * x) * blast.w;
-        uv -= to / max(r, 0.001) / flat_out * ring;
-        shade += ring * 5.;
+        let dir_b = to / max(r, 0.001) / flat_out;
+        uv -= dir_b * ring;
+        blast_split += dir_b * ring * 0.20;
+        shade += ring * 1.15;
     }
     let from_middle = in.uv - 0.5;
     let out_there = dot(from_middle, from_middle);
-    // Clean, razor-sharp optics in calm cruise; dramatic chromatic split & radial smear under boost, high speed, or shockwaves.
-    let stress = 0.28 + 1.15 * s.mood.z + 1.0 * s.mood.y + 2.8 * s.mood.w;
-    let split = from_middle * (0.0012 + 0.030 * out_there) * stress;
-    let smear = from_middle * 0.085 * s.mood.z * smoothstep(0.1, 0.7, sqrt(out_there));
+    // Camera rotational + translational velocity motion blur via previous-frame reprojection.
+    let dir_now = ray(uv);
+    let prev_clip = s.prev_view * vec4f(dir_now * 400. + s.cam_vel.yzw, 1.);
+    var vel = vec2f(0.);
+    if prev_clip.w > 0.1 {
+        let prev_uv = prev_clip.xy / prev_clip.w * vec2f(0.5, -0.5) + 0.5;
+        vel = clamp((uv - prev_uv) * 0.42, vec2f(-0.028), vec2f(0.028)) * s.quality.y;
+    }
+    // BF3 optics: crisp center with subtle corner chromatic fringe, strong suppression/shock split.
+    let stress = 0.28 + 1.25 * s.mood.z + 1.25 * s.mood.y + 2.0 * s.mood.w;
+    let split = from_middle * (0.0012 + 0.030 * out_there) * stress + blast_split;
+    let smear = from_middle * (0.085 * s.mood.z + 0.012 * s.mood.w) * smoothstep(0.14, 0.74, sqrt(out_there)) + vel;
     let apart = length((split * 2. + smear) * s.size.zw);
     var c = vec3f(0.);
     if apart < 1.25 {
@@ -290,18 +343,22 @@ fn grain(at: vec2f) -> vec3f {
         c += (s.dim.rgb * 0.6 + BOLT * s.core.w * 1.4 + s.sunlight.rgb * 0.15) * drop_rim * 0.45;
     }
     let soft = glow(uv);
-    c += soft * 0.17;
-    c += textureSampleLevel(streaks, once, in.uv, 0.).rgb;
-    let shine = flare(in.uv);
+    c += soft * mix(0.24, 0.34, s.zenith.w);
+    c += textureSampleLevel(streaks, once, in.uv, 0.).rgb * select(1.0, 0.75, winter());
+    let shine = flare(in.uv) * select(1.0, 0.80, winter());
     let sun_near = exp(-length((in.uv - s.lens.xy) * vec2f(s.size.z / s.size.w, 1.)) * 2.1) * s.lens.z;
-    c += textureSampleLevel(dust, once, in.uv, 0.).r * 2.5 * (min(soft, vec3f(5.)) * 0.20 + vec3f(0.72, 0.82, 1.05) * sun_near * 0.42);
+    let dirt_val = textureSampleLevel(dust, once, in.uv, 0.).r;
+    let dirt_scale = select(1.85, 1.20, winter());
+    c += dirt_val * dirt_scale * (min(soft, vec3f(6.5)) * 0.34 + vec3f(0.90, 0.94, 1.12) * sun_near * 0.68);
     c += shine;
-    c *= 1. + s.extra.w;
+    c *= vec3f(1.) + vec3f(1.08, 0.84, 0.58) * s.extra.w;
+    c += vec3f(0.10, 0.036, 0.008) * s.extra.w * s.extra.w;
 
-    c = grade(film(c * 0.88 * s.dim.w * textureLoad(pupil, vec2i(0), 0).r));
+    c = grade(film(c * 0.96 * s.dim.w * textureLoad(pupil, vec2i(0), 0).r));
     let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     let edge = length(from_middle * vec2f(1.05, 1.));
-    c *= 1. - smoothstep(0.36, 0.95, edge) * 0.58;
+    let vig = (0.56 + 0.28 * s.mood.w) * smoothstep(0.26, 0.94, edge);
+    c *= 1. - vig;
     // Positive-G grey-out -> closing peripheral tunnel -> pitch-black G-LOC blackout.
     let g_fade = clamp(s.mood.x, 0., 1.);
     let tunnel = smoothstep(0.76 - g_fade * 0.78, 1.02 - g_fade * 0.56, edge * 1.28);
@@ -313,7 +370,7 @@ fn grain(at: vec2f) -> vec3f {
     let red_edge = smoothstep(0.24 - r_fade * 0.22, 0.95, edge);
     c = mix(c, vec3f(0.58, 0.018, 0.008), clamp(r_fade * (0.28 + 0.72 * red_edge), 0., 0.78));
     let now = dot(c, vec3f(0.2126, 0.7152, 0.0722));
-    // Strongest in dark greys, little of it in bright light.
-    c += grain(in.at.xy) * 0.045 * sqrt(max(c, vec3f(0.0006))) * (1. - 0.62 * smoothstep(0.1, 0.9, now)) * (1. + 0.5 * s.mood.w);
+    // Strongest in dark greys, boosted under blast shock/suppression.
+    c += grain(in.at.xy) * 0.044 * sqrt(max(c, vec3f(0.0006))) * (1. - 0.55 * smoothstep(0.15, 0.9, now)) * (1. + 1.1 * s.mood.w);
     return vec4f(max(c, vec3f(0.)), 1.);
 }

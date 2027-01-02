@@ -9,7 +9,7 @@ use dogfight_rules::message::{Mode, Stage, Winner, doing};
 use dogfight_rules::{EDGE, Random, gun, lead, smooth};
 use glam::{Vec3, vec3};
 
-use crate::desk::Near;
+use crate::desk::{NEARS, Near};
 use crate::game::Game;
 use crate::scenery;
 use crate::sound::{Cue, Say};
@@ -91,12 +91,17 @@ impl Game {
     /// An explosion pushes, dazzles and deafens those who are close.
     pub fn felt(&mut self, at: Vec3, size: f32) {
         let far = at.distance(self.camera.view.eye);
-        let near = smooth(620. * size, 25., far);
-        self.camera.shake.shock(near * 0.95);
-        self.battle.flash = self.battle.flash.max(near * near * 0.9);
-        self.battle.deaf = self.battle.deaf.max(smooth(0.35, 1., near));
-        if near > 0.1 {
-            self.sounds.play(Cue::Deep, near);
+        let near = smooth(1500. * size, 30., far);
+        let looking = (at - self.camera.view.eye)
+            .normalize_or(self.camera.view.forward)
+            .dot(self.camera.view.forward)
+            .clamp(0., 1.);
+        self.camera.shake.shock(near * 1.0);
+        self.camera.punch(near * 0.16);
+        self.battle.flash = self.battle.flash.max((near * near * (0.40 + 0.65 * looking) * 0.62).min(0.72));
+        self.battle.deaf = self.battle.deaf.max(smooth(0.32, 1., near));
+        if near > 0.08 {
+            self.sounds.play(Cue::Deep, (near * 1.45).min(1.5));
         }
     }
 
@@ -118,8 +123,12 @@ impl Game {
     pub fn happen(&mut self, seconds: f32) {
         let flying = self.aboard();
         for (at, size) in std::mem::take(&mut self.effects.bangs) {
-            self.sounds.play_at(Cue::Crack, 1.7 * size, at, &self.camera.view);
-            self.felt(at, size * 0.7);
+            self.sounds.play_at(Cue::Crack, 1.8 * size, at, &self.camera.view);
+            if size >= 0.45 {
+                self.sounds.play_at(Cue::Boom, 1.25 * size, at, &self.camera.view);
+                self.sounds.play_at(Cue::Far, 1.4 * size, at, &self.camera.view);
+            }
+            self.felt(at, size * 0.95);
         }
         self.sounds.voices = self.prefs.voices;
         self.battle.clouds.retain_mut(|cloud| cloud.step(seconds));
@@ -137,7 +146,24 @@ impl Game {
             self.tower_watch();
         } else {
             self.sounds.body(0., 0., 0., self.battle.deaf);
+            self.sounds.aero(0., 0., 0., 0., 0.);
         }
+        // Update acoustic perspective, terrain-aware valley reverb, storm rain, and low-AGL rush.
+        let eye = self.camera.view.eye;
+        let ground = self.gfx.land.surface(eye);
+        let agl = (eye.y - ground).max(0.);
+        let inside = f32::from(u8::from(self.inside()));
+        let ride = f32::from(u8::from(self.ride.is_some()));
+        let slowmo = f32::from(u8::from(self.replay.plays()));
+        // Stronger canyon/mountain reflections when flying low near terrain, open at high altitude.
+        let reverb = (0.24 + 0.72 * smooth(1600., 80., agl)).clamp(0.2, 0.96);
+        let rain_raw = self.gfx.air.rim.w * smooth(2100., 1600., eye.y);
+        let ground_rush = if flying && self.ride.is_none() {
+            smooth(48., 6., agl) * smooth(75., 240., self.flight.speed())
+        } else {
+            0.
+        };
+        self.sounds.environment(inside, ride, slowmo, reverb, rain_raw, ground_rush);
         let battle = &mut self.battle;
         battle.deaf *= (-0.7 * seconds).exp();
         battle.wet *= (-0.45 * seconds).exp();
@@ -207,7 +233,7 @@ impl Game {
         let planes = planes.map(|p| (u32::from(p.slot), p.at, p.velocity, p.doing & doing::BOOST != 0));
         let missiles = missiles.iter().filter(|m| m.from != self.me);
         let missiles = missiles.map(|m| (u32::from(m.id) + 1000, m.at, m.velocity, true));
-        let mut nears = [Near { rate: 1., ..Near::default() }; 2];
+        let mut nears = [Near::default(); NEARS];
         let mut now = HashMap::new();
         let mut rush = Vec::new();
         for (key, at, velocity, loud) in planes.chain(missiles) {
@@ -222,11 +248,25 @@ impl Game {
             if closing && !closer && far < 130. && relative.length() > 90. {
                 rush.push((pan, smooth(130., 15., far)));
             }
-            let near = &mut nears[usize::from(key >= 1000)];
-            let hears = if loud { 1. } else { 0.6 } / (1. + (far / 70.).powf(1.6));
-            if hears > near.loud {
-                let away = relative.dot(apart) / far;
-                *near = Near { loud: hears, pan: pan * 0.8, rate: (343. / (343. + away).max(120.)).clamp(0.5, 2.2) };
+            let is_missile = key >= 1000;
+            let hears = if loud { 1. } else { 0.62 } / (1. + (far / 85.).powf(1.55));
+            let away = relative.dot(apart) / far;
+            let cand = Near {
+                loud: hears,
+                pan: pan * 0.85,
+                rate: (343. / (343. + away).max(115.)).clamp(0.45, 2.3),
+                open: (1.15 / (1. + far / 260.)).clamp(0.04, 1.),
+                boost: if loud && !is_missile { 1. } else { 0. },
+                missile: is_missile,
+            };
+            // Keep the 3 loudest nearby aircraft in slots 0..3 and the loudest missile in slot 3.
+            let slot = if is_missile {
+                NEARS - 1
+            } else {
+                (0..NEARS - 1).min_by(|&a, &b| nears[a].loud.total_cmp(&nears[b].loud)).unwrap_or(0)
+            };
+            if cand.loud > nears[slot].loud {
+                nears[slot] = cand;
             }
         }
         self.battle.passing = now;
@@ -311,7 +351,7 @@ impl Game {
         if self.planes.iter().any(|p| behind(&p)) {
             self.sounds.say(Say::Six, now);
         }
-        if self.stick.boost && self.fuel < 2. {
+        if self.fuel < crate::game::FUEL * 0.20 && self.refueling.is_none() {
             self.sounds.say(Say::FuelLow, now);
         }
         if self.leaving() {

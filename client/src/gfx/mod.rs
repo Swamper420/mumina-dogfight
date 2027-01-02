@@ -4,17 +4,19 @@
 pub mod air;
 pub mod assets;
 mod fittings;
+mod foliage;
 mod land;
 mod mist;
 mod pipes;
 mod plating;
+mod roads;
 mod targets;
 pub mod text;
 pub mod ui;
 
 use bytemuck::{Pod, Zeroable};
 use dogfight_rules::land::{Land, Map};
-use dogfight_rules::message::Sky;
+use dogfight_rules::message::{Season, Sky};
 use dogfight_rules::smooth;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
 use mumina_arcade_sdk::gpu::{self, Canvas};
@@ -25,14 +27,19 @@ use assets::{Model, PARTS, Part};
 use land::Pieces;
 pub use mist::Stir;
 use mist::{Drift, MOST_STIRS, Stirred};
-use pipes::{MOST_WOODS, Pipes, WIDE_SHADOW_SIDE};
+use pipes::{
+    LAMP_FACE_STRIDE, LAMP_SHADOW_COLS, LAMP_SHADOW_FACE, LAMP_SHADOWS, MOST_GRASS, MOST_WOODS, Pipes, WIDE_SHADOW_SIDE,
+};
 use targets::Targets;
 
 const NEAR: f32 = 0.6;
-const MOST_THINGS: usize = 1536;
-const MOST_DOTS: usize = 8192;
-const MOST_BEAMS: usize = 6144;
+/// Near clip plane for omnidirectional point-light shadow maps (matches `common.wgsl`).
+const LAMP_NEAR: f32 = 2.0;
+const MOST_THINGS: usize = 4600;
+const MOST_DOTS: usize = 16384;
+const MOST_BEAMS: usize = 12288;
 const MOST_FOGS: usize = 48;
+pub const MOST_DECALS: usize = 256;
 const MOST_INK: usize = 120_000;
 
 /// Where the camera is and looks.
@@ -81,12 +88,12 @@ struct Scene {
     mood: Vec4,
     lens: Vec4,
     blasts: [Vec4; 4],
-    lamps: [Vec4; 8],
+    lamps: [Vec4; 32],
     extra: Vec4,
     heat: [Vec4; 2],
     air: Air,
     wide: Mat4,
-    scorch: [Vec4; 8],
+    scorch: [Vec4; 16],
     field: Vec4,
     bases: [Vec4; 2],
     flags: Vec4,
@@ -94,6 +101,22 @@ struct Scene {
     drift: Vec4,
     shift: Vec4,
     stirs: [Vec4; MOST_STIRS * 2],
+    /// Previous frame view matrix for per-pixel velocity motion blur.
+    prev_view: Mat4,
+    /// x: active decal count, yzw: camera eye delta since previous frame.
+    cam_vel: Vec4,
+}
+
+/// One persistent world-space deferred decal (projected onto terrain, buildings, bridges & carriers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Decal {
+    /// World xyz + radius in w.
+    pub pos_radius: [f32; 4],
+    /// Surface normal xyz + kind in w (0 = crater/scorch, 1 = blast/bullet soot, 2 = oil/fuel burn).
+    pub normal_kind: [f32; 4],
+    /// Age (s), ember glow (0..1), seed, unused.
+    pub meta: [f32; 4],
 }
 
 /// One copy of a model.
@@ -227,6 +250,10 @@ pub struct Shot<'a> {
     pub heat: [Option<Bend>; 2],
     /// Burnt ground: x and z, radius, and how much of it still glows.
     pub scorches: &'a [Vec4],
+    /// Up to 256 world-space deferred decals (terrain + structures).
+    pub decals: &'a [Decal],
+    /// Optional secondary camera for live render-to-texture portal view.
+    pub portal_view: Option<View>,
     pub ink: &'a [ui::Ink],
 }
 
@@ -258,6 +285,9 @@ pub struct Gfx {
     mist: Stirred,
     pieces: Pieces,
     pub land: Land,
+    cratered: bool,
+    prev_view: Mat4,
+    prev_eye: Vec3,
     pub models: Vec<Model>,
     pub parts: Vec<[Part; PARTS]>,
     /// The first town and from where to look at it, for pictures.
@@ -280,12 +310,15 @@ impl Gfx {
             canvas,
             screen: start.screen,
             quality,
-            sky: Sky::Day,
-            air: Air::of(Sky::Day),
+            sky: Sky::DAY,
+            air: Air::of(Sky::DAY, Map::default().layout().latitude),
             pipes,
             targets,
             mist,
             land,
+            cratered: false,
+            prev_view: Mat4::IDENTITY,
+            prev_eye: Vec3::ZERO,
             models,
             parts,
             #[cfg(feature = "demo")]
@@ -308,12 +341,36 @@ impl Gfx {
     /// Only the terrain textures change. Reuse the pipelines, render targets and models.
     pub fn set_map(&mut self, map: Map, sky: Sky) {
         self.land = map.detailed();
+        self.cratered = false;
         self.pieces = Pieces::new(&self.land);
         self.sky = sky;
-        self.air = Air::of(sky);
-        self.pipes.replace_land(&self.queue, &self.land);
-        self.mist.settle(&self.queue, &self.land);
-        self.pipes.shine(&self.queue, &self.land, sky, self.air.sun.truncate());
+        self.air = Air::of(sky, self.land.map.layout().latitude);
+        self.pipes.replace_land(&self.device, &self.queue, &self.land);
+        self.pipes.set_summer(&self.device, &self.queue, map);
+        self.mist.settle(&self.device, &self.queue, &self.land);
+        self.pipes.shine(&self.device, &self.queue, &self.land, sky, self.air.sun.truncate());
+        self.pipes.update_env_map(&self.device, &self.queue, &self.air, sky.season());
+    }
+
+    /// Carve a blast crater into the live terrain heightfield and sub-upload deformed heights,
+    /// recomputed Sobel normals, and blast-cleared forest cover to the GPU.
+    pub fn crater(&mut self, at: Vec3, radius: f32, depth: f32) {
+        if let Some((x0, z0, x1, z1)) = self.land.crater(at.x, at.z, radius, depth) {
+            self.cratered = true;
+            self.pieces.update_region(&self.land, x0, z0, x1, z1);
+            self.pipes.update_land_region(&self.device, &self.queue, &self.land, (x0, z0, x1, z1), at, radius);
+        }
+    }
+
+    /// Restore untouched map terrain between rounds if any craters were carved.
+    pub fn reset_land(&mut self) {
+        if !self.cratered {
+            return;
+        }
+        self.land = self.land.map.detailed();
+        self.cratered = false;
+        self.pieces = Pieces::new(&self.land);
+        self.pipes.replace_land(&self.device, &self.queue, &self.land);
     }
 
     pub fn sky(&self) -> Sky {
@@ -326,8 +383,9 @@ impl Gfx {
             return;
         }
         self.sky = sky;
-        self.air = Air::of(sky);
-        self.pipes.shine(&self.queue, &self.land, sky, self.air.sun.truncate());
+        self.air = Air::of(sky, self.land.map.layout().latitude);
+        self.pipes.shine(&self.device, &self.queue, &self.land, sky, self.air.sun.truncate());
+        self.pipes.update_env_map(&self.device, &self.queue, &self.air, sky.season());
     }
 
     pub fn resize(&mut self, screen: Screen) {
@@ -355,14 +413,14 @@ impl Gfx {
         for (to, blast) in blasts.iter_mut().zip(shot.blasts.iter().rev()) {
             *to = on_screen(blast);
         }
-        let mut lamps = [Vec4::ZERO; 8];
+        let mut lamps = [Vec4::ZERO; 32];
         for (to, lamp) in lamps.as_chunks_mut::<2>().0.iter_mut().zip(shot.lamps.iter()) {
             *to = [(lamp.at - view.eye).extend(lamp.reach), lamp.color.extend(0.)];
         }
         let mut marks: Vec<Vec4> =
             shot.scorches.iter().map(|m| *m - Vec4::new(view.eye.x, view.eye.z, 0., 0.)).collect();
         marks.sort_by(|a, b| a.truncate().truncate().length().total_cmp(&b.truncate().truncate().length()));
-        let mut scorch = [Vec4::ZERO; 8];
+        let mut scorch = [Vec4::ZERO; 16];
         scorch.iter_mut().zip(marks).for_each(|(to, mark)| *to = mark);
         let mut air = self.air;
         air.dim.w *= 1. - shot.mood.stop;
@@ -388,19 +446,29 @@ impl Gfx {
         let touch = self.screen.touch;
         let quality = self.quality;
         let steps = quality.pick([18., 26., 36., 64.]);
-        let trees = quality.pick([550., 1050., 1800., 2500.]) * if touch { 0.6 } else { 1. };
+        let trees = quality.pick([1100., 2100., 3600., 5200.]) * if touch { 0.65 } else { 1. };
         let layout = self.land.map.layout();
         let flag = |on: bool| f32::from(u8::from(on));
+        let lamp_shadow_count = self.lamp_shadow_count(shot.lamps.len());
         Scene {
             field: Vec4::new(layout.field.x, layout.field.z, layout.field_turn, layout.size),
             bases: [0, 1].map(|i| Vec4::new(layout.bases[i].x, layout.bases[i].z, layout.turns[i], 0.)),
             flags: Vec4::new(
                 flag(self.land.map != Map::Island),
                 flag(layout.carriers),
-                flag(self.sky == Sky::Winter),
+                match self.sky.season() {
+                    Season::Winter => 1.,
+                    Season::Autumn => 0.5,
+                    _ => 0.,
+                },
                 flag(self.corners()),
             ),
-            sight: Vec4::new(self.targets.blink(shot.seconds), quality.pick([4., 7., 12., 20.]), 0., 0.),
+            sight: Vec4::new(
+                self.targets.blink(shot.seconds),
+                quality.pick([4., 7., 12., 20.]),
+                lamp_shadow_count as f32,
+                0.,
+            ),
             view: matrix,
             back: matrix.inverse(),
             shade,
@@ -412,7 +480,7 @@ impl Gfx {
             lens: Vec4::new(sun.x, sun.y, shows, view.fov / inner.y),
             blasts,
             lamps,
-            extra: Vec4::new(shot.mood.wet, shot.lamps.len().min(4) as f32, beams, shot.mood.flash),
+            extra: Vec4::new(shot.mood.wet, shot.lamps.len().min(16) as f32, beams, shot.mood.flash),
             heat: shot.heat.map(|bend| bend.as_ref().map_or(Vec4::ZERO, on_screen)),
             air,
             wide: self.wide_shade(&view),
@@ -420,7 +488,31 @@ impl Gfx {
             drift: drift.drift,
             shift: drift.shift,
             stirs: drift.stirs,
+            prev_view: self.prev_view,
+            cam_vel: {
+                let delta = view.eye - self.prev_eye;
+                let clamped = if delta.length() > 120. { Vec3::ZERO } else { delta };
+                Vec4::new(shot.decals.len().min(MOST_DECALS) as f32, clamped.x, clamped.y, clamped.z)
+            },
         }
+    }
+
+    /// How many top-weighted dynamic lamps cast omnidirectional geometric shadows this frame.
+    fn lamp_shadow_count(&self, available: usize) -> usize {
+        let budget = if self.screen.touch {
+            match self.quality.0 {
+                0 | 1 => 0,
+                2 => 1,
+                _ => LAMP_SHADOWS,
+            }
+        } else {
+            match self.quality.0 {
+                0 => 0,
+                1 => 1,
+                _ => LAMP_SHADOWS,
+            }
+        };
+        available.min(budget)
     }
 
     /// The sun looks at what is on the ground ahead of the eye. Moves in whole points of the shadow
@@ -446,9 +538,9 @@ impl Gfx {
         shot.lamps.sort_by(|a, b| b.weight(eye).total_cmp(&a.weight(eye)));
         let (moves, drift) = self.mist.step(eye, shot.wind, shot.seconds, self.air.mist.y, shot.stirs);
         let scene = self.scene(shot, drift);
-        self.pieces.reach = self.quality.pick([560., 840., 1220., 1680.]);
+        self.pieces.reach = self.quality.pick([850., 1300., 1950., 2700.]);
         let pieces = self.pieces.choose(&shot.view);
-        let close = self.quality.pick([0., 180., 300., 440.]) * if scene.quality.w > 0.5 { 0.6 } else { 1. };
+        let close = self.quality.pick([0., 260., 460., 680.]) * if scene.quality.w > 0.5 { 0.65 } else { 1. };
         let (mut woods, starts) = if eye.y - self.land.surface(eye) < scene.quality.z {
             self.pieces.woods(&shot.view, close, scene.quality.z)
         } else {
@@ -460,6 +552,58 @@ impl Gfx {
         let shades = if shady { self.pieces.shades(&shot.view, shot_middle(&shot.view)) } else { Vec::new() };
         let [near, far] = starts.map(|start| start.min(woods.len()) as u32);
 
+        // Two-tier camera-centered world-snapped 16x16-cell patches of close-up flora:
+        // Tier 0 (Hero Ring, spacing 0.55 m -> 8.8 m patches) and Tier 1 (Mid Carpet, spacing 1.15 m -> 18.4 m patches).
+        let mut grass_patches: Vec<[f32; 4]> = Vec::new();
+        let grass_agl = eye.y - self.land.surface(eye);
+        if self.quality.0 > 0 && grass_agl < 220. {
+            const CELLS: f32 = 16.;
+            let touch_scale = if scene.quality.w > 0.5 { 0.72 } else { 1. };
+            let half_map = self.land.map.layout().size * 0.5;
+            let eye_xz = vec2(eye.x, eye.z);
+            let mut emit_tier = |spacing: f32, outer_r: f32, inner_skip: f32, encoded_w: f32| {
+                let span = CELLS * spacing;
+                let half_diag = span * 0.71;
+                let around = (outer_r / span).ceil() as i32;
+                let center_cell = (eye_xz / span).floor();
+                for j in -around..=around {
+                    for i in -around..=around {
+                        if grass_patches.len() >= MOST_GRASS {
+                            return;
+                        }
+                        let block = center_cell + vec2(i as f32, j as f32);
+                        let center_xz = (block + 0.5) * span;
+                        if center_xz.x.abs() > half_map || center_xz.y.abs() > half_map {
+                            continue;
+                        }
+                        let dist = center_xz.distance(eye_xz);
+                        if dist - half_diag > outer_r {
+                            continue;
+                        }
+                        if inner_skip > 0. && dist + half_diag < inner_skip {
+                            continue;
+                        }
+                        let h = self.land.ground(center_xz.x, center_xz.y);
+                        let center = vec3(center_xz.x, h.max(0.), center_xz.y);
+                        if !shot.view.sees(center, span * 0.95) {
+                            continue;
+                        }
+                        grass_patches.push([block.x * CELLS, block.y * CELLS, spacing, encoded_w]);
+                    }
+                }
+            };
+            if self.quality.0 >= 2 {
+                let t0_radius = 48. * touch_scale;
+                let t0_inner_fade = t0_radius * (32. / 48.);
+                emit_tier(0.55, t0_radius, 0., t0_radius);
+                let t1_radius = self.quality.pick([0., 96., 128., 155.]) * touch_scale;
+                emit_tier(1.15, t1_radius, t0_inner_fade, -t1_radius);
+            } else {
+                let t1_radius = 96. * touch_scale;
+                emit_tier(1.15, t1_radius, 0., t1_radius);
+            }
+        }
+
         let mut casters = shot.things.clone();
         casters.retain(|(model, t)| {
             *model != assets::COCKPIT && {
@@ -468,6 +612,68 @@ impl Gfx {
             }
         });
         let (casters, shaded) = in_runs(&mut casters, eye);
+
+        // Build per-lamp omnidirectional shadow casters and 6 cubemap face matrices for the top lamps.
+        let lamp_shadow_count = self.lamp_shadow_count(shot.lamps.len());
+        let mut lamp_caster_buf: Vec<Thing> = Vec::new();
+        let mut lamp_runs: Vec<Vec<Run>> = Vec::with_capacity(lamp_shadow_count);
+        let mut lamp_face_bytes = [0u8; LAMP_SHADOWS * 6 * LAMP_FACE_STRIDE];
+        for (li, lamp) in shot.lamps.iter().take(lamp_shadow_count).enumerate() {
+            let lamp_near = lamp.at - eye;
+            let far = lamp.reach.max(LAMP_NEAR + 1.);
+            for face in 0..6 {
+                let mat = lamp_face_matrix(lamp_near, face, LAMP_NEAR, far);
+                let slot = li * 6 + face;
+                let start = slot * LAMP_FACE_STRIDE;
+                lamp_face_bytes[start..start + 64].copy_from_slice(bytemuck::bytes_of(&mat));
+            }
+            let base = lamp_caster_buf.len() as u32;
+            let remaining = MOST_THINGS.saturating_sub(lamp_caster_buf.len());
+            if remaining == 0 {
+                lamp_runs.push(Vec::new());
+                continue;
+            }
+            let mut per_lamp: Vec<(usize, Thing)> = shot
+                .things
+                .iter()
+                .filter(|(m, t)| {
+                    *m != assets::COCKPIT && *m != assets::PORTAL_DISC && {
+                        let d2 = t.at.distance_squared(lamp.at);
+                        let r = t.stretch.length() * 1.5;
+                        let max_d = far + r;
+                        // Skip the lamp's own tiny missile/emitter right at its origin.
+                        d2 > 2.25 && d2 < max_d * max_d
+                    }
+                })
+                .copied()
+                .collect();
+            let (mut things_for_lamp, mut runs_for_lamp) = in_runs(&mut per_lamp, eye);
+            if things_for_lamp.len() > remaining {
+                things_for_lamp.truncate(remaining);
+                runs_for_lamp.retain_mut(|(_, from, to)| {
+                    *from = (*from).min(remaining as u32);
+                    *to = (*to).min(remaining as u32);
+                    *from < *to
+                });
+            }
+            for (_, from, to) in &mut runs_for_lamp {
+                *from += base;
+                *to += base;
+            }
+            lamp_caster_buf.extend(things_for_lamp);
+            lamp_runs.push(runs_for_lamp);
+        }
+        let mut p_things_src = if let Some(pview) = shot.portal_view {
+            shot.things
+                .iter()
+                .filter(|(m, t)| {
+                    *m != assets::COCKPIT && *m != assets::PORTAL_DISC && pview.sees(t.at, t.stretch.length())
+                })
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
         shot.things.retain(|(m, t)| {
             let reach = if *m >= assets::PART_BASE { t.stretch.length() * 1.5 } else { t.stretch.length() };
             shot.view.sees(t.at, reach)
@@ -481,18 +687,75 @@ impl Gfx {
         let fogs = &shot.fogs[..shot.fogs.len().min(MOST_FOGS)];
         let ink = &shot.ink[..shot.ink.len().min(MOST_INK) / 3 * 3];
 
+        let decals = &shot.decals[..shot.decals.len().min(MOST_DECALS)];
         let pipes = &self.pipes;
         let fill = |buffer: &wgpu::Buffer, bytes: &[u8]| {
-            if !bytes.is_empty() {
-                self.queue.write_buffer(buffer, 0, bytes);
-            }
+            pipes::write_buffer(&self.device, &self.queue, buffer, 0, bytes);
         };
+        fill(&pipes.decals, bytemuck::cast_slice(decals));
+
+        // Optional live planar render-to-texture pass for active destination portal view.
+        if let Some(pview) = shot.portal_view {
+            let p_mat = pview.matrix();
+            let mut p_scene = scene;
+            p_scene.view = p_mat;
+            p_scene.back = p_mat.inverse();
+            p_scene.eye = pview.eye.extend(shot.seconds);
+            p_scene.forward = pview.forward.extend(NEAR);
+            p_scene.size = Vec4::new(512., 512., 512., 512.);
+            let p_pieces = self.pieces.choose(&pview);
+            let (p_things, p_runs) = in_runs(&mut p_things_src, pview.eye);
+            fill(&pipes.scene, bytemuck::bytes_of(&p_scene));
+            fill(&pipes.pieces, bytemuck::cast_slice(&p_pieces));
+            fill(&pipes.things, bytemuck::cast_slice(&p_things));
+            let mut p_enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let color = (&pipes.portal_color, Some(&pipes.portal_resolved), Some(wgpu::Color::BLACK));
+                let mut pass = targets::pass(&mut p_enc, &[color], Some((&pipes.portal_depth, Some(0.))));
+                pass.set_bind_group(0, &pipes.scene_group, &[]);
+                pass.set_bind_group(1, &pipes.portal_ibl_group, &[]);
+                pass.set_pipeline(&pipes.model);
+                pass.set_vertex_buffer(0, pipes.corners.slice(..));
+                pass.set_vertex_buffer(1, pipes.things.slice(..));
+                for (model, from, to) in &p_runs {
+                    let (first, count) = if let Some(m) = self.models.get(*model) {
+                        (m.first, m.count)
+                    } else {
+                        let rel = *model - assets::PART_BASE;
+                        let part = self.parts[rel / PARTS][rel % PARTS];
+                        (part.first, part.count)
+                    };
+                    if count > 0 {
+                        pass.draw(first..first + count, *from..*to);
+                    }
+                }
+                pass.set_bind_group(1, pipes.terrain_group(), &[]);
+                pass.set_pipeline(&pipes.land);
+                pass.set_vertex_buffer(0, pipes.grid.slice(..));
+                pass.set_vertex_buffer(1, pipes.pieces.slice(..));
+                pass.set_index_buffer(pipes.grid_order.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..32 * 32 * 6, 0, 0..p_pieces.len() as u32);
+                pass.set_pipeline(&pipes.sea);
+                pass.set_vertex_buffer(0, pipes.sea_grid.slice(..));
+                pass.set_index_buffer(pipes.sea_order.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..pipes.sea_indices, 0, 0..1);
+                pass.set_pipeline(&pipes.sky);
+                pass.draw(0..3, 0..1);
+            }
+            self.queue.submit([p_enc.finish()]);
+        }
+
         fill(&pipes.scene, bytemuck::bytes_of(&scene));
         fill(&pipes.woods, bytemuck::cast_slice(&woods));
+        fill(&pipes.grass_patches, bytemuck::cast_slice(&grass_patches));
         fill(&pipes.shades, bytemuck::cast_slice(&shades));
         fill(&pipes.pieces, bytemuck::cast_slice(&pieces));
         fill(&pipes.things, bytemuck::cast_slice(&things));
         fill(&pipes.casters, bytemuck::cast_slice(&casters));
+        if lamp_shadow_count > 0 {
+            fill(&pipes.lamp_faces, &lamp_face_bytes[..lamp_shadow_count * 6 * LAMP_FACE_STRIDE]);
+            fill(&pipes.lamp_casters, bytemuck::cast_slice(&lamp_caster_buf));
+        }
         fill(&pipes.dots, bytemuck::cast_slice(dots));
         fill(&pipes.beams, bytemuck::cast_slice(beams));
         fill(&pipes.fogs, bytemuck::cast_slice(fogs));
@@ -547,15 +810,38 @@ impl Gfx {
                 pass.set_pipeline(&pipes.trees_wide);
                 pass.set_bind_group(0, &pipes.cast_group, &[]);
                 pass.set_vertex_buffer(0, pipes.shades.slice(..));
-                pass.draw(0..12 * 16 * 16, 0..shades.len() as u32);
+                let corners = if self.land.map == Map::Island { 12 } else { 24 };
+                pass.draw(0..corners * 16 * 16, 0..shades.len() as u32);
+            }
+        }
+        if lamp_shadow_count > 0 {
+            let mut pass = targets::pass(&mut encoder, &[], Some((&pipes.lamp_shadow_view, Some(1.))));
+            pass.set_pipeline(&pipes.shade_lamp);
+            let face_px = LAMP_SHADOW_FACE;
+            let face_f = face_px as f32;
+            for (li, runs_for_lamp) in lamp_runs.iter().enumerate() {
+                if runs_for_lamp.is_empty() {
+                    continue;
+                }
+                for face in 0..6u32 {
+                    let slot = li as u32 * 6 + face;
+                    let tx = (slot % LAMP_SHADOW_COLS) * face_px;
+                    let ty = (slot / LAMP_SHADOW_COLS) * face_px;
+                    pass.set_viewport(tx as f32, ty as f32, face_f, face_f, 0., 1.);
+                    pass.set_scissor_rect(tx, ty, face_px, face_px);
+                    pass.set_bind_group(0, &pipes.lamp_shade_group, &[slot * LAMP_FACE_STRIDE as u32]);
+                    models(&mut pass, &pipes.lamp_casters, runs_for_lamp, true);
+                }
             }
         }
         {
             let color = (&targets.color, None, Some(wgpu::Color::BLACK));
             let mut pass = targets::pass(&mut encoder, &[color], Some((&targets.depth, Some(0.))));
             pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_bind_group(1, &pipes.ibl_group, &[]);
             pass.set_pipeline(&pipes.model);
             models(&mut pass, &pipes.things, &runs, false);
+            pass.set_bind_group(1, pipes.terrain_group(), &[]);
             pass.set_pipeline(&pipes.land);
             pass.set_vertex_buffer(0, pipes.grid.slice(..));
             pass.set_vertex_buffer(1, pipes.pieces.slice(..));
@@ -566,12 +852,21 @@ impl Gfx {
                 pass.set_pipeline(&pipes.trees);
                 pass.set_vertex_buffer(0, pipes.woods.slice(..));
                 // Corners of one tree, as in `trees.wgsl`.
-                pass.draw(0..(6 * 8 * 3 + 9) * TREES, 0..near);
+                const NEAREST: u32 = 40 * 12 + 36;
+                pass.draw(0..NEAREST * TREES, 0..near);
                 pass.draw(0..(3 * 5 * 3 + 9) * TREES, near..far);
                 pass.draw(0..5 * 3 * TREES, far..woods.len() as u32);
             }
+            if !grass_patches.is_empty() {
+                const GRASS_VERTS: u32 = 18 * 16 * 16;
+                pass.set_pipeline(&pipes.grass);
+                pass.set_vertex_buffer(0, pipes.grass_patches.slice(..));
+                pass.draw(0..GRASS_VERTS, 0..grass_patches.len() as u32);
+            }
             pass.set_pipeline(&pipes.sea);
-            pass.draw(0..12, 0..1);
+            pass.set_vertex_buffer(0, pipes.sea_grid.slice(..));
+            pass.set_index_buffer(pipes.sea_order.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..pipes.sea_indices, 0, 0..1);
             pass.set_pipeline(&pipes.sky);
             pass.draw(0..3, 0..1);
         }
@@ -621,7 +916,7 @@ impl Gfx {
             let color = (self.canvas.view(), None, Some(wgpu::Color::BLACK));
             let mut pass = targets::pass(&mut encoder, &[color], None);
             pass.set_pipeline(&pipes.develop);
-            pass.set_bind_group(0, &pipes.scene_group, &[]);
+            pass.set_bind_group(0, &pipes.film_group, &[]);
             pass.set_bind_group(1, &targets.develop_group, &[]);
             pass.draw(0..3, 0..1);
             if !ink.is_empty() {
@@ -633,6 +928,9 @@ impl Gfx {
         }
         self.queue.submit([encoder.finish()]);
         self.canvas.present();
+        pipes::reset_queued();
+        self.prev_view = scene.view;
+        self.prev_eye = eye;
     }
 }
 
@@ -664,4 +962,56 @@ fn in_runs(things: &mut Vec<(usize, Thing)>, eye: Vec3) -> (Vec<Thing>, Vec<Run>
 /// A turn that brings `-z` to `towards`.
 pub fn towards(direction: Vec3) -> Quat {
     dogfight_rules::flight::look(direction, if direction.y.abs() > 0.99 { Vec3::X } else { Vec3::Y })
+}
+
+/// View-projection matrix for one cubemap face (0..6: +X, -X, +Y, -Y, +Z, -Z) of a point-light
+/// shadow map, matching `lamp_shadow()` in `common.wgsl`.
+fn lamp_face_matrix(origin: Vec3, face: usize, near: f32, far: f32) -> Mat4 {
+    const FACES: [(Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Y),
+        (Vec3::Y, Vec3::Z),
+        (Vec3::NEG_Y, Vec3::NEG_Z),
+        (Vec3::Z, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y),
+    ];
+    let (dir, up) = FACES[face];
+    Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, near, far) * Mat4::look_to_rh(origin, dir, up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lamp_cubemap_faces_match_shader_projection() {
+        let origin = vec3(12.5, -4.0, 23.0);
+        let near = LAMP_NEAR;
+        let far = 540.0;
+        let samples = [
+            (0, vec3(40.0, 7.0, -11.0)),
+            (1, vec3(-55.0, -9.0, 14.0)),
+            (2, vec3(6.0, 32.0, -8.0)),
+            (3, vec3(-12.0, -48.0, 9.0)),
+            (4, vec3(15.0, -6.0, 62.0)),
+            (5, vec3(-8.0, 11.0, -37.0)),
+        ];
+        for (face, delta) in samples {
+            let p = origin + delta;
+            let clip = lamp_face_matrix(origin, face, near, far) * p.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            let (depth, x_ndc, y_ndc) = match face {
+                0 => (delta.x, delta.z / delta.x, delta.y / delta.x),
+                1 => (-delta.x, -delta.z / -delta.x, delta.y / -delta.x),
+                2 => (delta.y, delta.x / delta.y, delta.z / delta.y),
+                3 => (-delta.y, delta.x / -delta.y, -delta.z / -delta.y),
+                4 => (delta.z, -delta.x / delta.z, delta.y / delta.z),
+                _ => (-delta.z, delta.x / -delta.z, delta.y / -delta.z),
+            };
+            let z_ndc = (far / (far - near)) * (1.0 - near / depth);
+            assert!((ndc.x - x_ndc).abs() < 1e-4, "face {face} x: {} vs {x_ndc}", ndc.x);
+            assert!((ndc.y - y_ndc).abs() < 1e-4, "face {face} y: {} vs {y_ndc}", ndc.y);
+            assert!((ndc.z - z_ndc).abs() < 1e-4, "face {face} z: {} vs {z_ndc}", ndc.z);
+        }
+    }
 }

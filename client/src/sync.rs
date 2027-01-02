@@ -153,6 +153,7 @@ mod tests {
                 missiles: 4,
             }],
             missiles: Vec::new(),
+            portals: Vec::new(),
         }
     }
 

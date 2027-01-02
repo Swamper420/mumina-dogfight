@@ -1,7 +1,7 @@
 //! Before take-off: pick a plane, and for the host, a battle.
 
 use dogfight_rules::land::Map;
-use dogfight_rules::message::{Mode, Settings, Sky, Stage};
+use dogfight_rules::message::{Mode, Settings, Stage, WeatherKind};
 use dogfight_rules::planes::PLANES;
 use glam::{Vec2, vec2};
 use mumina_arcade_sdk::client;
@@ -13,8 +13,53 @@ use crate::gfx::ui::{Color, Page};
 use crate::sound::Cue;
 
 const SKILLS: [&str; 3] = ["Rookies", "Veterans", "Aces"];
-/// For `Sky::ALL`.
-const SKIES: [&str; Sky::ALL.len()] = ["Varied", "Day", "Sunset", "Night", "Storm", "Winter", "Mist"];
+const HOURS: [Option<u8>; 13] = [
+    None,
+    Some(0),
+    Some(2),
+    Some(4),
+    Some(6),
+    Some(8),
+    Some(10),
+    Some(12),
+    Some(14),
+    Some(16),
+    Some(18),
+    Some(20),
+    Some(22),
+];
+const DATES: [(Option<u16>, &str); 13] = [
+    (None, "Varied"),
+    (Some(15), "Jan 15"),
+    (Some(46), "Feb 15"),
+    (Some(80), "Mar 21"),
+    (Some(105), "Apr 15"),
+    (Some(135), "May 15"),
+    (Some(172), "Jun 21"),
+    (Some(201), "Jul 20"),
+    (Some(227), "Aug 15"),
+    (Some(265), "Sep 22"),
+    (Some(288), "Oct 15"),
+    (Some(319), "Nov 15"),
+    (Some(355), "Dec 21"),
+];
+const TEMPS: [Option<i8>; 13] = [
+    None,
+    Some(-25),
+    Some(-20),
+    Some(-15),
+    Some(-10),
+    Some(-5),
+    Some(0),
+    Some(5),
+    Some(10),
+    Some(15),
+    Some(20),
+    Some(25),
+    Some(30),
+];
+const HUMS: [Option<u8>; 8] = [None, Some(15), Some(30), Some(45), Some(60), Some(75), Some(90), Some(100)];
+const WEATHERS: [&str; WeatherKind::ALL.len()] = ["Varied", "Clear", "Mist", "Storm"];
 const QUALITIES: [&str; 4] = ["Low", "Medium", "High", "Ultra"];
 
 impl Game {
@@ -196,7 +241,7 @@ impl Game {
         page.text(vec2(left, y), 15., Left, Color::DIM, Title, plane.about);
         y += 12.;
         let bars = [
-            ("Speed", (plane.top - 380.) / 100.),
+            ("Speed", (plane.top - 410.) / 270.),
             ("Turning", (plane.peak_turn_rate().to_degrees() - 10.) / 18.),
             ("Armor", (1.35 - plane.armor) / 0.72),
             ("Missiles", f32::from(plane.missiles) / 7.),
@@ -209,10 +254,10 @@ impl Game {
         }
         y += 56.;
         let performance = format!(
-            "{:.1} G    {:.1} DEG/S    CORNER {:.0} KM/H",
+            "{:.0} KM/H    {:.1} G    {:.1} DEG/S",
+            plane.top * 3.6,
             plane.max_g,
             plane.peak_turn_rate().to_degrees(),
-            plane.corner_speed(0.) * 3.6
         );
         page.text_in(vec2(left, y), 14., 342., Left, Color::WHITE, Mono, &performance);
         y += 14.;
@@ -302,7 +347,7 @@ impl Game {
         let at = vec2(size.x - wide - 26., if self.touch { 8. } else { 24. });
         let host = self.me == self.host;
         let before = (self.settings, self.prefs);
-        let high = 516.;
+        let high = 632.;
         page.panel(at, vec2(wide, high), Color(0.008, 0.02, 0.032, 0.74));
         let x = at.x + 18.;
         let inner = wide - 36.;
@@ -336,9 +381,28 @@ impl Game {
             new.minutes = (i32::from(new.minutes) + step).clamp(3, 20) as u8;
         }
         y += 29.;
-        let now = Sky::ALL.iter().position(|sky| *sky == new.sky).unwrap_or(0);
-        let step = self.choice(page, vec2(x, y), inner, "Sky", SKIES[now], host);
-        new.sky = Sky::ALL[(now as i32 + step).rem_euclid(SKIES.len() as i32) as usize];
+        let now = HOURS.iter().position(|h| *h == new.hour).unwrap_or(0);
+        let h_label = new.hour.map_or_else(|| "Varied".to_string(), |h| format!("{h:02}:00"));
+        let step = self.choice(page, vec2(x, y), inner, "Time", &h_label, host);
+        new.hour = HOURS[(now as i32 + step).rem_euclid(HOURS.len() as i32) as usize];
+        y += 29.;
+        let now = DATES.iter().position(|(d, _)| *d == new.day_of_year).unwrap_or(0);
+        let step = self.choice(page, vec2(x, y), inner, "Date", DATES[now].1, host);
+        new.day_of_year = DATES[(now as i32 + step).rem_euclid(DATES.len() as i32) as usize].0;
+        y += 29.;
+        let now = TEMPS.iter().position(|t| *t == new.temp_c).unwrap_or(0);
+        let t_label = new.temp_c.map_or_else(|| "Auto".to_string(), |t| format!("{t:+} C"));
+        let step = self.choice(page, vec2(x, y), inner, "Temp", &t_label, host);
+        new.temp_c = TEMPS[(now as i32 + step).rem_euclid(TEMPS.len() as i32) as usize];
+        y += 29.;
+        let now = HUMS.iter().position(|h| *h == new.humidity).unwrap_or(0);
+        let hum_label = new.humidity.map_or_else(|| "Auto".to_string(), |h| format!("{h}%"));
+        let step = self.choice(page, vec2(x, y), inner, "Humidity", &hum_label, host);
+        new.humidity = HUMS[(now as i32 + step).rem_euclid(HUMS.len() as i32) as usize];
+        y += 29.;
+        let now = WeatherKind::ALL.iter().position(|w| *w == new.weather).unwrap_or(0);
+        let step = self.choice(page, vec2(x, y), inner, "Weather", WEATHERS[now], host);
+        new.weather = WeatherKind::ALL[(now as i32 + step).rem_euclid(WEATHERS.len() as i32) as usize];
         for (label, flag, off, on) in [
             ("No HUD", &mut new.no_hud, "Off", "On"),
             ("Flares", &mut new.disco, "Classic", "Disco"),

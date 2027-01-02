@@ -21,6 +21,8 @@ pub struct Layout {
     pub field: Vec3,
     pub field_turn: f32,
     pub altitude: f32,
+    /// Geographic latitude in degrees North (drives real sun elevation, Midnight Sun & Polar Twilight).
+    pub latitude: f32,
 }
 
 impl Map {
@@ -35,6 +37,7 @@ impl Map {
         field: vec3(3300., 16., 5200.),
         field_turn: 0.35,
         altitude: 1700.,
+        latitude: 61.5,
     };
     const VALLEY: Layout = Layout {
         name: "Ylitornio-Aavasaksa",
@@ -45,6 +48,7 @@ impl Map {
         field: vec3(-2100., 10., 4680.),
         field_turn: 1.35,
         altitude: 860.,
+        latitude: 66.36,
     };
 
     const TOHOLAMPI: Layout = Layout {
@@ -56,6 +60,7 @@ impl Map {
         field: vec3(-6500., 48., 3500.),
         field_turn: 0.8,
         altitude: 790.,
+        latitude: 63.77,
     };
 
     pub fn layout(self) -> &'static Layout {
@@ -91,6 +96,24 @@ impl Layout {
     #[must_use]
     pub fn radar(&self) -> Vec3 {
         self.field + glam::Quat::from_rotation_y(self.field_turn) * vec3(180., 54., 370.)
+    }
+
+    /// Two flanking SAM air-defense battery sites protecting the Strike airfield.
+    #[must_use]
+    pub fn sam_sites(&self) -> [Vec3; 2] {
+        let rot = glam::Quat::from_rotation_y(self.field_turn);
+        [self.field + rot * vec3(220., 16., -520.), self.field + rot * vec3(-160., 16., 640.)]
+    }
+
+    /// World position of a Strike ground objective slot (`RADAR_SITE`, `SAM_A`, `SAM_B`).
+    #[must_use]
+    pub fn strike_target(&self, slot: crate::message::Slot) -> Option<Vec3> {
+        match slot {
+            crate::message::RADAR_SITE => Some(self.radar()),
+            crate::message::SAM_A => Some(self.sam_sites()[0]),
+            crate::message::SAM_B => Some(self.sam_sites()[1]),
+            _ => None,
+        }
     }
 
     /// Everyone can use the airfield. In teams only friendly bases help.
@@ -164,6 +187,84 @@ impl Land {
     #[must_use]
     pub fn surface(&self, at: Vec3) -> f32 {
         self.ground(at.x, at.z).max(0.)
+    }
+
+    /// Carve a blast crater (depressed bowl + raised ejecta rim) directly into the heightfield.
+    /// Returns the inclusive texel rectangle `(x0, z0, x1, z1)` padded for Sobel normal updates,
+    /// or `None` if the impact is over water or out of bounds.
+    pub fn crater(&mut self, x: f32, z: f32, radius: f32, depth: f32) -> Option<(usize, usize, usize, usize)> {
+        if radius <= 0. || depth <= 0. || self.ground(x, z) < 0.35 {
+            return None;
+        }
+        let size = self.map.layout().size;
+        let cell = size / self.points as f32;
+        let cx = (x + size / 2.) / cell;
+        let cz = (z + size / 2.) / cell;
+        if !(cx >= 2. && cz >= 2. && cx < (self.points - 2) as f32 && cz < (self.points - 2) as f32) {
+            return None;
+        }
+        // Ensure even modest blasts deform at least a few heightfield samples around the impact.
+        let eff_r = radius.max(cell * 1.15);
+        let reach = eff_r * 1.55;
+        let span = (reach / cell).ceil() as isize + 1;
+        let max_idx = (self.points - 1) as isize;
+        let min_i = (cx.floor() as isize - span).clamp(1, max_idx - 1) as usize;
+        let max_i = (cx.ceil() as isize + span).clamp(1, max_idx - 1) as usize;
+        let min_j = (cz.floor() as isize - span).clamp(1, max_idx - 1) as usize;
+        let max_j = (cz.ceil() as isize + span).clamp(1, max_idx - 1) as usize;
+
+        let hash = |a: i32, b: i32| -> f32 {
+            let mut h = (a.wrapping_mul(374_761_393) ^ b.wrapping_mul(668_265_263)).cast_unsigned();
+            h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            ((h ^ (h >> 16)) & 0xffff) as f32 / 65_535.
+        };
+
+        let mut touched = false;
+        for j in min_j..=max_j {
+            let wz = j as f32 * cell - size / 2.;
+            let dz = wz - z;
+            for i in min_i..=max_i {
+                let wx = i as f32 * cell - size / 2.;
+                let dx = wx - x;
+                let dist = dx.hypot(dz);
+                // Irregularize rim and bowl slightly so craters look blasted rather than geometric.
+                let ang = dz.atan2(dx);
+                let lobe = 1.0 + 0.14 * (ang * 3.0 + x * 0.03).sin() + 0.09 * (ang * 5.0 - z * 0.04).cos();
+                let nr = dist / (eff_r * lobe);
+                if nr >= 1.48 {
+                    continue;
+                }
+                let idx = j * self.points + i;
+                let cur = self.heights[idx];
+                if cur < 0.30 {
+                    continue;
+                }
+                let jitter = (hash(i as i32, j as i32) - 0.5) * 0.22;
+                let delta = if nr < 0.84 {
+                    // Bowl depression: flat-bottomed parabolic profile with rough floor.
+                    let t = nr / 0.84;
+                    let bowl = (1. - t * t).powf(1.35);
+                    -depth * bowl * (1. + jitter)
+                } else {
+                    // Raised displaced-earth ejecta lip peaking around r = 1.02 R.
+                    let t = (nr - 0.84) / (1.48 - 0.84);
+                    let lip = (t * std::f32::consts::PI).sin().powf(1.5) * (1. - t * 0.45);
+                    depth * 0.26 * lip * (1. + jitter)
+                };
+                // Never punch dry ground below water level (prevents accidental inland sea holes).
+                let floor = if cur > 0.35 { 0.25 } else { cur };
+                self.heights[idx] = (cur + delta).max(floor);
+                touched = true;
+            }
+        }
+        if !touched {
+            return None;
+        }
+        let x0 = min_i.saturating_sub(2);
+        let z0 = min_j.saturating_sub(2);
+        let x1 = (max_i + 2).min(self.points - 1);
+        let z1 = (max_j + 2).min(self.points - 1);
+        Some((x0, z0, x1, z1))
     }
 
     /// Whether terrain does not block the straight line between `from` and `to`.
@@ -284,5 +385,19 @@ mod tests {
         let low = peak_h - 350.;
         assert!(!land.visible(vec3(px - 1800., low, pz), vec3(px + 1800., low, pz)));
         assert!(land.visible(vec3(px - 1800., peak_h + 200., pz), vec3(px + 1800., peak_h + 200., pz)));
+    }
+
+    #[test]
+    fn crater_deforms_dry_ground_with_bowl_and_rim_and_skips_water() {
+        let mut land = Map::Toholampi.detailed();
+        let (x, z) = (570., -850.); // Dry town centre (> 10 m)
+        let before = land.ground(x, z);
+        assert!(before > 10.);
+        let rect = land.crater(x, z, 28., 4.5).expect("dry ground deforms");
+        assert!(rect.2 > rect.0 && rect.3 > rect.1);
+        let after = land.ground(x, z);
+        assert!(after < before - 2.0, "center should be depressed: before={before} after={after}");
+        // Open river/water should not deform.
+        assert!(land.crater(800., -1216., 28., 4.5).is_none());
     }
 }

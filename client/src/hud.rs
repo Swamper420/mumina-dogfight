@@ -5,7 +5,8 @@ use std::f32::consts::{PI, TAU};
 use dogfight_rules::damage::bits;
 use dogfight_rules::flight::sound_speed;
 use dogfight_rules::maneuver::Status;
-use dogfight_rules::message::{Mode, Pilot, RADAR_HITS, RADAR_SITE, Stage, Weapon, Winner, doing};
+use dogfight_rules::message::{Mode, Pilot, RADAR_HITS, SAM_HITS, Stage, Strike, Weapon, Winner, doing};
+use dogfight_rules::tanker;
 use dogfight_rules::{missile, smooth};
 use glam::{Vec2, Vec3, Vec3Swizzles, vec2};
 
@@ -87,6 +88,16 @@ impl Game {
         if let Doing::Dead { since, .. } = self.doing
             && !scores
         {
+            if let Some(slot) = self.watching
+                && let Some(pilot) = self.pilot(slot)
+            {
+                let aircraft = dogfight_rules::planes::plane(pilot.plane).name;
+                let banner = format!("WATCHING  {}  ({})    [ A / D  switch plane ]", pilot.name, aircraft);
+                let w = (page.fonts.width(Title, &banner) * 15. + 36.).min(page.size.x - 40.);
+                let box_at = vec2((page.size.x - w) * 0.5, page.size.y - 122.);
+                page.panel(box_at, vec2(w, 28.), Color::GLASS);
+                page.text(box_at + vec2(w * 0.5, 19.), 15., Middle, Color::ORANGE, Title, &banner);
+            }
             let left = 3.5 - (self.now - since) / 1000.;
             let text = if self.strike.is_some() {
                 "Spectating    /    Flying next round".into()
@@ -134,27 +145,79 @@ impl Game {
 
     /// Boxes around the others, and arrows to those outside.
     fn names(&self, page: &mut Page) {
-        if self.strike.is_some() {
-            let site = self.settings.map.layout().radar();
-            let color = Color::ORANGE;
+        if let Some(strike) = self.strike {
+            let layout = self.settings.map.layout();
+            let draw_site = |page: &mut Page, site: Vec3, tag: &str, color: Color, arrow: bool| {
+                if let Some(at) = self
+                    .on_page(page.size, site)
+                    .filter(|at| at.cmpge(Vec2::splat(22.)).all() && at.cmplt(page.size - 22.).all())
+                {
+                    let dx = Vec2::X * 13.;
+                    let dy = Vec2::Y * 13.;
+                    for x in [-dx, dx] {
+                        for y in [-dy, dy] {
+                            page.line(at + x, at + y, 2.4, color);
+                        }
+                    }
+                    let km = site.distance(self.camera.view.eye) / 1000.;
+                    let caption = format!("{tag}  {km:.1} km");
+                    let label = at + vec2(if at.x < page.size.x - 184. { 26. } else { -166. }, -8.);
+                    page.panel(label, vec2(140., 22.), Color::GLASS);
+                    page.text(label + vec2(70., 16.), 13., Middle, color, Title, &caption);
+                } else if arrow {
+                    self.arrow(page, site, color, true);
+                }
+            };
+            let sams = layout.sam_sites();
+            for (idx, (&sam_at, name)) in sams.iter().zip(["SAM-1", "SAM-2"]).enumerate() {
+                if strike.sams[idx] > 0 {
+                    draw_site(page, sam_at, name, Color::RED, true);
+                }
+            }
+            let (r_tag, r_col) =
+                if strike.shield_up() { ("RADAR [SHIELD]", Color::DIM) } else { ("RADAR", Color::ORANGE) };
+            draw_site(page, layout.radar(), r_tag, r_col, !strike.shield_up());
+        }
+        // Aerial refueling tankers: always shown in the sky, highlighted with arrows when low on fuel.
+        let low_fuel = self.fuel < FUEL * 0.25;
+        let tankers = tanker::tankers(self.sync.server_now(self.now));
+        let nearest_tanker = tankers
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                a.at.distance_squared(self.flight.at).total_cmp(&b.at.distance_squared(self.flight.at))
+            })
+            .map(|(i, _)| i);
+        for (idx, t) in tankers.iter().enumerate() {
+            let far = t.at.distance(self.camera.view.eye);
+            let active = self.refueling == Some(t.callsign);
+            let urgent = low_fuel && Some(idx) == nearest_tanker;
+            let t_col = if active {
+                Color::HUD
+            } else if urgent {
+                Color::ORANGE
+            } else {
+                Color(0.28, 0.90, 0.95, 0.85)
+            };
             if let Some(at) = self
-                .on_page(page.size, site)
-                .filter(|at| at.cmpge(Vec2::splat(22.)).all() && at.cmplt(page.size - 22.).all())
+                .on_page(page.size, t.at)
+                .filter(|at| at.cmpge(Vec2::splat(18.)).all() && at.cmplt(page.size - 18.).all())
             {
-                let dx = Vec2::X * 13.;
-                let dy = Vec2::Y * 13.;
+                let d = if active || urgent { 11. } else { 7. };
+                let dx = Vec2::X * d;
+                let dy = Vec2::Y * d;
                 for x in [-dx, dx] {
                     for y in [-dy, dy] {
-                        page.line(at + x, at + y, 2.4, color);
+                        page.line(at + x, at + y, if active || urgent { 2.0 } else { 1.4 }, t_col);
                     }
                 }
-                let km = site.distance(self.camera.view.eye) / 1000.;
-                let caption = format!("RADAR  {km:.1} km");
-                let label = at + vec2(if at.x < page.size.x - 164. { 32. } else { -152. }, -8.);
-                page.panel(label, vec2(120., 22.), Color::GLASS);
-                page.text(label + vec2(60., 16.), 14., Middle, color, Title, &caption);
-            } else {
-                self.arrow(page, site, color, true);
+                if active || urgent || far < 6500. {
+                    let km = far / 1000.;
+                    let caption = format!("{}  {km:.1} km", t.callsign);
+                    page.text(at + vec2(0., -d - 7.), 12., Middle, t_col, Title, &caption);
+                }
+            } else if urgent {
+                self.arrow(page, t.at, Color::ORANGE, true);
             }
         }
         for p in &self.planes {
@@ -256,17 +319,34 @@ impl Game {
                 page.arc(at, 27., PI * 0.75, PI * (0.75 - 0.5 * self.heat), 3., hot);
             }
             self.horizon(page, at);
-            // Where the plane goes, which is not where its nose points.
-            let way = self.flight.velocity.normalize_or(forward);
-            if let Some(goes) = self.on_page(page.size, eye + way * 900. + (self.flight.at - eye) * 0.4)
-                && self.flight.speed() > 30.
-            {
-                let faint = color.fade(0.75 * smooth(14., 34., goes.distance(at)));
-                page.circle(goes, 5., 1.3, faint);
-                for (from, to) in
-                    [(vec2(-5., 0.), vec2(-14., 0.)), (vec2(5., 0.), vec2(14., 0.)), (vec2(0., -5.), vec2(0., -11.))]
+            // Third-person velocity vector cue (cockpit view draws a crisp full-time Flight Path Marker below).
+            if !self.inside() {
+                let way = self.flight.velocity.normalize_or(forward);
+                if let Some(goes) = self.on_page(page.size, eye + way * 900. + (self.flight.at - eye) * 0.4)
+                    && self.flight.speed() > 30.
                 {
-                    page.line(goes + from, goes + to, 1.3, faint);
+                    let faint = color.fade(0.75 * smooth(14., 34., goes.distance(at)));
+                    page.circle(goes, 5., 1.3, faint);
+                    for (from, to) in [
+                        (vec2(-5., 0.), vec2(-14., 0.)),
+                        (vec2(5., 0.), vec2(14., 0.)),
+                        (vec2(0., -5.), vec2(0., -11.)),
+                    ] {
+                        page.line(goes + from, goes + to, 1.3, faint);
+                    }
+                }
+            }
+        }
+        // Cockpit Flight Path Marker (velocity vector): classic fighter HUD circle with wings and tailfin.
+        if self.inside() && self.flight.speed() > 25. {
+            let way = self.flight.velocity.normalize_or(forward);
+            if let Some(fpm) = self.on_page(page.size, eye + way * 900.) {
+                let fpm_col = color.fade(0.92);
+                page.circle(fpm, 7., 1.8, fpm_col);
+                for (from, to) in
+                    [(vec2(-7., 0.), vec2(-19., 0.)), (vec2(7., 0.), vec2(19., 0.)), (vec2(0., -7.), vec2(0., -15.))]
+                {
+                    page.line(fpm + from, fpm + to, 1.8, fpm_col);
                 }
             }
         }
@@ -287,8 +367,8 @@ impl Game {
                 page.line(from + way * 12., at - way * 10., 1., color.fade(0.45));
             }
         }
-        let aim = if self.target == Some(RADAR_SITE) {
-            Some(self.settings.map.layout().radar())
+        let aim = if let Some(slot) = self.target.filter(|s| Strike::is_site(*s)) {
+            self.settings.map.layout().strike_target(slot)
         } else {
             self.planes.iter().find(|p| Some(p.slot) == self.target).map(|p| p.at)
         };
@@ -548,7 +628,23 @@ impl Game {
         };
         bar(page, bottom - 9., health, "ARMOR", color);
         let fuel = self.fuel / FUEL;
-        bar(page, bottom - 27., fuel, "BOOST", if fuel < 0.2 { Color::ORANGE } else { Color::BLUE });
+        let fuel_col = if self.refueling.is_some() {
+            Color::HUD
+        } else if fuel < 0.10 {
+            Color::RED
+        } else if fuel < 0.25 {
+            Color::ORANGE
+        } else {
+            Color::BLUE
+        };
+        bar(page, bottom - 27., fuel, "FUEL", fuel_col);
+        let secs = self.fuel.ceil() as u32;
+        let fuel_txt = if self.refueling.is_some() {
+            format!("REFUEL {:.0}%", (fuel * 100.).clamp(0., 100.))
+        } else {
+            format!("{}:{:02}", secs / 60, secs % 60)
+        };
+        page.text(vec2(right, bottom - 31.), 11., Right, fuel_col.fade(0.95), Mono, &fuel_txt);
         let rack = |page: &mut Page, y: f32, have: f32, most: u8, name: &str, size: Vec2| {
             page.text(vec2(left, y + 10.), 13., Left, Color::WHITE, Title, name);
             for k in 0..most {
@@ -576,11 +672,37 @@ impl Game {
         page.panel(at - vec2(6., 0.), vec2(wide + 12., 23.), Color::GLASS);
         page.text(at + vec2(0., 16.), 14., Left, Color::WHITE, Title, &label);
         page.text(at + vec2(wide, 16.), 14., Right, color, Title, &state);
+
+        // Portal weapon status row (1 use per plane per round, fired with `1`).
+        let (p_state, p_col) = match self.portal {
+            crate::game::PortalState::Ready => ("READY", Color::HUD),
+            crate::game::PortalState::InFlight { .. } => ("FIRING", Color::BLUE),
+            crate::game::PortalState::Primed => ("JUMP!", Color::ORANGE),
+            crate::game::PortalState::Used => ("USED", Color::DIM),
+        };
+        let p_label = if self.touch { "PORTAL" } else { "1   PORTAL" };
+        let p_at = vec2(left, bottom - 147.);
+        page.panel(p_at - vec2(6., 0.), vec2(wide + 12., 23.), Color::GLASS);
+        page.text(p_at + vec2(0., 16.), 14., Left, Color::WHITE, Title, p_label);
+        page.text(p_at + vec2(wide, 16.), 14., Right, p_col, Title, p_state);
+
+        // Miku grape cluster bomb status row (fired with `2`).
+        let (g_state, g_col) = if self.grape_cooldown <= 0. {
+            ("READY".to_string(), Color::HUD)
+        } else {
+            (format!("{:.0} S", self.grape_cooldown.ceil()), Color::DIM)
+        };
+        let g_label = if self.touch { "MIKU GRAPE" } else { "2   MIKU GRAPE" };
+        let g_at = vec2(left, bottom - 175.);
+        page.panel(g_at - vec2(6., 0.), vec2(wide + 12., 23.), Color::GLASS);
+        page.text(g_at + vec2(0., 16.), 14., Left, Color::WHITE, Title, g_label);
+        page.text(g_at + vec2(wide, 16.), 14., Right, g_col, Title, &g_state);
+
         if !self.touch && self.own_missile().is_some() {
             page.text(vec2(left, bottom - 86.), 13., Left, Color::ORANGE, Title, "HOLD Z  to see it hit");
         }
         if self.flight.damage.any() {
-            self.damage_schematic(page, vec2(left - 6., bottom - 224.), wide + 12.);
+            self.damage_schematic(page, vec2(left - 6., bottom - 280.), wide + 12.);
         }
     }
 
@@ -675,10 +797,17 @@ impl Game {
             let color = if teams && i != mine { Color::RED } else { Color::BLUE };
             page.frame(p - 4., vec2(8., 8.), 1.3, color.fade(0.85));
         }
-        if self.strike.is_some() {
+        if let Some(strike) = self.strike {
             let p = place(layout.radar()).0;
-            page.circle(p, 6., 2., Color::ORANGE);
-            page.disc(p, 2.5, Color::ORANGE);
+            let r_col = if strike.shield_up() { Color::DIM } else { Color::ORANGE };
+            page.circle(p, 6., 2., r_col);
+            page.disc(p, 2.5, r_col);
+            for (idx, &sam_at) in layout.sam_sites().iter().enumerate() {
+                if strike.sams[idx] > 0 {
+                    let sp = place(sam_at).0;
+                    page.frame(sp - 4., vec2(8., 8.), 1.6, Color::RED);
+                }
+            }
         } else {
             page.frame(place(layout.field).0 - 4., vec2(8., 8.), 1.3, Color::DIM);
         }
@@ -712,6 +841,19 @@ impl Game {
                     page.disc(on, 1.7, color);
                 }
             }
+        }
+        for t in tanker::tankers(self.sync.server_now(self.now)) {
+            let (on, _) = place(t.at);
+            let t_col = if self.refueling == Some(t.callsign) {
+                Color::HUD
+            } else if self.fuel < FUEL * 0.25 {
+                Color::ORANGE
+            } else {
+                Color(0.28, 0.90, 0.95, 0.95)
+            };
+            page.line(on - vec2(4.5, 0.), on + vec2(4.5, 0.), 1.8, t_col);
+            page.line(on - vec2(0., 4.5), on + vec2(0., 4.5), 1.8, t_col);
+            page.circle(on, 4.5, 1.2, t_col);
         }
         page.shape([at - vec2(0., 7.), at + vec2(4.5, 5.), at + vec2(-4.5, 5.), at + vec2(0., 2.)], Color::WHITE);
     }
@@ -783,6 +925,19 @@ impl Game {
         }
         if self.flight.load() > self.plane().max_g + 0.5 {
             warn(page, "OVER-G", if self.flight.over_g_stress() > 0.55 { Color::RED } else { Color::ORANGE });
+        }
+        if let Some(source) = self.refueling {
+            let pct = (self.fuel / FUEL * 100.).clamp(0., 100.);
+            let msg = format!("REFUELING  -  {source}  {pct:.0}%");
+            let wide = page.fonts.width(Title, &msg) * 18. + 32.;
+            page.panel(vec2(middle.x - wide / 2., y - 20.), vec2(wide, 28.), Color::GLASS);
+            page.frame(vec2(middle.x - wide / 2., y - 20.), vec2(wide, 28.), 1.5, Color::HUD);
+            page.text(vec2(middle.x, y), 18., Middle, Color::HUD, Title, &msg);
+            y += 36.;
+        } else if self.fuel <= 0. {
+            warn(page, "FUEL EMPTY  -  FLAMEOUT  -  FIND TANKER", Color::RED);
+        } else if self.fuel < FUEL * 0.20 {
+            warn(page, "BINGO FUEL  -  FIND TANKER", Color::ORANGE);
         }
         if let Some((text, left)) = self.news.caution {
             let fade = (left * 1.5).min(1.);
@@ -868,7 +1023,7 @@ impl Game {
             let left = vec2(middle - 310., 12.);
             let right = vec2(middle + 130., 12.);
             page.panel(left, vec2(180., 36.), Color::GLASS);
-            page.panel(right, vec2(180., 36.), Color::GLASS);
+            page.panel(right, vec2(228., 36.), Color::GLASS);
             let role = if self.attacking() { "ATTACK" } else { "DEFEND" };
             if matches!(self.stage, Stage::Over { .. }) {
                 let result = if strike.remaining == 0 { "RADAR DESTROYED" } else { "TEAM ELIMINATED" };
@@ -884,10 +1039,22 @@ impl Game {
                 let count = format!("{} vs {}", alive[0], alive[1]);
                 page.text(left + vec2(133., 24.), 17., Middle, Color::WHITE, Title, &count);
             }
-            page.text(right + vec2(12., 24.), 16., Left, Color::WHITE, Title, "RADAR");
+            // Phase 1 SAM battery status + Phase 2 Main Command Radar health pips.
+            page.text(right + vec2(10., 24.), 14., Left, Color::WHITE, Title, "SAM");
+            for (s, &hp) in strike.sams.iter().enumerate() {
+                let tint = if hp > 0 { Color::RED } else { Color::WHITE.fade(0.18) };
+                page.fill(right + vec2(48. + s as f32 * 18., 11.), vec2(13., 14.), tint);
+                let _ = SAM_HITS;
+            }
+            let r_label = if strike.shield_up() { Color::DIM } else { Color::WHITE };
+            page.text(right + vec2(90., 24.), 14., Left, r_label, Title, "RADAR");
             for i in 0..RADAR_HITS {
-                let tint = if i < strike.remaining { Color::ORANGE } else { Color::WHITE.fade(0.18) };
-                page.fill(right + vec2(78. + f32::from(i) * 31., 11.), vec2(26., 14.), tint);
+                let tint = if i < strike.remaining {
+                    if strike.shield_up() { Color::DIM.fade(0.7) } else { Color::ORANGE }
+                } else {
+                    Color::WHITE.fade(0.18)
+                };
+                page.fill(right + vec2(144. + f32::from(i) * 19., 11.), vec2(15., 14.), tint);
             }
             (u32::from(strike.wins[mine]), u32::from(strike.wins[1 - mine]))
         } else if self.settings.mode == Mode::Teams {

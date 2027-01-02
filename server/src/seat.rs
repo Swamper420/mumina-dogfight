@@ -55,6 +55,12 @@ pub struct Seat {
     pub nemesis: Option<Slot>,
     /// Timestamp until which a kill counts as a maneuver kill.
     pub maneuver_until: u32,
+    /// Whether this pilot has already used their 1-per-round portal pair.
+    pub portal_used: bool,
+    /// Timestamp until which this plane cannot re-trigger a portal (prevents ping-pong).
+    pub portal_cooldown_until: u32,
+    /// Timestamp when the Miku grape bomb (`2`) is next ready to drop.
+    pub grape_ready_at: u32,
     pub kills: u16,
     pub deaths: u16,
     pub assists: u16,
@@ -97,6 +103,9 @@ impl Seat {
             streak: 0,
             nemesis: None,
             maneuver_until: 0,
+            portal_used: false,
+            portal_cooldown_until: 0,
+            grape_ready_at: 0,
             kills: 0,
             deaths: 0,
             assists: 0,
@@ -146,6 +155,8 @@ impl Seat {
         self.load = 1.;
         self.streak = 0;
         self.maneuver_until = 0;
+        self.portal_cooldown_until = 0;
+        self.grape_ready_at = 0;
         self.damage = Damage::PRISTINE;
     }
 
@@ -163,6 +174,9 @@ impl Seat {
         self.streak = 0;
         self.nemesis = None;
         self.maneuver_until = 0;
+        self.portal_used = false;
+        self.portal_cooldown_until = 0;
+        self.grape_ready_at = 0;
         self.damage = Damage::PRISTINE;
     }
 }

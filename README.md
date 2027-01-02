@@ -9,7 +9,7 @@ Fighter jets over an island, the Torne Valley or Toholampi, for up to 16 players
 - Twelve planes with guns, guided missiles and flares, including the F-16C Viper, F-35A Lightning II, JAS 39 Gripen, F-22 Raptor, MiG-31 Foxhound, Su-35S and Su-57, each in 1:1 real-world PBR operator camouflage with national insignia
 - Rewritten damage-reactive flight physics: lost wingtips, fins, stabilizers, engine hits and hydraulic damage physically alter lift, roll trim, yaw stability, thrust and response; hold airbrake + pull for High-G / G-limiter override (11–12+ G) with G-LOC blackout, redout and over-G airframe stress
 - Dynamic structural breakdown: struck aircraft shear off wingtips, fins and stabilizers in flight and shatter into real 3D airframe sections when destroyed; towns, hangars, wind turbines, parked jets and the Strike radar site break apart under fire
-- High-definition real-world maps (Toholampi and Ylitornio-Aavasaksa) with sub-texel highways, parcel farmland, Nordic rivers, boreal forest floors and timber villages
+- Toholampi and Ylitornio-Aavasaksa with satellite-coloured farmland and boreal forests, mapped roads, rivers and timber villages
 - Teams, everyone for themselves, or Strike with an airfield radar to attack or defend
 - Day, sunset, night, storm, winter and misty mornings, with clouds to hide in
 - Fog that gathers in the valleys and swirls behind low planes, and vapour that bursts over the wings in hard turns
@@ -47,13 +47,13 @@ The first player picks **Battle → Map**. From Island, press **Tab** and then *
 
 Follow the Lestijoki through the fields from Määttälä past Toholampi towards Laitala. Look for the church tower east of the river and the wind turbines on the skyline. The two teams have short landing strips in the northwest and southeast, with a shared runway west of town. All three are fictional.
 
-The game uses a single water level, so the terrain follows the river's fall and some narrow bends are widened. The buildings, bridges and turbines are simplified scenery you can fly through.
+The game uses a single water level, so the terrain follows the river's fall and some narrow bends are widened. Bridge decks follow the grade between banks. Buildings and turbines can take damage, but flying into them does not cause a terrain collision.
 
 ### Ylitornio-Aavasaksa
 
 ![Looking north along the Torne past the border bridge, with Aavasaksa on the right](docs/aavasaksa.webp)
 
-Follow the Torne north from Ylitornio. At the bridge, Övertorneå is on your left and Aavasaksa rises on your right. The landscape covers about 33 km on each side, including scenery beyond the usual 25 km battle area. The river is at zero on the altimeter. The two carriers on the river and the runway west of it are fictional. The buildings and bridge are simplified scenery.
+Follow the Torne north from Ylitornio. At the bridge, Övertorneå is on your left and Aavasaksa rises on your right. The landscape covers about 33 km on each side, including scenery beyond the usual 25 km battle area. The river is at zero on the altimeter. The two carriers on the river and the runway west of it are fictional. The border bridge uses a continuous series of decks and piers. The gravel road near the fictional runway takes a detour around its southern end.
 
 ### Winter
 
@@ -183,12 +183,35 @@ With `./build.sh --features dogfight-client/demo`, F9 lets the plane fly by itse
 - `rules/`: planes, flight, missiles, maps and the messages. Both halves use it.
 - `server/`: the half that runs on the server: bots, missiles, damage, rounds and scores. It checks what the players' apps tell it.
 - `client/`: the half that runs in the players' apps. It draws straight on the graphics card with [wgpu](https://wgpu.rs); the shaders are in `client/src/gfx/wgsl/`.
-- `tools/`: makes the island, its light and the clouds (`cargo run --release -p dogfight-tools`), and turned the models and fonts into files for the game. `surfaces.py` cuts out the rudders, flaps and ailerons that move.
+- `tools/`: makes the island, its light and the clouds (`cargo run --release -p dogfight-tools`), and packs the models and fonts for the game. Run `python3 -B tools/streets.py` after rebuilding the island terrain to update its towns and roads.
 - `assets/`: what `tools/` made, sounds and ground textures. See [CREDITS.md](CREDITS.md).
 
-## Rebuild the four newer aircraft
+## Edit and rebuild the models
 
-Run `python3 -B tools/models.py --refresh assets/models.bin` with NumPy installed, then run `./build.sh`. This regenerates the airframes and animated hinges from `tools/fighters.py` and preserves the imported aircraft and carrier.
+[Open the individual Blender scenes](blender/) to inspect the geometry, hinges and bevels. The scenes use preview materials and typical dimensions in metres. In the game the renderer paints the surfaces and fits each building to its plot.
+
+![The twelve aircraft meshes seen from behind](docs/aircraft.webp)
+
+The Python builders are the source for both the scenes and the game meshes. Manual changes to a saved scene stay in that file. To change the game, edit its builder and run the matching command from the project root. These examples rebuild just the F-14 or the dormer house with Blender 5.3. Omit the names at the end to rebuild an entire set.
+
+```sh
+blender -b --factory-startup --python-exit-code 1 -P tools/blender_jets.py -- assets/models.bin assets/models.bin f14
+blender -b --factory-startup --python-exit-code 1 -P tools/blender_scenery.py -- assets/models.bin assets/scenery.bin dormer
+blender -b --factory-startup --python-exit-code 1 -P tools/blender_files.py -- target/blender f14 dormer
+./build.sh
+```
+
+The third command writes fresh editable scenes to `target/blender`, leaving the copies in `blender/` alone. Use any filename from `blender/` without the extension. The jet builder handles the twelve aircraft, and the scenery builder handles the carrier and all other props. The builders preserve unselected records in the existing game files.
+
+On the two valley maps, [close scenery](client/src/gfx/assets/close.rs) adds window frames, sills, gutters and porch details to the packed meshes at startup. If you move a wall or change the slope of a roof in Blender, adjust the matching coordinates there too. Nearby street trees and [forest branches](client/src/gfx/wgsl/trees.wgsl) share [procedural foliage textures](client/src/gfx/foliage.rs). The four channels hold spruce, pine, birch and leafless winter twigs.
+
+## How towns and roads are placed
+
+![Island streets, the Torne bridge and the town of Toholampi seen at low altitude](docs/scenery.webp)
+
+On the Finnish maps, `tools/streets.py` places every mapped building, including sheds. Simple ones become an oriented rectangle, and complex outlines and courtyards are split into wings. Where a building would touch a widened road or river, it is moved or trimmed slightly. Only buildings under the fictional airfields are left out. It uses tags, floor counts and footprint proportions to choose a model, with estimates where data is missing. Where possible, each entrance faces the closest street. The island uses six sites chosen for gentle terrain and a road planner that penalizes steep slopes and turns.
+
+The placement pass rejects lots on steep ground, in water, on airfields and over neighboring lots or roads. It adds drives, yards, trees and hedges using the same spatial index. The terrain shader draws road and rail segments in metres using a lookup table of 64 m tiles. The client fits bridge approaches to the playable shoreline, which can differ from the mapped one. These are visual approximations of the locations.
 
 ## Rebuild Miku
 
@@ -203,7 +226,9 @@ python3 -B tools/toholampi.py /tmp/toholampi
 python3 -B tools/aavasaksa.py /tmp/valley
 ```
 
-Both scripts use `tools/valley.py` and cache the source data in the directory you give them. Toholampi uses four GeoTIFFs and two Overpass responses. Ylitornio-Aavasaksa uses two GeoTIFFs and one response. Keep the cache to repeat a build. A fresh query can include newer OpenStreetMap edits.
+Both scripts use `tools/valley.py` and `tools/streets.py` and cache the source data in the directory you give them. Toholampi uses four GeoTIFFs and two Overpass responses. Ylitornio-Aavasaksa uses two GeoTIFFs and one response. Keep the cache to repeat a build. A fresh query can include newer OpenStreetMap edits.
+
+The two `summer.jpg` files supply the large-scale ground colours. To regenerate both, install Rasterio alongside NumPy and Pillow and run `python3 -B tools/satellite.py /tmp/dogfight-satellite` before building. It caches the red, green and blue bands from two summer 2021 Sentinel-2 scenes and aligns them with the 16 m terrain grid. The renderer adds small-scale ground texture, tree crowns and roads, shifts the foliage in autumn and covers the terrain with snow in winter.
 
 For another map, start with `Map` and `Layout` in `rules/src/land.rs`. Add it to `Map::ALL`, set the width, bases, runway and spawn height, and supply 2048 × 2048 client and 512 × 512 server grids covering the same square. The host menu, messages, radar and repairs use that definition. Set up the cover, scenery and camera views in `client/src/gfx/assets.rs`, `client/src/scenery.rs` and `client/src/game.rs`. The island uses baked lighting and procedural forests. Both valleys use measured land cover, a river mask and shadows computed when the map or sky changes.
 

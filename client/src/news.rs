@@ -201,7 +201,7 @@ impl Game {
     pub fn hit_news(&mut self, weapon: Weapon) {
         self.news.hit = if weapon == Weapon::Missile { 0.42 } else { 0.22 };
         self.news.hit_heavy = weapon == Weapon::Missile;
-        self.sounds.play(Cue::Click, if weapon == Weapon::Missile { 1.4 } else { 0.8 });
+        self.sounds.play(Cue::HitMark, if weapon == Weapon::Missile { 1.25 } else { 0.85 });
         if weapon == Weapon::Missile {
             self.sounds.play(Cue::Crack, 0.35);
         }

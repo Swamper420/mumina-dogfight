@@ -56,16 +56,25 @@ pub enum Mode {
     Strike,
 }
 
-/// Reserved missile destination, outside the pilot slot range.
+/// Reserved missile destinations for Strike objectives, outside the pilot slot range.
 pub const RADAR_SITE: Slot = Slot::MAX;
-pub const RADAR_HITS: u8 = 3;
+pub const SAM_A: Slot = Slot::MAX - 1;
+pub const SAM_B: Slot = Slot::MAX - 2;
+/// Missile impacts needed to destroy the Main Command Radar (once SAM shield is down).
+pub const RADAR_HITS: u8 = 4;
+/// Missile impacts needed to destroy each flanking SAM battery.
+pub const SAM_HITS: u8 = 2;
+/// Lock-on range for Strike ground targets (forces attackers into defender intercept range).
+pub const STRIKE_LOCK_RANGE: f32 = 2_300.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Strike {
     pub wins: [u8; 2],
     pub attackers: u8,
-    /// Missile impacts still needed.
+    /// Remaining hits on the Main Command Radar.
     pub remaining: u8,
+    /// Remaining hits on the two flanking SAM batteries (`[SAM_A, SAM_B]`).
+    pub sams: [u8; 2],
 }
 
 impl Strike {
@@ -73,32 +82,93 @@ impl Strike {
     pub fn finished(self) -> bool {
         self.wins.contains(&3)
     }
+
+    /// True while at least one flanking SAM battery is still active (shields the Main Radar).
+    #[must_use]
+    pub fn shield_up(self) -> bool {
+        self.sams[0] > 0 || self.sams[1] > 0
+    }
+
+    /// True when `slot` is one of the Strike ground objectives.
+    #[must_use]
+    pub const fn is_site(slot: Slot) -> bool {
+        slot == RADAR_SITE || slot == SAM_A || slot == SAM_B
+    }
 }
 
-/// The time of day and the weather.
+/// Weather condition independent of time of day, day of year, temperature, and humidity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Sky {
-    /// Another one each round.
+pub enum WeatherKind {
     #[default]
     Varied,
-    Day,
-    Sunset,
-    Night,
-    Storm,
-    Winter,
-    /// An early morning with fog in the valleys.
+    Clear,
     Mist,
+    Storm,
+}
+
+impl WeatherKind {
+    pub const ALL: [Self; 4] = [Self::Varied, Self::Clear, Self::Mist, Self::Storm];
+
+    #[must_use]
+    pub fn in_round(self, round: usize) -> Self {
+        let turns = [Self::Clear, Self::Clear, Self::Storm, Self::Mist];
+        if self == Self::Varied { turns[round % turns.len()] } else { self }
+    }
+}
+
+/// Visual season derived physically from temperature & day of year.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Season {
+    #[default]
+    Summer,
+    Autumn,
+    Winter,
+}
+
+/// Resolved physical atmosphere for the active round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sky {
+    /// Local solar hour (`0..=23`).
+    pub hour: u8,
+    /// Day of year (`1..=365`, e.g., 172 = Jun 21 Summer Solstice, 355 = Dec 21 Winter Solstice).
+    pub day_of_year: u16,
+    /// Ambient air temperature in °C (`-25..=30`; `<= 0` produces snow cover & snow precipitation).
+    pub temp_c: i8,
+    /// Relative humidity in percent (`10..=100`; drives condensation vapour, mist & clouds).
+    pub humidity: u8,
+    pub weather: WeatherKind,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self::DAY
+    }
 }
 
 impl Sky {
-    pub const ALL: [Self; 7] =
-        [Self::Varied, Self::Day, Self::Sunset, Self::Night, Self::Storm, Self::Winter, Self::Mist];
+    pub const DAY: Self = Self { hour: 13, day_of_year: 172, temp_c: 18, humidity: 55, weather: WeatherKind::Clear };
+    pub const SUNSET: Self = Self { hour: 22, day_of_year: 220, temp_c: 14, humidity: 65, weather: WeatherKind::Clear };
+    pub const NIGHT: Self = Self { hour: 2, day_of_year: 290, temp_c: 6, humidity: 70, weather: WeatherKind::Clear };
+    pub const STORM: Self = Self { hour: 14, day_of_year: 210, temp_c: 12, humidity: 95, weather: WeatherKind::Storm };
+    pub const WINTER: Self = Self { hour: 12, day_of_year: 20, temp_c: -12, humidity: 70, weather: WeatherKind::Clear };
+    pub const MIST: Self = Self { hour: 6, day_of_year: 255, temp_c: 7, humidity: 95, weather: WeatherKind::Mist };
 
-    /// What it is in this round.
+    /// Physical freezing threshold: snow cover & snow flurries below or at 0°C.
     #[must_use]
-    pub fn in_round(self, round: usize) -> Self {
-        let turns = [Self::Day, Self::Sunset, Self::Storm, Self::Night, Self::Winter, Self::Mist];
-        if self == Self::Varied { turns[round % turns.len()] } else { self }
+    pub const fn snow(self) -> bool {
+        self.temp_c <= 0
+    }
+
+    /// Physical season derived from temperature & calendar day (Finnish Ruska autumn Sep–Oct).
+    #[must_use]
+    pub const fn season(self) -> Season {
+        if self.temp_c <= 0 {
+            Season::Winter
+        } else if self.day_of_year >= 245 && self.day_of_year <= 320 {
+            Season::Autumn
+        } else {
+            Season::Summer
+        }
     }
 }
 
@@ -111,7 +181,15 @@ pub struct Settings {
     /// From 0 to 2.
     pub skill: u8,
     pub minutes: u8,
-    pub sky: Sky,
+    /// Local solar hour (`None` = Varied per round, `Some(0..=23)` = fixed hour).
+    pub hour: Option<u8>,
+    /// Calendar day of year (`None` = Varied per round, `Some(1..=365)` = fixed date).
+    pub day_of_year: Option<u16>,
+    /// Temperature in °C (`None` = Auto from day of year, `Some(-25..=30)` = fixed temp).
+    pub temp_c: Option<i8>,
+    /// Relative humidity in % (`None` = Auto from weather, `Some(15..=100)` = fixed humidity).
+    pub humidity: Option<u8>,
+    pub weather: WeatherKind,
     pub no_hud: bool,
     pub disco: bool,
     /// Missiles, bullets and flares are Mikus. Only for the looks.
@@ -126,7 +204,11 @@ impl Default for Settings {
             planes: 10,
             skill: 1,
             minutes: 8,
-            sky: Sky::Varied,
+            hour: None,
+            day_of_year: None,
+            temp_c: None,
+            humidity: None,
+            weather: WeatherKind::Varied,
             no_hud: false,
             disco: true,
             miku: false,
@@ -136,8 +218,36 @@ impl Default for Settings {
 
 impl Settings {
     #[must_use]
+    pub fn sky(self, round: usize) -> Sky {
+        let hours = [13_u8, 22, 2, 7];
+        let days = [172_u16, 265, 20, 135];
+        let hour = self.hour.unwrap_or(hours[round % hours.len()]).min(23);
+        let day_of_year = self.day_of_year.unwrap_or(days[(round / 2) % days.len()]).clamp(1, 365);
+        let weather = self.weather.in_round(round);
+        // Realistic seasonal temperature curve for Nordic latitudes (~-12°C Jan to +19°C Jul).
+        let auto_temp = {
+            let phase = (f32::from(day_of_year) - 196.) * std::f32::consts::TAU / 365.;
+            (3.5 + 15.5 * phase.cos()).round() as i8
+        };
+        let temp_c = self.temp_c.unwrap_or(auto_temp).clamp(-25, 30);
+        let auto_hum = match weather {
+            WeatherKind::Storm => 95,
+            WeatherKind::Mist => 92,
+            _ => 58,
+        };
+        let humidity = self.humidity.unwrap_or(auto_hum).clamp(10, 100);
+        Sky { hour, day_of_year, temp_c, humidity, weather }
+    }
+
+    #[must_use]
     pub fn valid(self) -> bool {
-        self.planes <= crate::MOST_PLANES as u8 && self.skill <= 2 && (3..=20).contains(&self.minutes)
+        self.planes <= crate::MOST_PLANES as u8
+            && self.skill <= 2
+            && (3..=20).contains(&self.minutes)
+            && self.hour.is_none_or(|h| h <= 23)
+            && self.day_of_year.is_none_or(|d| (1..=365).contains(&d))
+            && self.temp_c.is_none_or(|t| (-25..=30).contains(&t))
+            && self.humidity.is_none_or(|h| (10..=100).contains(&h))
     }
 }
 
@@ -174,6 +284,15 @@ pub enum ToServer {
     },
     /// Structural over-G airframe stress event from pushing past rated G limits.
     OverG,
+    /// First press of `1`: open ground exit portal where the portal shot impacted.
+    PortalGround {
+        at: Vec3,
+        dir: Vec3,
+    },
+    /// Second press of `1`: warp out of our ground portal and leave an active air portal behind.
+    PortalJump,
+    /// Key `2`: drop a Miku grape cluster bomb.
+    GrapeBomb,
 }
 
 /// Totals for a timed battle or a whole best-of-five.
@@ -233,11 +352,26 @@ pub struct MissileNow {
     pub velocity: Vec3,
 }
 
+/// One active portal pair placed in the round (1 per plane per round).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PortalPair {
+    pub owner: Slot,
+    /// Ground exit portal position (just above terrain/water).
+    pub ground_at: Vec3,
+    /// Safe upward exit direction from the ground portal.
+    pub ground_dir: Vec3,
+    /// Air portal left behind where the plane teleported from (`None` until 2nd press of `1`).
+    pub air_at: Option<Vec3>,
+    /// Flight direction facing through the air portal.
+    pub air_dir: Vec3,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct World {
     pub now_ms: u32,
     pub planes: Vec<Now>,
     pub missiles: Vec<MissileNow>,
+    pub portals: Vec<PortalPair>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +481,20 @@ pub enum ToClient {
     Bonus {
         kind: Bonus,
         points: u16,
+    },
+    /// A plane warped through a portal pair.
+    Warp {
+        slot: Slot,
+        pose: Pose,
+        from: Vec3,
+        to: Vec3,
+    },
+    /// A pilot dropped a Miku grape cluster bomb.
+    GrapeBomb {
+        owner: Slot,
+        at: Vec3,
+        velocity: Vec3,
+        seed: u32,
     },
 }
 

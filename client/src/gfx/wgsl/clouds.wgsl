@@ -155,7 +155,19 @@ fn mist(uv: vec2f, depth: f32, grain: f32) -> vec4f {
         var sun = textureSampleLevel(daylight, once, on_land(p.xz), 0.).r * exp(-bit.under * lean);
         if far < 1700. && sun > 0.02 { sun *= thin_shadow(near); }
         var c = s.sunlight.rgb * sun * phase + above * (0.55 + 0.45 * exp(-bit.under * 0.02));
-        if s.extra.y > 0. { c += lamplight(near, vec3f(0.)) * 1.2; }
+        // True volumetric fog scattering from local lamps (missiles, explosions, fires, afterburners, portals)
+        // using forward Henyey-Greenstein phase so lights cast glowing volumetric halos in mist/storms.
+        for (var l = 0; l < i32(s.extra.y); l++) {
+            let lamp = s.lamps[l * 2];
+            let to_l = lamp.xyz - near;
+            let dist2 = dot(to_l, to_l);
+            let reach = lamp.w * 1.8;
+            if dist2 >= reach * reach { continue; }
+            let ld = to_l / max(sqrt(dist2), 0.1);
+            let hg = 0.30 + 0.70 * beam_phase(dot(d, ld), 0.55);
+            let att = (1. - dist2 / (reach * reach));
+            c += s.lamps[l * 2 + 1].rgb * att * att * hg * 2.4 / (1. + dist2 * 0.00035);
+        }
         light += c * took;
         mean += far * took;
         through *= kept;
@@ -235,7 +247,7 @@ fn clouds(uv: vec2f, depth: f32, grain: f32) -> vec4f {
             let lit = dot(exp(-shade * vec3f(1.25, 0.42, 0.13)), phase);
             // Edges are darker away from the sun, where little light has turned around yet.
             let powder = mix(1. - exp(-dense * 6. - 0.3), 1., max(turned, 0.));
-            let c = s.sunlight.rgb * lit * powder + mix(vec3f(0.20, 0.25, 0.34), vec3f(0.48, 0.57, 0.72), h) * 0.72 * s.dim.rgb + BOLT * s.core.w * (0.5 + h) + select(vec3f(0.), lamplight(d * far, vec3f(0.)) * 1.15, s.extra.y > 0. && far < 2500.);
+            let c = s.sunlight.rgb * lit * powder + mix(vec3f(0.20, 0.25, 0.34), vec3f(0.48, 0.57, 0.72), h) * 0.72 * s.dim.rgb + BOLT * s.core.w * (0.5 + h) + select(vec3f(0.), lamplight_omni(d * far) * 1.4, s.extra.y > 0. && far < 8000.);
             let kept = exp(-dense * step_ * 0.0125);
             let took = through * (1. - kept);
             light += c * took;
@@ -306,7 +318,31 @@ fn distance_at(q: vec2i, size: vec2f) -> f32 {
         sum += textureLoad(small, q, 0) * w;
         total += w;
     }
-    let c = sum / total;
+    var c = sum / total;
+    // Screen-space contact shadows: short 5-step depth raymarch toward the sun for crisp crease shading.
+    let raw_d = textureLoad(depths, vec2i(in.at.xy), 0);
+    if raw_d > 0.0015 && s.flags.w > 0.5 && s.sun.y > 0.06 {
+        let dist_m = s.forward.w / raw_d;
+        if dist_m < 320. {
+            let d_ray = ray(in.uv);
+            let world_p = d_ray * (dist_m / max(dot(d_ray, s.forward.xyz), 0.1));
+            var occ = 0.;
+            for (var k = 1; k <= 5; k++) {
+                let sample_p = world_p + s.sun.xyz * (f32(k) * 0.42 * (0.4 + dist_m * 0.012));
+                let proj = s.view * vec4f(sample_p, 1.);
+                if proj.w <= 0.1 { break; }
+                let ndc = proj.xyz / proj.w;
+                let suv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
+                if suv.x <= 0. || suv.x >= 1. || suv.y <= 0. || suv.y >= 1. { break; }
+                let sd = textureLoad(depths, vec2i(suv * s.size.xy), 0);
+                if sd > ndc.z + 0.00015 && (s.forward.w / max(ndc.z, 1e-5) - s.forward.w / max(sd, 1e-5)) < 4.5 {
+                    occ = 1.;
+                    break;
+                }
+            }
+            c.a *= 1. - occ * 0.34 * smoothstep(320., 40., dist_m);
+        }
+    }
     if c.a > 0.998 { discard; }
     return c;
 }

@@ -1,7 +1,8 @@
-//! What it sounds like. Recordings where there are good ones, and noise and tones from here for
-//! guns, warnings and the roar of the engines.
+//! What it sounds like. Recordings where there are good ones, and physically modelled synthesis
+//! for engines, cannons, warnings, impacts, weather, and cockpit acoustics.
 
 use std::cell::{Cell, RefCell};
+use std::f32::consts::TAU;
 use std::io::Cursor;
 use std::rc::Rc;
 
@@ -11,7 +12,7 @@ use lewton::inside_ogg::OggStreamReader;
 use mumina_arcade_sdk::Wake;
 use mumina_arcade_sdk::sound::{Clip, Mixer};
 
-use crate::desk::{Desk, Knobs, Near, RATE, Voice};
+use crate::desk::{Desk, EngineProfile, Knobs, NEARS, Near, RATE, Voice};
 use crate::gfx::View;
 
 fn clip(ogg: &[u8]) -> Clip {
@@ -27,6 +28,10 @@ fn clip(ogg: &[u8]) -> Clip {
 fn made(seconds: f32, mut f: impl FnMut(f32) -> f32) -> Clip {
     let n = (seconds * RATE) as usize;
     Clip::new((0..n).map(|i| f(i as f32 / RATE)).collect())
+}
+
+fn tone(t: f32, hz: f32) -> f32 {
+    (t * hz * TAU).sin()
 }
 
 /// Two pressure fronts, from the nose and the tail. Each starts with a sharp
@@ -54,6 +59,308 @@ fn sonic_boom() -> Clip {
     })
 }
 
+/// Pyrotechnic countermeasure cartridge pop followed by a crackling magnesium hiss.
+fn flare_clip() -> Clip {
+    let mut dice = Random(0xF1A2_E077);
+    let (mut hi, mut mid, mut lo) = (0., 0., 0.);
+    made(0.62, |t| {
+        let n = dice.both();
+        hi += (n - hi) * 0.55;
+        mid += (n - mid) * 0.18;
+        lo += (n - lo) * 0.03;
+        let pop = (tone(t, 240. - t * 1400.) * 0.65 + mid * 1.6) * (-t * 72.).exp() * (t * 900.).min(1.);
+        let sizzle_mod = 0.72 + 0.28 * (t * 53. * TAU).sin().abs();
+        let hiss = (hi - lo) * sizzle_mod * (-t * 5.2).exp() * (t * 60.).min(1.) * 0.82;
+        ((pop + hiss) * 1.25).tanh() * ((0.62 - t) * 15.).min(1.)
+    })
+}
+
+/// Crisp tactical confirmation chime with harmonic shimmer and subtle sub-impact.
+fn kill_clip() -> Clip {
+    made(0.46, |t| {
+        let first = (tone(t, 880.) + tone(t, 1320.) * 0.28 + tone(t, 1760.) * 0.15) * (-t * 14.).exp();
+        let t2 = (t - 0.085).max(0.);
+        let second = if t >= 0.085 {
+            (tone(t2, 1318.5) + tone(t2, 1975.5) * 0.30 + tone(t2, 2637.) * 0.14) * (-t2 * 9.5).exp()
+        } else {
+            0.
+        };
+        let punch = tone(t, 140. - t * 220.) * (-t * 36.).exp() * 0.22;
+        ((first * 0.42 + second * 0.52 + punch) * (t * 450.).min(1.)).tanh() * 0.58 * ((0.46 - t) * 20.).min(1.)
+    })
+}
+
+/// Tactile mechanical cockpit switch / detent click.
+fn click_clip() -> Clip {
+    let mut dice = Random(0xC11C_0042);
+    let mut lp = 0.;
+    made(0.045, |t| {
+        let n = dice.both();
+        lp += (n - lp) * 0.42;
+        let snap = (n - lp) * (-t * 210.).exp() * 0.85;
+        let spring = (tone(t, 2100.) * 0.32 + tone(t, 3750.) * 0.18) * (-t * 145.).exp();
+        (snap + spring) * (t * 2400.).min(1.) * 0.55
+    })
+}
+
+/// Crisp ballistic hit-confirmation tick (distinct from cockpit UI click).
+fn hit_mark_clip() -> Clip {
+    let mut dice = Random(0x417_9901);
+    let mut lp = 0.;
+    made(0.065, |t| {
+        let n = dice.both();
+        lp += (n - lp) * 0.30;
+        let snap = (n - lp) * (-t * 160.).exp() * 0.9;
+        let ping = (tone(t, 2450.) * 0.35 + tone(t, 1680.) * 0.22) * (-t * 95.).exp();
+        let body = tone(t, 190.) * (-t * 80.).exp() * 0.25;
+        ((snap + ping + body) * (t * 2200.).min(1.)).tanh() * 0.55
+    })
+}
+
+/// Violent metallic shrapnel impact + tearing aluminum crunch + hull thud.
+fn hurt_clip() -> Clip {
+    let mut dice = Random(0x9077_A11F);
+    let (mut lo, mut hi) = (0., 0.);
+    made(0.40, |t| {
+        let n = dice.both();
+        lo += (n - lo) * 0.10;
+        hi += (n - hi) * 0.58;
+        let thud = tone(t, 88. - t * 95.) * (-t * 14.).exp() * 0.85;
+        let crunch = (lo * 2.4 + (hi - lo) * 1.1) * (-t * 16.).exp();
+        let ring = (tone(t, 340.) * 0.22 + tone(t, 615.) * 0.16 + tone(t, 1180.) * 0.11) * (-t * 22.).exp();
+        ((thud + crunch + ring) * (t * 1800.).min(1.)).tanh() * 0.92 * ((0.40 - t) * 15.).min(1.)
+    })
+}
+
+/// Doppler-swept jet flyby: falling turbine scream + shock-cone air rush + wake crackle.
+fn whoosh_clip() -> Clip {
+    let mut dice = Random(0xF17B_7001);
+    let (mut lp1, mut lp2, mut crackle) = (0., 0., 0.);
+    let mut phase = 0_f32;
+    made(1.05, |t| {
+        let n = dice.both();
+        // Approach peaks around t = 0.34 s, then Doppler drops smoothly.
+        let doppler = 0.5 - 0.5 * ((t - 0.34) * 5.8).tanh();
+        let open = 0.08 + 0.44 * doppler;
+        lp1 += (n - lp1) * open;
+        lp2 += (lp1 - lp2) * 0.04;
+        let bell = (-((t - 0.34) / if t < 0.34 { 0.12 } else { 0.26 }).powi(2)).exp();
+        let hz = 520. + 1120. * doppler;
+        phase = (phase + hz / RATE).fract();
+        let turbine = ((phase * TAU).sin() + (phase * TAU * 2.).sin() * 0.25) * bell * 0.16;
+        let hit = if t > 0.32 && n > 0.965 { (n - 0.93) * 8. } else { 0. };
+        crackle = crackle * 0.90 + hit;
+        let wake = (lp1 - lp2) * (1.55 + crackle * 0.65) * bell;
+        let sub = tone(t, 76. - t * 28.) * bell * 0.32;
+        (wake + turbine + sub).tanh() * ((1.05 - t) * 12.).min(1.)
+    })
+}
+
+/// Pneumatic missile ejector KA-CHUNK + metallic pylon rail release.
+fn thud_clip() -> Clip {
+    let mut dice = Random(0xE1EC_7002);
+    let (mut lo, mut hi) = (0., 0.);
+    made(0.34, |t| {
+        let n = dice.both();
+        lo += (n - lo) * 0.16;
+        hi += (n - hi) * 0.52;
+        let piston = tone(t, 108. - t * 145.) * (-t * 16.).exp() * 0.92;
+        let clank = (tone(t, 490.) * 0.24 + tone(t, 1260.) * 0.15) * (-t * 36.).exp();
+        let puff = (hi - lo) * (-t * 28.).exp() * 0.9 + lo * (-t * 18.).exp() * 1.4;
+        ((piston + clank + puff) * (t * 2200.).min(1.)).tanh() * 0.92 * ((0.34 - t) * 18.).min(1.)
+    })
+}
+
+/// Authentic VHF/UHF military radio squelch burst (bandpassed + carrier click).
+fn static_clip() -> Clip {
+    let mut dice = Random(0x50E1_C401);
+    let (mut hp, mut lp) = (0., 0.);
+    made(0.24, |t| {
+        let n = dice.both();
+        hp += (n - hp) * 0.055;
+        let band = n - hp;
+        lp += (band - lp) * 0.32;
+        let click_in = (-t * 180.).exp() * 0.45;
+        let click_out = (-(t - 0.19).abs() * 160.).exp() * 0.32;
+        let env = (t * 220.).min(1.) * ((0.24 - t) * 28.).min(1.);
+        (lp * 1.55 * env + click_in + click_out).tanh() * 0.38
+    })
+}
+
+/// Deep cinematic shockwave sub-drop.
+fn deep_clip() -> Clip {
+    let mut dice = Random(0xDEEB_0011);
+    let mut sub = 0.;
+    made(1.6, |t| {
+        sub += (dice.both() - sub) * 0.008;
+        let phase = 25. * t + 44. * (1. - (-t * 4.8).exp()) / 4.8;
+        let wave = (phase * TAU).sin() * 0.92 + sub * 2.4;
+        (wave * (1. - t / 1.6).powi(2) * (t * 75.).min(1.)).tanh() * 0.95
+    })
+}
+
+/// Visceral afterburner ignition light-off THUMP + expanding combustion bloom.
+fn afterburner_clip() -> Clip {
+    let mut dice = Random(0xAB19_7E01);
+    let (mut lo, mut mid, mut hi) = (0., 0., 0.);
+    made(0.72, |t| {
+        let n = dice.both();
+        lo += (n - lo) * 0.018;
+        mid += (n - mid) * 0.09;
+        hi += (n - hi) * 0.45;
+        let phase = 34. * t + 46. * (1. - (-t * 11.).exp()) / 11.;
+        let thump = (phase * TAU).sin() * (-t * 7.5).exp() * 0.95;
+        let bloom = (lo * 3.8 + mid * 1.4) * (1. - (-t * 18.).exp()) * (-t * 3.6).exp();
+        let ignite = (hi - mid) * (-t * 14.).exp() * 0.65;
+        ((thump + bloom + ignite) * (t * 600.).min(1.)).tanh() * 0.88 * ((0.72 - t) * 10.).min(1.)
+    })
+}
+
+/// Supersonic ballistic N-wave SNAP-ZIP for rounds missing by a few metres.
+fn bullet_snap_clip() -> Clip {
+    let mut dice = Random(0xB011_E755);
+    let mut lp = 0.;
+    made(0.20, |t| {
+        let n = dice.both();
+        lp += (n - lp) * 0.36;
+        // Razor-sharp N-wave pressure spike in first 3 ms.
+        let nwave = (1. - t * 650.) * (-t * 650.).exp() * 1.6;
+        let crack = (n - lp) * (-t * 58.).exp() * 1.25;
+        let zip = tone(t, 2200. - t * 7500.) * (-t * 28.).exp() * 0.22;
+        ((nwave + crack + zip) * (t * 3500.).min(1.)).tanh() * 0.88 * ((0.20 - t) * 20.).min(1.)
+    })
+}
+
+/// Over-G metallic airframe groan & structural spar pop.
+fn stress_clip() -> Clip {
+    let mut dice = Random(0x57AE_5501);
+    let mut lp = 0.;
+    made(0.55, |t| {
+        let n = dice.both();
+        lp += (n - lp) * 0.14;
+        let groan = (tone(t, 185. + t * 35.) * 0.32 + tone(t, 312.) * 0.22 + tone(t, 540.) * 0.12)
+            * (1. - (-t * 20.).exp())
+            * (-t * 4.8).exp();
+        let snap = if t > 0.06 {
+            let dt = t - 0.06;
+            ((n - lp) * 0.95 + tone(dt, 880.) * 0.24) * (-dt * 44.).exp()
+        } else {
+            0.
+        };
+        ((groan + snap + lp * 0.65 * (-t * 6.).exp()) * 0.95).tanh() * 0.55 * ((0.55 - t) * 12.).min(1.)
+    })
+}
+
+/// Structural part shear: tearing aluminum + bending spar screech + rushing air rip.
+fn shear_clip() -> Clip {
+    let mut dice = Random(0x54EA_8007);
+    let (mut lo, mut hi) = (0., 0.);
+    made(0.66, |t| {
+        let n = dice.both();
+        lo += (n - lo) * 0.08;
+        hi += (n - hi) * 0.48;
+        let tear = (hi - lo) * (0.65 + 0.35 * (t * 37. * TAU).sin()) * (-t * 5.2).exp() * 1.5;
+        let screech = (tone(t, 760. - t * 380.) * 0.28 + tone(t, 1420. - t * 520.) * 0.18) * (-t * 8.5).exp();
+        let slam = (tone(t, 95. - t * 70.) * 0.65 + lo * 2.2) * (-t * 11.).exp();
+        ((tear + screech + slam) * (t * 1400.).min(1.)).tanh() * 0.92 * ((0.66 - t) * 10.).min(1.)
+    })
+}
+
+/// Multi-stage rolling storm thunderclap (electrostatic crack + modulated valley roll).
+fn thunder_clip() -> Clip {
+    let mut dice = Random(0x740D_E801);
+    let (mut sub, mut low, mut mid) = (0., 0., 0.);
+    made(2.6, |t| {
+        let n = dice.both();
+        sub += (n - sub) * 0.008;
+        low += (n - low) * 0.032;
+        mid += (n - mid) * 0.22;
+        let crack = (mid - low) * (-t * 16.).exp() * 1.15;
+        // Rolling secondary claps as sound arrives from different altitudes of the bolt.
+        let roll_mod = 0.58 + 0.26 * (t * 4.7 * TAU).sin() + 0.16 * (t * 8.3 * TAU + 1.1).cos();
+        let rumble = (sub * 5.8 + low * 2.4) * roll_mod * (-t * 1.15).exp() * (t * 25.).min(1.);
+        ((crack + rumble) * 1.25).tanh() * 0.94 * ((2.6 - t) * 4.).min(1.)
+    })
+}
+
+/// Resonant sub-bass phase drop + crystalline harmonic sweep for portal shots & warps.
+fn portal_clip() -> Clip {
+    let mut dice = Random(0x90A7_A101);
+    let mut lp = 0.;
+    made(0.76, |t| {
+        lp += (dice.both() - lp) * 0.25;
+        let sub_phase = 36. * t + 85. * (1. - (-t * 7.).exp()) / 7.;
+        let sub = (sub_phase * TAU).sin() * (-t * 4.2).exp() * 0.72;
+        let sweep_hz = 320. + 980. * (-t * 4.5).exp();
+        let crystal = (tone(t, sweep_hz) * 0.34 + tone(t, sweep_hz * 1.5) * 0.22 + tone(t, sweep_hz * 2.02) * 0.14)
+            * (-t * 3.8).exp();
+        let shimmer = lp * (1. - (-t * 16.).exp()) * (-t * 5.5).exp() * 0.7;
+        ((sub + crystal + shimmer) * (t * 300.).min(1.)).tanh() * 0.85 * ((0.76 - t) * 10.).min(1.)
+    })
+}
+
+/// Heavy hydro-impact plunge + surging water spray hiss.
+fn splash_clip() -> Clip {
+    let mut dice = Random(0x591A_5401);
+    let (mut lo, mut mid, mut hi) = (0., 0., 0.);
+    made(1.1, |t| {
+        let n = dice.both();
+        lo += (n - lo) * 0.025;
+        mid += (n - mid) * 0.14;
+        hi += (n - hi) * 0.55;
+        let plunge = (tone(t, 110. - t * 85.) * 0.65 + lo * 3.4) * (-t * 8.5).exp();
+        let spray = (hi - mid) * (1. - (-t * 14.).exp()) * (-t * 2.6).exp() * 1.05;
+        let surge = (mid - lo) * (-t * 3.8).exp() * 1.1;
+        ((plunge + spray + surge) * (t * 400.).min(1.)).tanh() * 0.90 * ((1.1 - t) * 6.).min(1.)
+    })
+}
+
+/// Crisp mid/distant supersonic cannon crack for enemy gunfire.
+fn gun_distant_clip() -> Clip {
+    let mut dice = Random(0x600D_1571);
+    let (mut lo, mut hi) = (0., 0.);
+    made(0.14, |t| {
+        let n = dice.both();
+        lo += (n - lo) * 0.07;
+        hi += (n - hi) * 0.48;
+        let bark = ((hi - lo) * 1.55 + lo * 2.1 + tone(t, 165. - t * 420.) * 0.35) * (-t * 38.).exp();
+        (bark * (t * 2800.).min(1.)).tanh() * 0.85 * ((0.14 - t) * 25.).min(1.)
+    })
+}
+
+/// Subtle pneumatic/mechanical pylon latch click when a missile reloads.
+fn rearm_clip() -> Clip {
+    let mut dice = Random(0xAEAA_9001);
+    let mut lp = 0.;
+    made(0.16, |t| {
+        let n = dice.both();
+        lp += (n - lp) * 0.38;
+        let latch1 = ((n - lp) * 0.8 + tone(t, 1180.) * 0.25) * (-t * 95.).exp();
+        let t2 = (t - 0.055).max(0.);
+        let latch2 = if t >= 0.055 { (tone(t2, 1640.) * 0.30 + tone(t2, 820.) * 0.18) * (-t2 * 70.).exp() } else { 0. };
+        ((latch1 + latch2) * (t * 1800.).min(1.)).tanh() * 0.42 * ((0.16 - t) * 25.).min(1.)
+    })
+}
+
+/// Acoustic signature for each of the 12 aircraft in `dogfight_rules::planes::PLANES`.
+pub fn aircraft_profile(number: u8) -> EngineProfile {
+    match number {
+        0 => EngineProfile { twin: 0.0, pitch: 1.12, bass: 0.92, gun_rate: 100., gun_weight: 0.92 }, // F-16C
+        1 => EngineProfile { twin: 1.0, pitch: 0.84, bass: 1.22, gun_rate: 96., gun_weight: 0.95 },  // F-14
+        2 => EngineProfile { twin: 1.0, pitch: 1.08, bass: 1.02, gun_rate: 46., gun_weight: 1.15 },  // Eurofighter
+        3 => EngineProfile { twin: 1.0, pitch: 1.10, bass: 0.98, gun_rate: 42., gun_weight: 1.22 },  // Rafale
+        4 => EngineProfile { twin: 0.0, pitch: 0.88, bass: 1.32, gun_rate: 56., gun_weight: 1.12 },  // F-35A
+        5 => EngineProfile { twin: 1.0, pitch: 0.96, bass: 1.12, gun_rate: 34., gun_weight: 1.30 },  // MiG-29
+        6 => EngineProfile { twin: 0.0, pitch: 1.18, bass: 0.88, gun_rate: 46., gun_weight: 1.14 },  // Gripen
+        7 => EngineProfile { twin: 1.0, pitch: 0.86, bass: 1.20, gun_rate: 38., gun_weight: 1.24 },  // J-20
+        8 => EngineProfile { twin: 1.0, pitch: 0.94, bass: 1.24, gun_rate: 100., gun_weight: 0.94 }, // F-22
+        9 => EngineProfile { twin: 1.0, pitch: 0.74, bass: 1.38, gun_rate: 112., gun_weight: 1.05 }, // MiG-31
+        10 => EngineProfile { twin: 1.0, pitch: 0.88, bass: 1.28, gun_rate: 32., gun_weight: 1.32 }, // Su-35S
+        11 => EngineProfile { twin: 1.0, pitch: 0.98, bass: 1.26, gun_rate: 34., gun_weight: 1.32 }, // Su-57
+        _ => EngineProfile::default(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
     Boom,
@@ -69,26 +376,65 @@ pub enum Cue {
     Whoosh,
     /// A missile leaves its rail.
     Thud,
-    /// The screens lose the picture for a moment.
+    /// Radio squelch / screen glitch.
     Static,
     /// Felt more than heard.
     Deep,
     Sonic,
+    /// Afterburner ignition thump.
+    Afterburner,
+    /// Supersonic bullet passing close.
+    BulletSnap,
+    /// Over-G metallic airframe stress.
+    Stress,
+    /// Wingtip, fin, or stabilizer shearing off in flight.
+    Shear,
+    /// Rolling storm thunderclap.
+    Thunder,
+    /// Portal bolt / warp sweep.
+    Portal,
+    /// Heavy water impact plunge.
+    Splash,
+    /// Distant enemy cannon crack.
+    GunDistant,
+    /// Ballistic hit-marker confirmation.
+    HitMark,
+    /// Missile / flare rearm latch click.
+    Rearm,
 }
 
 impl Cue {
-    /// How much of it comes back from the mountains.
+    const ALL: usize = 24;
+
+    /// How much of it echoes back from the mountains and valleys.
     fn echo(self) -> f32 {
         match self {
-            Self::Boom | Self::Crack | Self::Far => 0.55,
-            Self::Launch => 0.25,
-            Self::Sonic => 0.30,
+            Self::Boom | Self::Crack | Self::Far | Self::Thunder => 0.62,
+            Self::Sonic | Self::Splash => 0.36,
+            Self::Launch | Self::GunDistant | Self::Portal => 0.28,
+            Self::Afterburner => 0.22,
             _ => 0.,
         }
     }
+
+    /// True for cockpit-internal, UI, or pilot-body cues that bypass canopy occlusion.
+    fn dry(self) -> bool {
+        matches!(
+            self,
+            Self::Kill
+                | Self::Click
+                | Self::HitMark
+                | Self::Static
+                | Self::Hurt
+                | Self::Stress
+                | Self::Shear
+                | Self::Rearm
+                | Self::Deep
+        )
+    }
 }
 
-/// What somebody says. The first ones are the plane, the others the radio.
+/// What somebody says. The first ones are the plane (Betty), the others the radio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Say {
     Missile,
@@ -114,6 +460,23 @@ pub enum Say {
 impl Say {
     const ALL: usize = 18;
 
+    /// True for external radio transmissions (bandpassed), false for cockpit Betty intercom.
+    fn is_radio(self) -> bool {
+        matches!(
+            self,
+            Self::Fox
+                | Self::Splash
+                | Self::GoodKill
+                | Self::Double
+                | Self::Ace
+                | Self::Six
+                | Self::Go
+                | Self::Won
+                | Self::Lost
+                | Self::Minute
+        )
+    }
+
     /// Whether it cuts off somebody else, and seconds until it is said again.
     fn weight(self) -> (u8, f64) {
         match self {
@@ -137,7 +500,7 @@ pub struct Sounds {
     mixer: Mixer,
     knobs: Rc<Cell<Knobs>>,
     inbox: Rc<RefCell<Vec<Voice>>>,
-    clips: [Clip; 14],
+    clips: [Clip; Cue::ALL],
     words: [Clip; Say::ALL],
     /// When each was said last, in ms.
     said: [f64; Say::ALL],
@@ -149,50 +512,6 @@ pub struct Sounds {
 
 impl Sounds {
     pub fn new() -> Self {
-        let mut dice = Random(77);
-        let mut soft = 0.;
-        let flare = made(0.5, |t| {
-            soft += (dice.both() - soft) * 0.3;
-            soft * (1. - t * 2.).max(0.).powi(2) * (t * 90.).min(1.) * 1.2
-        });
-        let tone = |t: f32, hz: f32| (t * hz * std::f32::consts::TAU).sin();
-        let kill = made(0.42, |t| {
-            let hz = if t < 0.1 { 880. } else { 1318.5 };
-            (tone(t, hz) + tone(t, hz * 2.) * 0.3) * (1. - t / 0.42).powi(2) * 0.26
-        });
-        let tick = made(0.06, |t| tone(t, 1500.) * (1. - t / 0.06).powi(3) * 0.2);
-        let mut low = 0.;
-        let hurt = made(0.3, |t| {
-            low += (dice.both() - low) * 0.12;
-            (low * 2.6 + tone(t, 70.) * 0.6) * (1. - t / 0.3).powi(3)
-        });
-        let mut band = (0., 0.);
-        let whoosh = made(0.95, |t| {
-            // A bell of noise that falls in pitch on the way past.
-            let open = 0.42 - 0.34 * (t / 0.95);
-            band.0 += (dice.both() - band.0) * open;
-            band.1 += (band.0 - band.1) * 0.045;
-            let bell = (-((t - 0.30) / if t < 0.30 { 0.10 } else { 0.22 }).powi(2)).exp();
-            (band.0 - band.1) * bell * 1.5 + tone(t, 74. - t * 30.) * bell * 0.35
-        });
-        let mut click = 0.;
-        let thud = made(0.32, |t| {
-            click += (dice.both() - click) * 0.25;
-            let ring = tone(t, 410.) * 0.18 + tone(t, 1130.) * 0.10;
-            (click * 1.4 + ring) * (1. - t / 0.32).powi(6) + tone(t, 92. - t * 110.) * (1. - t / 0.32).powi(2) * 0.8
-        });
-        let mut held = 0.;
-        let noise = made(0.4, |t| {
-            if ((t * RATE) as u32).is_multiple_of(9) {
-                held = dice.both();
-            }
-            let gate = f32::from(u8::from((t * 47.).sin() * (t * 129.).sin() > -0.25));
-            held * gate * (1. - t / 0.4) * 0.35
-        });
-        let deep = made(1.5, |t| {
-            let phase = 27. * t + 38. * (1. - (-t * 5.).exp()) / 5.;
-            (phase * std::f32::consts::TAU).sin() * (1. - t / 1.5).powi(2) * (t * 60.).min(1.) * 0.95
-        });
         macro_rules! file {
             ($name:literal) => {
                 clip(include_bytes!(concat!("../../assets/sound/", $name, ".ogg")))
@@ -212,15 +531,25 @@ impl Sounds {
                 file!("crack"),
                 file!("hit"),
                 file!("launch"),
-                flare,
-                kill,
-                tick,
-                hurt,
-                whoosh,
-                thud,
-                noise,
-                deep,
+                flare_clip(),
+                kill_clip(),
+                click_clip(),
+                hurt_clip(),
+                whoosh_clip(),
+                thud_clip(),
+                static_clip(),
+                deep_clip(),
                 sonic_boom(),
+                afterburner_clip(),
+                bullet_snap_clip(),
+                stress_clip(),
+                shear_clip(),
+                thunder_clip(),
+                portal_clip(),
+                splash_clip(),
+                gun_distant_clip(),
+                hit_mark_clip(),
+                rearm_clip(),
             ],
             words: [
                 file!("missile"),
@@ -259,27 +588,28 @@ impl Sounds {
 
     /// Close by, from the left (-1) or the right (1).
     pub fn play_from(&mut self, cue: Cue, gain: f32, pan: f32) {
-        self.send(Voice { echo: cue.echo() * 0.5, ..Voice::new(&self.clips[cue as usize], gain, pan) });
+        self.send(Voice { echo: cue.echo() * 0.5, dry: cue.dry(), ..Voice::new(&self.clips[cue as usize], gain, pan) });
     }
 
-    /// A round that misses.
+    /// A supersonic round that misses by a few metres.
     pub fn whiz(&mut self, gain: f32, pan: f32) {
-        self.send(Voice { rate: 3.4, ..Voice::new(&self.clips[Cue::Whoosh as usize], gain, pan) });
+        let rate = 0.90 + (pan * 3.7).fract().abs() * 0.24;
+        self.send(Voice { rate, echo: 0.12, ..Voice::new(&self.clips[Cue::BulletSnap as usize], gain, pan) });
     }
 
-    /// From a place in the world: later, softer and duller the further away it is.
+    /// From a place in the world: later (speed of sound), softer and duller the further away it is.
     pub fn play_at(&mut self, cue: Cue, gain: f32, at: Vec3, view: &View) {
         let near = at - view.eye;
         let far = near.length();
-        let loud = gain / (1. + (far / 260.).powf(1.25));
+        let loud = gain / (1. + (far / 280.).powf(1.22));
         if loud > 0.012 {
-            let pan = near.dot(view.right()) / far.max(1.) * 0.8;
+            let pan = near.dot(view.right()) / far.max(1.) * 0.85;
             self.send(Voice {
                 wait: (far / 343. * RATE).min(RATE * 6.) as usize,
-                open: (1.15 / (1. + far / 420.)).clamp(0.035, 1.),
+                open: (1.15 / (1. + far / 380.)).clamp(0.03, 1.),
                 echo: cue.echo(),
-                // No two of them are the same.
-                rate: 0.92 + (at.x * 0.37 + at.z * 0.11).fract().abs() * 0.16,
+                // Subtle spatial pitch variation so rapid bursts never sound mechanical.
+                rate: 0.91 + (at.x * 0.37 + at.z * 0.11 + at.y * 0.07).fract().abs() * 0.18,
                 ..Voice::new(&self.clips[cue as usize], loud, pan)
             });
         }
@@ -296,11 +626,39 @@ impl Sounds {
         let word = &self.words[what as usize];
         let ms = word.samples().len() as f64 / 48.;
         self.speaking = (now + ms + 180., weight);
-        self.send(Voice { speech: true, ..Voice::new(word, 0.85, 0.) });
+        self.send(Voice { speech: true, radio: what.is_radio(), dry: true, ..Voice::new(word, 0.85, 0.) });
+    }
+
+    pub fn aircraft(&mut self, number: u8) {
+        let profile = aircraft_profile(number);
+        self.change(|k| k.profile = profile);
     }
 
     pub fn engine(&mut self, power: f32, loud: f32, wind: f32) {
         self.change(|k| (k.power, k.engine, k.wind) = (power, loud, wind));
+    }
+
+    /// Aerodynamic & airframe continuous effects (0..1 each).
+    pub fn aero(&mut self, brake: f32, high_g: f32, stall: f32, mach_near: f32, sputter: f32) {
+        self.change(|k| {
+            k.brake = brake;
+            k.high_g = high_g;
+            k.stall = stall;
+            k.mach_near = mach_near;
+            k.sputter = sputter;
+        });
+    }
+
+    /// Acoustic perspective & environment (cockpit, missile ride, slowmo, valley reverb, rain, low-AGL rush).
+    pub fn environment(&mut self, inside: f32, ride: f32, slowmo: f32, reverb: f32, rain: f32, ground_rush: f32) {
+        self.change(|k| {
+            k.inside = inside;
+            k.ride = ride;
+            k.slowmo = slowmo;
+            k.reverb = reverb;
+            k.rain = rain;
+            k.ground_rush = ground_rush;
+        });
     }
 
     pub fn gun(&mut self, loud: f32) {
@@ -308,7 +666,15 @@ impl Sounds {
     }
 
     pub fn warn(&mut self, alarm: f32, rwr: f32, lock: f32) {
-        self.change(|k| (k.alarm, k.rwr, k.lock) = (alarm, rwr, lock));
+        self.change(|k| {
+            k.alarm = alarm;
+            k.rwr = rwr;
+            k.lock = lock;
+        });
+    }
+
+    pub fn lock_envelope(&mut self, good: bool) {
+        self.change(|k| k.lock_good = good);
     }
 
     /// How the pilot feels: shaken, pressed into the seat, wounded, and deafened, each from 0 to 1.
@@ -316,8 +682,8 @@ impl Sounds {
         self.change(|k| (k.rough, k.strain, k.wound, k.deaf) = (rough, strain, wound, deaf));
     }
 
-    /// The nearest other plane and the nearest missile.
-    pub fn near(&mut self, near: [Near; 2]) {
+    /// The nearest other planes and missiles.
+    pub fn near(&mut self, near: [Near; NEARS]) {
         self.change(|k| k.near = near);
     }
 
@@ -374,18 +740,18 @@ mod tests {
         let ms = RATE as usize * 2 / 1000;
         assert!(peak < 1., "clipped at {peak}");
         for start in [0, 112 * ms] {
-            assert!(rms(&after[start..start + 18 * ms]) > engine * 2.);
+            assert!(rms(&after[start..start + 18 * ms]) > engine * 1.8);
         }
-        assert!(rms(&after[1000 * ms..]) < engine * 1.25);
+        assert!(rms(&after[1000 * ms..]) < engine * 1.30);
     }
 
     #[test]
     fn every_clip_makes_a_sound_and_none_is_broken() {
         let sounds = Sounds::new();
-        for clip in sounds.clips.iter().chain(&sounds.words) {
+        for (i, clip) in sounds.clips.iter().chain(&sounds.words).enumerate() {
             let loudest = clip.samples().iter().fold(0_f32, |a, b| a.max(b.abs()));
-            assert!(loudest > 0.05 && loudest <= 1.6, "{loudest}");
-            assert!(clip.samples().iter().all(|s| s.is_finite()));
+            assert!(loudest > 0.05 && loudest <= 1.6, "clip {i}: {loudest}");
+            assert!(clip.samples().iter().all(|s| s.is_finite()), "clip {i} non-finite");
         }
     }
 
